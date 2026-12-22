@@ -121,6 +121,12 @@ impl<'a> crate::player::Ground for LevelGround<'a> {
     fn wall_angle(&self, x: i32, y: i32, _layer: u8) -> u8 {
         self.level.wall_angle(x, y)
     }
+    fn wall_sensor(&self, x: i32, y: i32, left: bool, _layer: u8) -> (i32, u8) {
+        self.level.wall_sensor(x, y, left)
+    }
+    fn floor_sensor(&self, x: i32, y: i32, up: bool, _layer: u8) -> (i32, u8) {
+        self.level.floor_sensor(x, y, up)
+    }
     fn solid_at(&self, x: i32, y: i32, layer: u8) -> bool {
         self.level.solid_at(x, y, layer)
     }
@@ -172,6 +178,8 @@ pub struct Sonic {
     fade_base: [u16; 64],
     pub act_frames: u64,
     pub checkpoint: Option<(i32, i32)>,
+    /// SBZ2 $72 tube transport in progress (ROM $16668).
+    pub teleport: Option<TeleportState>,
     pub palette_cycle: PaletteCycle,
     pub level_events: Vec<LevelEvent>,
     /// Dynamic level boundaries: target [left, right,
@@ -263,20 +271,100 @@ const MUSIC_INVINCIBLE: u8 = 4;
 const MUSIC_BOSS: u8 = 5;
 
 
-/// Destination of SBZ2 teleporter `subtype`: the
-/// placement of the next-numbered teleporter
-/// (subtype+1, wrapping to 0). None if unplaced.
-pub fn teleport_destination(
-    placements: &[Placement],
-    subtype: u8,
-) -> Option<(i32, i32)> {
-    let want = subtype.wrapping_add(1) & 0x07;
-    placements
-        .iter()
-        .find(|p| {
-            p.id == objects::ID_TELEPORTER && p.subtype & 0x07 == want
-        })
-        .map(|p| (p.x, p.y))
+/// SBZ2 teleporter ($72, ROM code $16668) waypoint
+/// paths, table at ROM $168AC indexed by subtype.
+/// On trigger Sonic snaps to the teleporter, spins
+/// in place 64 frames (angle += 2/frame, y bob
+/// -(sin>>5)), then travels the waypoint list at
+/// 16 px/frame on the dominant axis (ROM $1675E /
+/// $16798 / velocity calc $1681C), control locked
+/// ($FFF7C8 = $81) throughout. At the final waypoint
+/// y &= $7FF (the subtype 0/6 paths wrap through the
+/// level edge), xvel = 0, yvel = $200, control back.
+/// Subtype 7 additionally requires >= 50 rings
+/// (ROM $166FE: cmpi.w #$32, rings). These are tube
+/// transports between level layers, NOT links to the
+/// next-numbered teleporter.
+pub fn teleport_path(subtype: u8) -> &'static [(i32, i32)] {
+    match subtype & 0x07 {
+        0 => &[(1940, 2444)],
+        1 => &[(148, 908)],
+        2 => &[
+            (1940, 744), (1956, 704), (2000, 684),
+            (2136, 684), (2180, 664), (2196, 624),
+            (2196, 400),
+        ],
+        3 => &[(2196, 1680)],
+        4 => &[
+            (4500, 1136), (4484, 1176), (4440, 1196),
+            (4048, 1196), (4004, 1216), (3988, 1256),
+            (3988, 1424),
+        ],
+        5 => &[(4756, 1168)],
+        6 => &[
+            (5524, -24), (5508, -64), (5472, -84),
+            (5328, -84), (5284, -104), (5268, -144),
+            (5268, -624),
+        ],
+        _ => &[(2196, 144)],
+    }
+}
+
+/// Final resting point of a teleporter path (y masked
+/// to $7FF as at ROM $16800).
+pub fn teleport_destination(subtype: u8) -> (i32, i32) {
+    let path = teleport_path(subtype);
+    let (x, y) = path[path.len() - 1];
+    (x, y & 0x7FF)
+}
+
+/// Velocity/timer for one tube leg (ROM $1681C):
+/// dominant axis +-16 px/frame (8.8 fixed point
+/// $1000), minor axis scaled, timer = dominant
+/// distance * 16 decremented by 256/frame (the ROM
+/// decrements the timer high byte, $1679E).
+pub fn teleport_leg(from: (i32, i32), to: (i32, i32)) -> (i32, i32, i32) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    if dx.abs() > dy.abs() {
+        let vx = if dx >= 0 { 0x1000 } else { -0x1000 };
+        let vy = if dx == 0 { 0 } else { dy * 0x1000 / dx.abs() };
+        (vx, vy, dx.abs() * 16)
+    } else {
+        let vy = if dy >= 0 { 0x1000 } else { -0x1000 };
+        let vx = if dy == 0 { 0 } else { dx * 0x1000 / dy.abs() };
+        (vx, vy, dy.abs() * 16)
+    }
+}
+
+pub struct TeleportState {
+    pub subtype: u8,
+    pub src_x: i32,
+    pub src_y: i32,
+    /// Spin angle byte, += 2/frame until $80.
+    pub angle: u8,
+    pub travelling: bool,
+    pub wp_idx: usize,
+    pub timer: i32,
+    pub vx: i32,
+    pub vy: i32,
+}
+
+#[cfg(feature = "dev-tools")]
+impl Clone for TeleportState {
+    fn clone(&self) -> TeleportState {
+        TeleportState {
+            subtype: self.subtype,
+            src_x: self.src_x,
+            src_y: self.src_y,
+            angle: self.angle,
+            travelling: self.travelling,
+            wp_idx: self.wp_idx,
+            timer: self.timer,
+            vx: self.vx,
+            vy: self.vy,
+        }
+    }
 }
 
 impl Sonic {
@@ -336,6 +424,7 @@ impl Sonic {
             fade_base: [0; 64],
             act_frames: 0,
             checkpoint: None,
+            teleport: None,
             palette_cycle: PaletteCycle::new(40, 4, 8), // GHZ cycle dest pal2 idx8-11 (provisional phase)
             level_events: Vec::new(),
             boundary_targets: [0; 4],
@@ -717,6 +806,7 @@ impl Sonic {
                 }
             }
         };
+        self.teleport = None;
         let rings = self.player.rings;
         let lives = self.flow.lives;
         self.player = Player::new(sx, sy);
@@ -1200,6 +1290,7 @@ impl Sonic {
                 SFX_BUBBLE => 0xAD,
                 SFX_BUTTON => 0xCD,
                 SFX_TELEPORT => 0xBC,
+                SFX_TELEPORT_IN => 0xBE,
                 _ => romdata::SFX_RING,
             };
             if sfx_id != 0 {
@@ -1708,8 +1799,60 @@ impl Sonic {
                 }
             }
         }
+        // Platform landing that the original's SolidObject
+        // top window (0 <= d3 < 16, ROM $FBB0) already
+        // caught at the end of the previous step: feet
+        // within the standing window at step start land
+        // before physics, so ground accel/friction (+-12)
+        // applies this step instead of air accel (+24).
+        // Capture MZ pf581 end: feet 613.21, swinging
+        // platform top 618 by port slope (within top-5), pf582 vx938 =
+        // 926+12 ground; port air step gave 950. Contrast
+        // SYZ pf422 (feet 942.97, block top 948, outside
+        // the window) and MZ pf475, where capture counts
+        // the air step and this check does not fire.
+        if self.player.airborne && self.player.yvel > 0 {
+            let feet = self.player.y_px() + self.player.height as i32;
+            let mut land_top: Option<i32> = None;
+            let mut idx = 0;
+            while idx < 128 {
+                if let Some(o) = self.objects.get(idx) {
+                    if o.alive
+                        && (o.id == objects::ID_MZ_PLATFORM
+                            || o.id == objects::ID_MOVING_BLOCK)
+                        && (o.x_px() - self.player.x_px()).abs()
+                            <= o.width as i32
+                    {
+                        let top = objects::solid_top_y(o, self.player.x_px());
+                        if feet >= top - 5 && feet <= top + 10 {
+                            land_top = Some(top);
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            if let Some(top) = land_top {
+                self.player.gsp = self.player.xvel;
+                self.player.yvel = 0;
+                self.player.jumping = false;
+                self.player.rolling = false;
+                if self.player.height == 14 {
+                    self.player.height = 19;
+                    self.player.width = crate::player::WIDTH;
+                    self.player.y -= 5 * 256;
+                }
+                self.player.y = (top - self.player.height as i32) * 256
+                    + (self.player.y & 0xFF);
+                self.player.on_object = true;
+                self.player.airborne = false;
+            }
+        }
         let pre_yvel = self.player.yvel;
-        if self.level.is_some() {
+        if self.teleport.is_some() {
+            // $72 tube: control locked, physics suspended
+            // (ROM $FFF7C8 = $81, Sonic routine 2).
+            self.tick_teleport();
+        } else if self.level.is_some() {
             let level_ref = self.level.as_ref().unwrap();
             let ground = LevelGround { level: level_ref };
             self.player.update(&pad, &prev, &ground);
@@ -1758,6 +1901,10 @@ impl Sonic {
         ctx.player_rings = self.player.rings;
         ctx.player_invincible = self.player.invincible_timer > 0;
         ctx.player_shield = self.player.shield;
+        ctx.player_gsp = self.player.gsp;
+        ctx.player_airborne = self.player.airborne;
+        ctx.player_teleporting = self.teleport.is_some();
+        ctx.zone = romdata::play_to_rom(self.flow.zone, self.flow.act).0;
         ctx.boss_defeated = match &self.boss {
             None => true,
             Some(b) => b.state >= zones::BOSS_DEFEATED,
@@ -1850,6 +1997,7 @@ impl Sonic {
         let mut events = std::mem::take(&mut self.events);
         objects::update_objects(&mut self.objects, &ctx, &mut events);
         self.ensure_shield_object();
+        self.ensure_invincibility_stars();
         self.drive_object_anims();
         // Bind animals spawned by this update (badnik death
         // / capsule) before they first move or render.
@@ -2065,6 +2213,7 @@ impl Sonic {
             None => 4096,
         };
         if !self.player.dead
+            && self.teleport.is_none()
             && (self.player.y_px() > bottom || self.act_frames >= 60 * 600)
         {
             self.player.die();
@@ -2200,6 +2349,41 @@ impl Sonic {
         );
     }
 
+    /// Spawn the four $38 invincibility-star objects
+    /// (subtypes 1-4, routine 4 trail orbit) while
+    /// invincible; they delete themselves when it ends.
+    fn ensure_invincibility_stars(&mut self) {
+        if self.player.invincible_timer == 0 {
+            return;
+        }
+        let mut subtype = 1u8;
+        while subtype <= 4 {
+            let mut found = false;
+            let mut idx = 0;
+            while idx < objects::MAX_OBJECTS {
+                if let Some(o) = self.objects.get(idx) {
+                    if o.alive
+                        && o.id == objects::ID_SHIELD
+                        && o.subtype == subtype
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+            if !found {
+                self.objects.spawn(
+                    objects::ID_SHIELD,
+                    self.player.x_px(),
+                    self.player.y_px(),
+                    subtype,
+                );
+            }
+            subtype += 1;
+        }
+    }
+
     fn drive_object_anims(&mut self) {
         if self.rom.is_empty() {
             return;
@@ -2270,7 +2454,13 @@ impl Sonic {
                         // Shield $38 anim 0 (script $1434C
                         // speed 1 frames 1,0,2,0,3,0;
                         // capture MZ demo frame cycle dur 2).
-                        objects::ID_SHIELD => Some(0),
+                        objects::ID_SHIELD => {
+                            if o.subtype == 0 {
+                                Some(0)
+                            } else {
+                                None
+                            }
+                        }
                         0x82 | 0x85 | 0x86 => Some(o.anim),
                         _ => None,
                     };
@@ -2384,7 +2574,9 @@ impl Sonic {
                     }
                 }
                 ObjEvent::Hurt { source_x, spikes } => {
-                    self.hurt_player_spikes(source_x, spikes);
+                    if self.teleport.is_none() {
+                        self.hurt_player_spikes(source_x, spikes);
+                    }
                 }
                 ObjEvent::SpringBounce { vx, vy, push_x, push_y, bumper } => {
                     self.play_sfx(SFX_SPRING);
@@ -2530,29 +2722,44 @@ impl Sonic {
                 ObjEvent::ButtonPressed(_) => {
                     self.play_sfx(SFX_BUTTON);
                 }
-                ObjEvent::Teleport(subtype) => {
-                    self.play_sfx(SFX_TELEPORT);
-                    // SBZ2 teleporters ($72) send Sonic to
-                    // the next-numbered teleporter placement
-                    // (subtype+1, wrapping); previously this
-                    // only played the SFX and the SBZ2 route
-                    // dead-ended at the first teleporter
-                    // (x1944). Arrival cooldown on the
-                    // destination prevents an instant chain.
-                    if let Some((dx, dy)) =
-                        teleport_destination(&self.placements, subtype)
-                    {
-                        self.player.x = dx << 8;
-                        self.player.y = dy << 8;
+                ObjEvent::Teleport { subtype, x, y } => {
+                    if self.teleport.is_none() && !self.player.dead {
+                        self.play_sfx(SFX_TELEPORT_IN);
+                        self.player.x = x << 8;
+                        self.player.y = y << 8;
                         self.player.xvel = 0;
                         self.player.yvel = 0;
-                        self.player.gsp = 0;
-                        self.objects.teleporter_cooldown(dx, dy, 180);
+                        self.player.gsp = 0x800;
+                        self.player.airborne = true;
+                        self.player.jumping = false;
+                        self.player.on_object = false;
+                        self.player.rolling = true;
+                        self.player.height = crate::player::HEIGHT_ROLL;
+                        self.player.width = crate::player::WIDTH_ROLL;
+                        self.teleport = Some(TeleportState {
+                            subtype,
+                            src_x: x,
+                            src_y: y,
+                            angle: 0,
+                            travelling: false,
+                            wp_idx: 0,
+                            timer: 0,
+                            vx: 0,
+                            vy: 0,
+                        });
                     }
                 }
                 ObjEvent::Push { vx, vy } => {
                     self.player.x = self.player.x + vx;
                     self.player.y = self.player.y + vy;
+                }
+                ObjEvent::GroundSpeedClamp { min, max } => {
+                    // $67 orbiting disc (ROM $155E2).
+                    self.player.gsp =
+                        self.player.gsp.clamp(min, max);
+                    if !self.player.airborne {
+                        self.player.xvel = self.player.gsp;
+                    }
                 }
             }
             i = i + 1;
@@ -2568,6 +2775,69 @@ impl Sonic {
         self.tally = Some(Tally::new(self.act_frames, self.player.rings));
         self.play_music_mode(MUSIC_NONE);
         self.play_sfx(SFX_ACT_CLEAR);
+    }
+
+    fn tick_teleport(&mut self) {
+        let mut st = match self.teleport.take() {
+            Some(st) => st,
+            None => return,
+        };
+        if !st.travelling {
+            // Spin phase (ROM $1675E): 64 frames.
+            st.angle = st.angle.wrapping_add(2);
+            self.player.x = st.src_x << 8;
+            self.player.y =
+                (st.src_y - (crate::player::sin256(st.angle) >> 5)) << 8;
+            if st.angle == 0x80 {
+                st.travelling = true;
+                self.play_sfx(SFX_TELEPORT);
+                let to = teleport_path(st.subtype)[0];
+                let (vx, vy, timer) =
+                    teleport_leg((st.src_x, st.src_y), to);
+                st.vx = vx;
+                st.vy = vy;
+                st.timer = timer;
+                self.player.xvel = vx;
+                self.player.yvel = vy;
+            }
+            self.teleport = Some(st);
+            return;
+        }
+        // Travel phase (ROM $16798).
+        st.timer -= 256;
+        if st.timer >= 0 {
+            self.player.x += st.vx;
+            self.player.y += st.vy;
+            self.teleport = Some(st);
+            return;
+        }
+        let path = teleport_path(st.subtype);
+        let (wx, wy) = path[st.wp_idx];
+        self.player.x = wx << 8;
+        self.player.y = wy << 8;
+        st.wp_idx += 1;
+        if st.wp_idx < path.len() {
+            let to = path[st.wp_idx];
+            let (vx, vy, timer) = teleport_leg((wx, wy), to);
+            st.vx = vx;
+            st.vy = vy;
+            st.timer = timer;
+            self.player.xvel = vx;
+            self.player.yvel = vy;
+            self.teleport = Some(st);
+            return;
+        }
+        // Arrival (ROM $16800): y &= $7FF, vel (0, $200).
+        self.player.y = (wy & 0x7FF) << 8;
+        self.player.xvel = 0;
+        self.player.yvel = 0x200;
+        self.player.gsp = 0;
+        self.player.airborne = true;
+        self.player.jumping = false;
+        self.player.rolling = false;
+        self.player.height = crate::player::HEIGHT_STAND;
+        self.player.width = crate::player::WIDTH;
+        self.teleport = None;
     }
 
     fn tick_act_clear(&mut self, bits: u8) {
@@ -3161,32 +3431,8 @@ impl Sonic {
                 );
                 self.sonic_mappings = Some(frames);
             }
-            // Invincibility stars: placeholder ring of
-            // ring-art sprites ($39 orbit not yet bound).
-            // The shield is the real $38 object, rendered
-            // with the other objects below via its
-            // attributed mappings $143B2 / gfx $0541.
-            if self.player.invincible_timer > 0 {
-                let mut i = 0;
-                while i < 4 && count < 80 {
-                    let angle = ((self.frame as i32 * 4) + i * 64) & 0xFF;
-                    let ox = crate::player::cos256(angle as u8) / 16;
-                    let oy = crate::player::sin256(angle as u8) / 16;
-                    let link = if count + 1 < 80 { (count + 1) as u8 } else { 0 };
-                    gfx::write_sprite(
-                        &mut self.vdp,
-                        count,
-                        px + ox - 8,
-                        py + oy - 8,
-                        2,
-                        2,
-                        0x27B2,
-                        link,
-                    );
-                    count += 1;
-                    i += 1;
-                }
-            }
+            // Invincibility stars are real $38 objects
+            // (subtypes 1-4), rendered below.
         }
         // Objects via attribution mappings.
         let mut idx: usize = 0;
@@ -4397,6 +4643,7 @@ pub const SFX_GIANT_RING: u8 = 15;
 pub const SFX_ACT_CLEAR: u8 = 16;
 pub const SFX_EMERALD: u8 = 17;
 pub const SFX_SIGNPOST: u8 = 18;
+pub const SFX_TELEPORT_IN: u8 = 19;
 
 fn note(midi: u8) -> u8 {
     midi.wrapping_add(117)
@@ -4633,22 +4880,25 @@ mod tests {
     }
 
     #[test]
-    fn teleporter_destination_is_next_numbered() {
-        let mk = |x: i32, y: i32, subtype: u8| Placement {
-            id: objects::ID_TELEPORTER,
-            x,
-            y,
-            subtype,
-            remember: false,
-            flip_x: false,
-            flip_y: false,
-            slot: -1,
-            done: false,
-        };
-        let placements = vec![mk(1940, 1680, 0), mk(148, 400, 1), mk(2196, 400, 7)];
-        assert_eq!(teleport_destination(&placements, 0), Some((148, 400)));
-        assert_eq!(teleport_destination(&placements, 7), Some((1940, 1680)));
-        assert_eq!(teleport_destination(&placements, 3), None);
+    fn teleporter_paths_match_rom_table() {
+        // ROM $168AC waypoint table (code $16668).
+        assert_eq!(teleport_destination(0), (1940, 396));
+        assert_eq!(teleport_destination(1), (148, 908));
+        assert_eq!(teleport_destination(2), (2196, 400));
+        assert_eq!(teleport_destination(3), (2196, 1680));
+        assert_eq!(teleport_destination(4), (3988, 1424));
+        assert_eq!(teleport_destination(5), (4756, 1168));
+        assert_eq!(teleport_destination(6), (5268, 1424));
+        assert_eq!(teleport_destination(7), (2196, 144));
+        assert_eq!(teleport_path(2).len(), 7);
+        assert_eq!(teleport_path(6).len(), 7);
+        // Leg velocity: dominant axis 16 px/frame.
+        assert_eq!(
+            teleport_leg((5524, 144), (5524, -24)),
+            (0, -0x1000, 168 * 16)
+        );
+        let (vx, vy, timer) = teleport_leg((5268, -144), (5268, -624));
+        assert_eq!((vx, vy, timer), (0, -0x1000, 480 * 16));
     }
 
     #[test]
@@ -4771,7 +5021,10 @@ mod tests {
         sonic.start_level(0, 0);
         let mut frame: u64 = 0;
         while frame < 1500 {
-            let jump = (frame >= 55 && frame < 75) || (frame >= 155 && frame < 175);
+            // Second jump retimed after the ROM AnglePos
+            // quadrant-boundary fix changed the slope-down
+            // trajectory (angle $20 is floor quadrant).
+            let jump = (frame >= 55 && frame < 75) || (frame >= 120 && frame < 140);
             sonic.pad.right = true;
             sonic.pad.b = jump;
             sonic.tick();
@@ -4907,6 +5160,7 @@ impl Clone for Sonic {
             fade_base: self.fade_base.clone(),
             act_frames: self.act_frames.clone(),
             checkpoint: self.checkpoint.clone(),
+            teleport: self.teleport.clone(),
             palette_cycle: self.palette_cycle.clone(),
             level_events: self.level_events.clone(),
             boundary_targets: self.boundary_targets.clone(),

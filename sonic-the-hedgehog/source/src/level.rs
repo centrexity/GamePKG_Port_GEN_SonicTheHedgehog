@@ -622,6 +622,87 @@ impl Level {
         self.vertical_dist(x, y, false)
     }
 
+    /// One FindFloor block examination: (height, angle)
+    /// of the block at sensor (x, y), or None when the
+    /// block has no top-solid collision shape. Height
+    /// sign follows ROM $149CE: negated when flip Y XOR
+    /// `up` (the $1000 mask for the ceiling).
+    fn floor_block(&self, x: i32, y: i32, up: bool) -> Option<(i32, u8)> {
+        let entry = self.entry_at(x, y);
+        if !chunk_entry_solid_top(entry) {
+            return None;
+        }
+        let block = self.blocks.get(chunk_entry_block(entry) as usize)?;
+        let ci = block.collision_index;
+        if ci == 0 || self.collision.heights.get(ci as usize).is_none() {
+            return None;
+        }
+        let heights = &self.collision.heights[ci as usize];
+        let lx = if chunk_entry_flip_x(entry) {
+            15 - (x & 15)
+        } else {
+            x & 15
+        } as usize;
+        let mut h = (heights[lx] as i32).clamp(-16, 16);
+        if chunk_entry_flip_y(entry) != up {
+            h = -h;
+        }
+        Some((h, self.entry_angle(entry)))
+    }
+
+    /// ROM FindFloor ($149CE) ground floor/ceiling
+    /// sensor: only the sensor's own block plus one
+    /// adjacent block are examined (empty/full height
+    /// defers). `y` is the ROM sensor coordinate (low
+    /// nibble mirrored for the ceiling). Distance 0 =
+    /// on the surface, negative = embedded; angle 0 =
+    /// sentinel (quadrant centre).
+    pub fn floor_sensor(&self, x: i32, y: i32, up: bool) -> (i32, u8) {
+        let step = if up { -16 } else { 16 };
+        let ly = y & 15;
+        let adjacent = |ay: i32, fallback_ang: u8| -> (i32, u8) {
+            match self.floor_block(x, ay, up) {
+                Some((h, ang)) if h != 0 => {
+                    if h > 0 {
+                        (15 - (ly + h), ang)
+                    } else if ly + h >= 0 {
+                        (15 - ly, ang)
+                    } else {
+                        (-ly - h - 1, ang)
+                    }
+                }
+                Some((_, ang)) => (15 - ly, ang),
+                None => (15 - ly, fallback_ang),
+            }
+        };
+        match self.floor_block(x, y, up) {
+            Some((h, ang)) if h != 0 => {
+                if h > 0 {
+                    if h == 16 {
+                        let (d, a) = adjacent(y - step, ang);
+                        (d - 16, a)
+                    } else {
+                        (15 - (ly + h), ang)
+                    }
+                } else if ly + h >= 0 {
+                    let (d, a) = adjacent(y + step, ang);
+                    (d + 16, a)
+                } else {
+                    let (d, a) = adjacent(y - step, ang);
+                    (d - 16, a)
+                }
+            }
+            Some((_, ang)) => {
+                let (d, a) = adjacent(y + step, ang);
+                (d + 16, a)
+            }
+            None => {
+                let (d, a) = adjacent(y + step, 0);
+                (d + 16, a)
+            }
+        }
+    }
+
     /// Horizontal push sensor. Scans the heightmap-derived occupancy at
     /// this row for LRB-solid pixels (the original uses a pre-rotated
     /// collision array for this; deriving it from the heightmap gives the
@@ -662,6 +743,122 @@ impl Level {
     /// Surface angle of the block at (x, y) (wall sensors).
     pub fn wall_angle(&self, x: i32, y: i32) -> u8 {
         self.entry_angle(self.entry_at(x, y))
+    }
+
+    /// Rotated collision width of a shape at row `r`
+    /// (ROM CollArray2 at $63A00, derived here from the
+    /// heightmap): signed count of solid pixels in the
+    /// row, positive when anchored to the right edge,
+    /// negative when anchored to the left. Verified
+    /// against the ROM table for all 256 shapes (only
+    /// shape $55, angle $FF, differs in magnitude).
+    fn shape_width(&self, ci: u8, r: usize) -> i32 {
+        let heights = match self.collision.heights.get(ci as usize) {
+            Some(h) => h,
+            None => return 0,
+        };
+        let mut count = 0;
+        let mut leftmost: i32 = 16;
+        let mut rightmost: i32 = -1;
+        for c in 0..16 {
+            let h = (heights[c] as i32).clamp(-16, 16);
+            let solid = (h > 0 && (r as i32) >= 16 - h) || (h < 0 && (r as i32) < -h);
+            if solid {
+                count += 1;
+                if (c as i32) < leftmost { leftmost = c as i32; }
+                if (c as i32) > rightmost { rightmost = c as i32; }
+            }
+        }
+        if count == 0 {
+            0
+        } else if rightmost == 15 {
+            count
+        } else if leftmost == 0 {
+            -count
+        } else {
+            count
+        }
+    }
+
+    /// One FindWall block examination: (width, angle) of
+    /// the block at sensor (x, y), or None when the block
+    /// has no top-solid collision shape. Width sign/row
+    /// follow ROM $14B0C: row mirrored by flip Y, width
+    /// negated when flip X XOR `left` (the $800 mask).
+    fn wall_block(&self, x: i32, y: i32, left: bool) -> Option<(i32, u8)> {
+        let entry = self.entry_at(x, y);
+        if !chunk_entry_solid_top(entry) {
+            return None;
+        }
+        let block = self.blocks.get(chunk_entry_block(entry) as usize)?;
+        let ci = block.collision_index;
+        if ci == 0 || self.collision.heights.get(ci as usize).is_none() {
+            return None;
+        }
+        let row = if chunk_entry_flip_y(entry) {
+            (15 - (y & 15)) as usize
+        } else {
+            (y & 15) as usize
+        };
+        let mut wdt = self.shape_width(ci, row);
+        if chunk_entry_flip_x(entry) != left {
+            wdt = -wdt;
+        }
+        Some((wdt, self.entry_angle(entry)))
+    }
+
+    /// ROM FindWall ($14B0C) ground wall sensor: only the
+    /// sensor's own block plus one adjacent block are
+    /// examined (empty/full width defers), unlike the
+    /// push-sensor occupancy scan. `x` is the ROM sensor
+    /// coordinate (low nibble mirrored for the left
+    /// wall). Distance 0 = on the surface, negative =
+    /// embedded. Angle 0 = sentinel (quadrant centre).
+    pub fn wall_sensor(&self, x: i32, y: i32, left: bool) -> (i32, u8) {
+        let step = if left { -16 } else { 16 };
+        let lx = x & 15;
+        // Adjacent-block examination (FindWall2 $14BB4).
+        let adjacent = |ax: i32, fallback_ang: u8| -> (i32, u8) {
+            match self.wall_block(ax, y, left) {
+                Some((wdt, ang)) if wdt != 0 => {
+                    if wdt > 0 {
+                        (15 - (lx + wdt), ang)
+                    } else if lx + wdt >= 0 {
+                        (15 - lx, ang)
+                    } else {
+                        (-lx - wdt - 1, ang)
+                    }
+                }
+                Some((_, ang)) => (15 - lx, ang),
+                None => (15 - lx, fallback_ang),
+            }
+        };
+        match self.wall_block(x, y, left) {
+            Some((wdt, ang)) if wdt != 0 => {
+                if wdt > 0 {
+                    if wdt == 16 {
+                        let (d, a) = adjacent(x - step, ang);
+                        (d - 16, a)
+                    } else {
+                        (15 - (lx + wdt), ang)
+                    }
+                } else if lx + wdt >= 0 {
+                    let (d, a) = adjacent(x + step, ang);
+                    (d + 16, a)
+                } else {
+                    let (d, a) = adjacent(x - step, ang);
+                    (d - 16, a)
+                }
+            }
+            Some((_, ang)) => {
+                let (d, a) = adjacent(x + step, ang);
+                (d + 16, a)
+            }
+            None => {
+                let (d, a) = adjacent(x + step, 0);
+                (d + 16, a)
+            }
+        }
     }
 
     pub fn wall_dist_left(&self, x: i32, y: i32, layer: u8) -> i32 {

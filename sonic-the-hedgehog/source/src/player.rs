@@ -220,6 +220,30 @@ pub trait Ground {
     fn wall_angle(&self, _x: i32, _y: i32, _layer: u8) -> u8 {
         0
     }
+    /// Ground wall-quadrant sensor (ROM FindWall): distance
+    /// to the wall surface and its angle, examining only the
+    /// sensor block and one adjacent block. `x` is the ROM
+    /// sensor coordinate (low nibble mirrored for the left
+    /// wall). Default falls back to the push-sensor scan.
+    /// Ground floor/ceiling-quadrant sensor (ROM
+    /// FindFloor): `y` is the ROM sensor coordinate
+    /// (low nibble mirrored for the ceiling).
+    fn floor_sensor(&self, x: i32, y: i32, up: bool, layer: u8) -> (i32, u8) {
+        if up {
+            self.ceil_dist(x, y ^ 15, layer)
+        } else {
+            self.floor_dist(x, y, layer)
+        }
+    }
+    fn wall_sensor(&self, x: i32, y: i32, left: bool, layer: u8) -> (i32, u8) {
+        if left {
+            let d = self.wall_dist_left(x ^ 15, y, layer);
+            (d, self.wall_angle(x ^ 15 - d, y, layer))
+        } else {
+            let d = self.wall_dist_right(x, y, layer);
+            (d, self.wall_angle(x + d, y, layer))
+        }
+    }
 }
 
 pub struct Player {
@@ -847,45 +871,56 @@ impl Player {
         }
 
         // Ground sensors rotate by angle quadrant (loop
-        // traversal): floor E0-1F searches down, right
-        // wall A0-DF searches right, ceiling 60-9F up,
-        // left wall 20-5F left. Stick within GROUND_STICK.
+        // traversal). ROM AnglePos ($1460C) quadrant
+        // boundaries are inclusive at the low end of
+        // each range: floor E0-20 searches down, left
+        // wall 21-5F left, ceiling 60-A0 up, right wall
+        // A1-DF right (angle+0x1F for E0-5F, angle+0x20
+        // for 60-7F, angle-1+0x20 for 80-DF, then &0xC0).
+        // Capture GHZ pf1855: angle $20 rolling into the
+        // channel uses floor sensors (dist1 angle $2C);
+        // the old (angle+0x20)>>6 left-wall sensors gave
+        // angle $16 and lost 30 gsp the next step.
+        // Stick within GROUND_STICK.
         let h = self.height as i32;
-        let quadrant = (self.angle.wrapping_add(0x20) >> 6) & 3;
+        let quadrant = match self.angle {
+            0x21..=0x5F => 1,
+            0x60..=0xA0 => 2,
+            0xA1..=0xDF => 3,
+            _ => 0,
+        };
         let (dist, ang, axis) = match quadrant {
             3 => {
-                // Right wall (angle ~C0): sensors at x+h.
+                // Right wall (angle ~C0): FindWall sensors
+                // at x+h, y-+w; min distance, tie to the
+                // second sensor (ROM $14750).
                 let sx = self.x_px() + h;
-                let d1 = ground.wall_dist_right(sx, self.y_px() - w, self.layer);
-                let d2 = ground.wall_dist_right(sx, self.y_px() + w, self.layer);
-                if d1 <= d2 {
-                    (d1, ground.wall_angle(sx + d1, self.y_px() - w, self.layer), 1)
-                } else {
-                    (d2, ground.wall_angle(sx + d2, self.y_px() + w, self.layer), 1)
-                }
+                let (d1, a1) = ground.wall_sensor(sx, self.y_px() - w, false, self.layer);
+                let (d2, a2) = ground.wall_sensor(sx, self.y_px() + w, false, self.layer);
+                if d1 < d2 { (d1, a1, 1) } else { (d2, a2, 1) }
             }
             2 => {
-                // Ceiling (angle ~80): sensors at y-h.
-                let sy = self.y_px() - h;
-                let (d1, a1) = ground.ceil_dist(self.x_px() - w, sy, self.layer);
-                let (d2, a2) = ground.ceil_dist(self.x_px() + w, sy, self.layer);
-                if d1 <= d2 { (d1, a1, 2) } else { (d2, a2, 2) }
+                // Ceiling (angle ~80): FindFloor sensors
+                // at x-+w, (y-h) low nibble mirrored;
+                // tie to the second (left) sensor.
+                let sy = (self.y_px() - h) ^ 15;
+                let (dr, ar) = ground.floor_sensor(self.x_px() + w, sy, true, self.layer);
+                let (dl, al) = ground.floor_sensor(self.x_px() - w, sy, true, self.layer);
+                if dl <= dr { (dl, al, 2) } else { (dr, ar, 2) }
             }
             1 => {
-                // Left wall (angle ~40): sensors at x-h.
-                let sx = self.x_px() - h;
-                let d1 = ground.wall_dist_left(sx, self.y_px() - w, self.layer);
-                let d2 = ground.wall_dist_left(sx, self.y_px() + w, self.layer);
-                if d1 <= d2 {
-                    (d1, ground.wall_angle(sx - d1, self.y_px() - w, self.layer), 3)
-                } else {
-                    (d2, ground.wall_angle(sx - d2, self.y_px() + w, self.layer), 3)
-                }
+                // Left wall (angle ~40): FindWall sensors
+                // at (x-h) with the low nibble mirrored
+                // (ROM eori #$F), y-+w; tie to second.
+                let sx = (self.x_px() - h) ^ 15;
+                let (d1, a1) = ground.wall_sensor(sx, self.y_px() - w, true, self.layer);
+                let (d2, a2) = ground.wall_sensor(sx, self.y_px() + w, true, self.layer);
+                if d1 < d2 { (d1, a1, 3) } else { (d2, a2, 3) }
             }
             _ => {
                 let feet = self.y_px() + h;
-                let (dl, al) = ground.floor_dist(self.x_px() - w, feet, self.layer);
                 let (dr, ar) = ground.floor_dist(self.x_px() + w, feet, self.layer);
+                let (dl, al) = ground.floor_dist(self.x_px() - w, feet, self.layer);
                 self.balancing = self.gsp == 0
                     && !self.rolling
                     && ((dl > GROUND_STICK) ^ (dr > GROUND_STICK));
@@ -909,11 +944,16 @@ impl Player {
             self.yvel = (self.gsp * sin256(self.angle)) >> 8;
             return;
         }
-        match axis {
-            1 => self.x += dist << 8,
-            2 => self.y -= dist << 8,
-            3 => self.x -= dist << 8,
-            _ => self.y += dist << 8,
+        // ROM AnglePos snaps only within -14..=+14; a
+        // deeper embed keeps position (angle still
+        // updates) instead of snapping out.
+        if dist >= -GROUND_STICK {
+            match axis {
+                1 => self.x += dist << 8,
+                2 => self.y -= dist << 8,
+                3 => self.x -= dist << 8,
+                _ => self.y += dist << 8,
+            }
         }
         self.angle = ang;
     }
@@ -965,7 +1005,10 @@ impl Player {
         // 1/32 per frame, arithmetic shift (capture SYZ
         // pf480 vx-272 -> -263; truncating division
         // gives -264 and vx drifts -11 by pf493).
-        if self.yvel < 0 && self.yvel >= -JUMP_CUT {
+        // Hurt knockback flight takes no air drag
+        // (capture MZ pf810-831: vx512 constant while
+        // vy rises -1024..-16; port decayed to 262).
+        if !self.hurt_state && self.yvel < 0 && self.yvel >= -JUMP_CUT {
             self.xvel -= self.xvel >> 5;
         }
 

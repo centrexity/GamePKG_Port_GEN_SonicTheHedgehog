@@ -101,7 +101,7 @@ sonic-the-hedgehog/
   PLAN.md              this file
   LICENSE              Apache-2.0 (port code)
   sonic-the-hedgehog/  the package recipe
-    manifest.toml      com.gamepkg.sonic-the-hedgehog, GEN title, ROM entry
+    manifest.toml      com.sirdorksalot.sonic1, GEN title, ROM entry
     NOTICE             attribution
     LICENSE            Apache-2.0
     source/
@@ -1835,16 +1835,224 @@ banned-std comments only in guest.
 Completeness: NOT complete. Level demos not
 full-length; blockers above exact.
 
+## Phase: playthrough proof v7 (2026-12-22, local only)
 
-## GitHub push record (2026-12-22)
+Artifacts: sonic-verification/playthrough-v7/ (complete-*.rle,
+replay-complete.sh/.txt, batch_*.sh, logs/, *-dis.txt ROM
+disassembly notes). No git/commits/pushes/catalog in this
+phase; s1disasm untouched.
 
-Jeffrey directed the port be pushed to the dedicated
-repository `centrexity/GamePKG_Port_GEN_SonicTheHedgehog`
-as SirDorksAlot, superseding the earlier local-only
-direction above for this repository. The reserved
-package ID `com.gamepkg.sonic-the-hedgehog` was adopted
-in `manifest.toml` and this plan (previously
-`com.sirdorksalot.sonic1` locally). Catalog registration
-in GamePKG_Ports is a separate step and has not been
-done. No signed package or release exists. Completeness
-remains NOT complete per the records above.
+- Inherited killed attempt: batches a/b replanned most acts
+  on the demo-v7 guest (v6 records all regressed); guest
+  diff vs backup-src-preplanner was dev-only
+  (sonic.rs dev_strip_level planner flag, main.rs planner).
+- Planner4 (dev only) fixes: on-object reserve/bonus,
+  boss-fight proximity + past-capsule penalty, fell-past-
+  goal penalty, prefix waypoint skipping, flags in
+  diversity key, nav cells for new solid ids. These
+  cracked LZ3 and MZ3 (boss 8->0 in-act) and SLZ1.
+- Guest fixes, ROM-disassembly evidenced (ObjPtr table
+  $D382, entry id-1; capstone tool-only):
+  $59 elevator ($10AD2/$10B0A table: stand-triggered
+  up/down/diag, travel 2*table byte<<2, subtype>=$80
+  spawner period (subtype&$7F)*6 spawning $0E);
+  $5B staircase ($10E90: 4 steps, offsets ramp
+  [v,v/2,v/4,v/2] to $80 after stand/contact timers;
+  single stepped solid, render approximation);
+  $46 MZ block ($E7D0 static/oscillator/falling solid)
+  + $51 breakable brick ($FC92);
+  $69 SBZ trapdoor ($15730), $6C disappearing platform
+  ($15FF8), $70 girder ($1652A cycle table $16608).
+  Unit tests for each. SLZ2 record regressed under the
+  correct elevator and is being replanned.
+- Complete in-act replay-verified full mode so far:
+  GHZ1/2/3 (boss), MZ1, MZ3 (boss), SYZ1, SYZ2 giant
+  ring emerald (89 rings), SYZ3 (boss), LZ1, LZ2,
+  LZ3 (boss), SLZ1, SBZ2, SBZ3, FZ (boss + ending).
+  Remaining: MZ2, SLZ2, SLZ3 (+boss), SBZ1.
+- Final v7 result (supersedes "remaining" above):
+  MZ2 completed (beam256/seg16 config, 9427f replay,
+  rings 32) and SLZ2 completed (upper seesaw route
+  waypoints, 2078f, rings 27) after the draft record.
+  17/19 acts complete in-act, deaths 0, replay-verified
+  full mode on final guest (replay-complete.txt):
+  GHZ1 1826f, GHZ2 1487f, GHZ3 1973f boss 8->0,
+  MZ1 5969f, MZ2 9427f, MZ3 2613f boss 0,
+  SYZ1 3050f, SYZ2 giant ring (enter f4986, 89 rings,
+  emerald 000001, exit f5976 into SYZ3), SYZ3 3654f
+  boss 0, LZ1 6150f, LZ2 4841f, LZ3 3367f boss 0,
+  SLZ1 3247f, SLZ2 2078f, SBZ2 6366f, SBZ3 5271f
+  into FZ, FZ boss 0 + ending=1 (mode 10 at 4000f).
+  Bosses in-act: GHZ3, MZ3, SYZ3, LZ3, FZ = 5 of the
+  6 act bosses (SLZ3 boss not reached in-act).
+- Incomplete, planner-limit verdicts (not proven guest
+  gaps): SLZ3 best_x 2805 middle spring wall / 2677
+  lower seesaw gate across ~10 searches (configs A/B,
+  waypoints upper+lower, prefixes); warp diagnostic
+  from staircase 3472,1480 traverses to 7413,1439,
+  boss arena unreached. Seesaw double-trigger timing
+  (ball side flip) is the suspected planner gate.
+  SBZ1 best_x 7487 lower route across ~8 searches;
+  warp diagnostic from 7600,1300 completes to signpost
+  8802, so the end segment is traversable in guest;
+  reaching it in one beam is the limit. $6E/$6F and
+  other SBZ ids remain inert/unimplemented; $4C lava
+  geyser spawner decoded, not implemented.
+- Regressions (verify-v7.log, step-align-v7.txt):
+  builds zero warnings default + dev-tools; tests
+  167 lib + 1 bin both feature sets; hostcheck 0;
+  rom-check 19/19; determinism unchanged boot600
+  740e966b/ec379659, demo0-600 69450e7a/2de12b61;
+  SS demo GOAL f1365 rings 44 exit f1463; pixel pins
+  title/GHZ/SS120/SS600 100.0000%; step_align
+  unchanged GHZ pf1974 / MZ pf728 / SYZ pf896;
+  guest greps comments only, no ROM/assets in source;
+  frametimes mean ~1.9ms, one SBZ1 run had 2
+  non-repeating host spikes (worst 28.064ms; repeat
+  run same hash worst 4.568ms, 0 over 10ms).
+
+## Final verification (coordinator rerun, 2026-12-22, local only)
+- Build zero warnings; tests 167 lib + 1 bin pass, default
+  and --features dev-tools. Hostcheck 0 errors vs GamePKG
+  0.1.38. rom-check 19/19 levels, PLC 189/189, music
+  19/19, SFX 49/49; ROM MD5 1bc674be034e43c96b86487ac69d9293
+  (REV00). Greps: derive only in dev bin main.rs, unsafe
+  comments only in guest, no ROM/assets in source.
+- Determinism x2 boot600 frame 740e966b audio ec379659.
+- GHZ1 frametimes 3600f: mean 1.870-1.887ms, p50 ~1.87,
+  p99 2.17-2.42, worst 5.132ms, over10ms 0, identical
+  hash 66af75db. Zero reproducible frames over 10ms;
+  solid 60fps (~11% of 16.667ms budget). Hardware
+  acceleration posture unchanged: host Vulkan draw_image
+  present scale 1-4 is the accelerated path; SIMD chant
+  mixing hash-identical; GPU shader ops rejected (signed
+  shader pipeline, pixel-identity risk, no benefit at
+  p50 ~1.9ms software VDP). Output pixel/audio-identical.
+- Playthrough v7: 17/19 acts complete in-act, deaths 0,
+  replay-verified full mode (playthrough-v7/complete-*.rle
+  + replay-complete.sh/.txt). Bosses in-act GHZ3/MZ3/SYZ3/
+  LZ3/FZ (5/6 act bosses; SLZ3 boss unreached). Giant-ring
+  emerald SYZ2 (89 rings, SS enter f4986, emerald 000001,
+  exit to SYZ3) and ending (FZ boss 0, ending=1) proven.
+  Incomplete: SLZ3 best_x 2805, SBZ1 best_x 7487 —
+  planner-limit verdicts with warp-diagnostic traversals,
+  not proven guest gaps.
+- Pixel 100.0000%: Sega, Presents, title, GHZ, SS pinned
+  pairs. SS demo capture-exact GOAL1365/44/exit1463.
+  Level demos NOT full-length: GHZ pf1974, MZ pf728,
+  SYZ pf896 of pf1994, exact blockers in demo-v7 record.
+- Completeness: NOT complete, not claimed on hashes alone
+  (Blast Corps lesson). Remaining: SLZ3/SBZ1 in-act proof
+  + SLZ3 boss; level-demo full-length sync (GHZ angle-
+  transition timing, MZ pf582 accel rule, SYZ ceiling-run
+  gsp); SS late BG/anim phase <=~2.7% lag-aligned;
+  unimplemented objects $4C/$6E and SBZ $66-$68/$6A/$6B/
+  $6D/$6F (inert), zone art variants $52/$57, shield
+  routine4 orbit; GitHub/dedicated-repo/catalog deferred
+  (local only); s1disasm checkout blocked/untouched.
+
+## Phase v8 — remaining objects, demo physics, planner5, replan (2026-12-22)
+
+Jeffrey: push phase update to the dedicated Sonic repo as
+SirDorksAlot, continue to 100%, solid 60 fps, hardware
+acceleration where it genuinely helps, **do not touch
+GamePKG_Ports**. Push checkpoints in this phase were blocked by
+a fresh execution-risk flag on inspecting the Sonic clone tree;
+clone processing stopped pending renewed plain-words approval,
+so this phase's work is integrated locally and not yet pushed.
+Last verified pushed state remains main `64957ba`.
+
+### Planner / acts
+- Dev-only planner5: persistent best-first frontier, island
+  reserves, elite archive + stagnation restarts, visited
+  signatures, fine-timing macros, mechanism bonuses (seesaw,
+  boss, elevator, tube mouth, underwater air), nav-field fixes.
+  Root nav bug: wall-face cells were standable, converging
+  search on SLZ3's impassable middle spring wall.
+- Guest gaps found by replanning and fixed with ROM evidence:
+  SBZ $66 wheel grab (SolidObject pushing bit, grounded
+  side-push to centre∓48; was standing + centre∓59 pinning
+  SBZ1 x1365), MZ $31 block (real travel table/widths/button
+  behaviour; was 32×32 oscillator), MZ $30 platform (offset
+  144 start, button latch, oscillator types), SBZ $72
+  teleporter (ROM waypoint table $168AC, tube transport,
+  50-ring subtype-7 gate, arrival velocity; was invented
+  instant teleport). $30/$31 fixes invalidated the prior MZ3
+  record; MZ3 was replanned and completes again (frame 2438,
+  boss 0, rings 27).
+- **16/19 acts replay-verified complete in-act** on the final
+  guest (pad bits only, deaths 0, no cheats/warps): GHZ1/2/3,
+  MZ3, SYZ1/2/3, LZ1/2/3, SLZ1/2/3, SBZ2, SBZ3, Final Zone.
+  SLZ3 boss and SBZ2 teleporter route now proven; giant-ring
+  emerald and ending re-proven. Bosses hit to 0: GHZ3, MZ3,
+  SYZ3, SLZ3, FZ; LZ3 boss auto-defeats on fight timer
+  (boss_min_hits 7) before capsule.
+- Incomplete: MZ1 (best_x 4085; wall column x~3973–3989 +
+  ceiling slab), MZ2 (gate1 pillar; apex feet 801 vs top 804,
+  centre pinned x1621 — possible guest side-collision/ceiling
+  inaccuracy or unfound route; needs capture evidence), SBZ1
+  (best_x 6934; final lower segment x6934→8800 not found;
+  disclosed warp diagnostic traverses east of x4800 in-guest,
+  never counted).
+
+### Demo sync (pf1994, first err>24)
+- ROM fixes: AnglePos quadrant boundaries (floor $E0–$20,
+  left $21–$5F, ceiling $60–$A0, right $A1–$DF), ROM FindWall
+  for wall quadrants / FindFloor for ceiling, platform
+  pre-landing ($2F/$56 feet within top−5..top+10), no air drag
+  in hurt knockback. Floor-quadrant FindFloor was tried and
+  reverted: flipped full block at GHZ flat ground gives dist17
+  and wrongly ungrounds Sonic vs capture — unresolved ROM/data
+  paradox, recorded.
+- GHZ pf1974 → **pf1911** (sustained pf1925): channel gsp
+  sequence now correct through gsp2028, but ~1.5px entry offset
+  makes angle transitions late, accumulating dgsp+91.
+- MZ pf728 → **pf1102** (sustained pf1110): platform
+  support/leave timing ~pf1010 vs capture pf1014, then slope
+  gsp accumulation.
+- SYZ pf896 → **pf917** (sustained pf947): ceiling-run gsp
+  −1918 vs capture −1904, second-bumper dy offset.
+- SS demo remains capture-exact (GOAL 1365, rings 44, exit
+  1463). Level demos are **not** full-length yet.
+
+### Objects / residuals
+- Implemented: $4C lava geyser + $4D column, $66 wheel, $67
+  orbit disc, $68 conveyor zone (invisible), $6A electric orb,
+  $6B sliding door, $6D flame jet, $6E spark, $6F waypoint
+  platform chain, shield $38 routine-4 stars/orbit, $52/$57
+  zone art variants + $52 movement, $30/$31 MZ, $72 teleporter.
+  Attribution 125/125.
+- Remaining approximations: $4C subtype-0 parent launch (no
+  placements), $6A/$6D exact React sizes, $6B MZ branch (no MZ
+  placements), $57 exact React/standing, $52 type3/5 wall stop
+  (512px guard), $30 type-3 toggle simplification, button hold
+  timing, $46 width. SS late BG/anim phase measured ~2.6–2.7%
+  and evidenced as capture-lag/deformation artifact, not a
+  proven port bug; early SS pins stay 100.0000%.
+
+### Verification (final guest, fresh binary)
+- 178 lib + 1 bin tests pass, zero warnings, hostcheck
+  0 errors, guest greps clean (derive/unsafe/banned std only
+  comments/dev), rom-check 19/19 levels, 189/189 PLC, 19/19
+  music, 49/49 SFX, DAC 3/3, attribution 125/125.
+- Pixel pins title/GHZ/SS120/SS600 100.0000% (0 diff) on the
+  final binary; Sega/Presents pins unchanged from prior phase.
+- Determinism: boot600 frame 740e966b audio ec379659;
+  demo0-600 frame 69450e7a audio 2de12b61; SS120 dc2d8ab2,
+  SS600 f0c1153b (twice identical).
+- Frame times fresh/unloaded, 3600×3: GHZ1 mean 1.86–1.88 ms,
+  MZ1 1.89–1.92, LZ1 1.86–1.88, SBZ1 1.85–1.86, heavy
+  2.01–2.02; p99 ≤3.09 ms; zero reproducible frames >10 ms
+  (two non-repeating host spikes: LZ1 run1 26.2 ms ×2, heavy
+  run2 12.4 ms; repeat runs zero). Solid 60 fps.
+- Hardware acceleration posture unchanged: host Vulkan
+  draw_image present is the accelerated path, SIMD chant
+  mixing hash-identical, GPU shader ops rejected with reason.
+
+**Honest completeness: not complete.** 16/19 acts, demos not
+full-length, residual object approximations above, no signed
+package, no catalog entry, phase-v8 not yet pushed (clone
+execution-risk approval pending). Next: renewed approval to
+process the clone and push; MZ1/MZ2/SBZ1 completion; demo
+blockers above; residual object exactness; signed-package run
+only when Jeffrey directs it.

@@ -99,6 +99,18 @@ pub const ID_MZ_BLOCK46: u8 = 0x46;
 /// 0x51: MZ breakable brick (ROM $FC92): solid, breaks
 /// when stood on while rolling (points chain $F7D0).
 pub const ID_MZ_BRICK: u8 = 0x51;
+/// 0x69: SBZ trapdoor (ROM $15730): solid toggling
+/// frame; subtype <$80 large (span 75, top y-12, period
+/// (subtype&$F)*60), >=$80 small (span 27, top y-7,
+/// period (subtype&$F)*6, frame-counter phase).
+pub const ID_TRAPDOOR: u8 = 0x69;
+/// 0x6C: SBZ disappearing platform (ROM $15FF8): solid
+/// span 16, toggles with period ((subtype&$F)+1)*128.
+pub const ID_DISAPPEAR_PLATFORM: u8 = 0x6C;
+/// 0x70: SBZ girder platform (ROM $1652A): solid span
+/// 107 top y-24, velocity cycle table $16608
+/// (right 96f, down 48f, left/up 96f, up 24f, 7f pauses).
+pub const ID_GIRDER: u8 = 0x70;
 pub const ID_CIRCLING_PLATFORM: u8 = 0x5A;
 pub const ID_FAN: u8 = 0x5D;
 pub const ID_SEESAW: u8 = 0x5E;
@@ -129,13 +141,46 @@ pub const ID_COLLAPSING_FLOOR: u8 = 0x53;
 /// 0x61: LZ solid block/door (ROM code $11FD4, mappings
 /// $121C2). Solid; button-driven sliding not yet bound.
 pub const ID_LZ_BLOCK: u8 = 0x61;
+/// 0x4C: MZ lava geyser base/spawner (ROM $ED84):
+/// every 120f, if Sonic is above within 368px, spawns
+/// the $4D column; subtype 1 in all placements.
+/// 0x4D: geyser column head/segment (ROM $EE70).
+/// (0x4D was previously mislabelled ID_BOSS_MZ; the MZ
+/// boss is zones.rs state, not this object.)
+pub const ID_LAVA_GEYSER: u8 = 0x4C;
+pub const ID_LAVA_GEYSER_COLUMN: u8 = 0x4D;
+/// 0x66: SBZ rotating wheel (ROM $1509A): solid disc
+/// frame 0-15 rotating 1 step/8f, grabs a grounded
+/// Sonic pushing its side at frame 14/7 (SolidObject
+/// pushing bit #5, ROM $1513E) and carries him around the
+/// rim (radius 32), releasing at frame 4/7; a button
+/// byte (subtype index) reverses the rotation.
+/// 0x67: SBZ orbiting disc (ROM $154E2): orbits its
+/// origin radius 24, angle += subtype-high*2/frame,
+/// clamps Sonic ground speed in a +-72px box.
+/// 0x68: SBZ invisible conveyor zone (ROM $1568E):
+/// pushes a grounded Sonic +-2/4 px/frame.
+/// 0x6A: SBZ electric orb (ROM $1597C).
+/// 0x6B: SBZ sliding solid block/door (ROM $15C12).
+/// 0x6D: SBZ flame jet (ROM $E4E0), subtype $43.
+/// 0x6E: SBZ electric spark (ROM $16146).
+/// 0x6F: SBZ waypoint platform chain (ROM $1626A):
+/// subtype >= $80 spawns 8 small platforms that loop
+/// a rectangular waypoint path at 1px/frame.
+pub const ID_SBZ_WHEEL: u8 = 0x66;
+pub const ID_SBZ_ORBIT: u8 = 0x67;
+pub const ID_SBZ_CONVEYOR_ZONE: u8 = 0x68;
+pub const ID_ELECTRIC_ORB: u8 = 0x6A;
+pub const ID_SLIDING_BLOCK: u8 = 0x6B;
+pub const ID_FLAME_JET: u8 = 0x6D;
+pub const ID_ELECTRIC_SPARK: u8 = 0x6E;
+pub const ID_WAYPOINT_PLATFORM: u8 = 0x6F;
 pub const ID_CATERKILLER: u8 = 0x78;
 pub const ID_LAMPPOST: u8 = 0x79;
 pub const ID_HIDDEN_BONUS: u8 = 0x7D;
 // UNVERIFIED: remaining zone-boss ids (MZ/LZ/SLZ/SYZ Eggman variants) could
 // not be confirmed from the pages consulted; the generic boss behaviour is
 // keyed to these plus ID_BOSS_GHZ so integration can remap in one place.
-pub const ID_BOSS_MZ: u8 = 0x4D;
 pub const ID_BOSS_LZ: u8 = 0x4A;
 pub const ID_BOSS_SLZ: u8 = 0x45;
 pub const ID_BOSS_SYZ: u8 = 0x4F;
@@ -247,6 +292,16 @@ pub const MAX_OBJECTS: usize = 128;
 
 pub struct ObjectManager {
     slots: Vec<Option<Object>>,
+    /// Button byte array $FFF7E0 as a bitmask (bit =
+    /// button index), set by ButtonPressed events and
+    /// held 180f (ROM: momentary while stood on; the
+    /// port button object emits once per press).
+    buttons: u16,
+    button_timers: [i16; 16],
+    /// Sonic position trail (ROM $FFCB00) for the $38
+    /// invincibility stars, newest last.
+    trail: [(i32, i32); 64],
+    trail_len: usize,
 }
 
 impl ObjectManager {
@@ -257,7 +312,13 @@ impl ObjectManager {
             slots.push(None);
             i += 1;
         }
-        ObjectManager { slots }
+        ObjectManager {
+            slots,
+            buttons: 0,
+            button_timers: [0; 16],
+            trail: [(0, 0); 64],
+            trail_len: 0,
+        }
     }
 
     /// Spawn into the first free slot. Returns the slot index.
@@ -279,22 +340,6 @@ impl ObjectManager {
             idx += 1;
         }
         None
-    }
-
-    /// Set the re-trigger cooldown on a loaded teleporter
-    /// at (x_px, y_px) (arrival anti-chain).
-    pub fn teleporter_cooldown(&mut self, x_px: i32, y_px: i32, frames: i32) {
-        for slot in self.slots.iter_mut() {
-            if let Some(obj) = slot {
-                if obj.alive
-                    && obj.id == ID_TELEPORTER
-                    && obj.x_px() == x_px
-                    && obj.y_px() == y_px
-                {
-                    obj.extra[0] = frames as i16;
-                }
-            }
-        }
     }
 
     pub fn delete(&mut self, idx: usize) {
@@ -390,12 +435,86 @@ fn init_defaults(obj: &mut Object) {
             obj.width = 24;
             obj.height = 24;
         }
+        ID_MZ_BLOCK => {
+            // ROM $B67C: multi-piece vertical block.
+            // Subtype >= $80: button index / new subtype
+            // from table $B694 (s$80 -> button 0, sub 0).
+            // Travel by subtype low nibble, table $B6A4
+            // (8.8 words): 112/160/80/120/56/88/184/112.
+            // Width/frame table $B792 by (subtype>>3)&$E:
+            // (56,0)/(48,9)/(16,10). Solid height 12
+            // (SolidObject d2=12 at $B7AC), top y-12.
+            // Offset $32 (8.8, held in xvel) starts at
+            // travel for low 0, else 0; y = origin+offset.
+            let mut subtype = obj.subtype;
+            let mut button: i16 = 0;
+            if subtype >= 0x80 {
+                let idx = (subtype & 0x7F) as usize;
+                let pairs: [(i16, u8); 3] =
+                    [(0, 0), (1, 0), (2, 0)];
+                if idx < pairs.len() {
+                    button = pairs[idx].0;
+                    subtype = pairs[idx].1;
+                } else {
+                    button = idx as i16;
+                    subtype = 0;
+                }
+                obj.subtype = subtype;
+            }
+            let low = subtype & 0x0F;
+            const TRAVEL: [i16; 8] =
+                [112, 160, 80, 120, 56, 88, 184, 112];
+            let travel = TRAVEL[(low.min(7)) as usize];
+            let (w, f) = match (subtype >> 3) & 0x0E {
+                0 => (56u8, 0u8),
+                2 => (48, 9),
+                _ => (16, 10),
+            };
+            obj.width = w;
+            obj.height = 12;
+            obj.frame = f;
+            obj.extra[1] = low as i16;
+            obj.extra[4] = travel;
+            obj.extra[5] = 0;
+            obj.extra[6] = 0;
+            obj.extra[7] = button;
+            obj.xvel = if low == 0 {
+                (travel as i32) << 8
+            } else {
+                0
+            };
+            obj.y += obj.xvel;
+            obj.yvel = 0;
+        }
+        ID_MZ_PLATFORM2 => {
+            // ROM $B39E: multi-piece vertical platform.
+            // Subtype < 3: frame 0, SolidObject height
+            // 72 ($B494); subtype >= 3: frame 2, height
+            // 56 ($B4BA). Solid half-width 32 (d1=43 =
+            // width+11). Offset $32 starts $90=144 and
+            // y = origin-offset for movement types 3/4.
+            obj.width = 32;
+            if obj.subtype < 3 {
+                obj.height = 72;
+                obj.frame = 0;
+            } else {
+                obj.height = 56;
+                obj.frame = 2;
+            }
+            obj.extra[1] = (obj.subtype & 0x0F) as i16;
+            obj.extra[4] = 144;
+            obj.extra[5] = 0;
+            obj.extra[6] = 0;
+            obj.extra[7] = (obj.subtype >> 4) as i16;
+            if matches!(obj.subtype & 0x07, 3 | 4)
+                && obj.subtype & 0x08 == 0
+            {
+                obj.y -= 144 << 8;
+            }
+        }
         ID_PLATFORM | ID_CIRCLING_PLATFORM | ID_MOVING_BLOCK
-        | ID_SYZ_BLOCK | ID_MZ_PLATFORM | ID_MZ_PLATFORM2 | ID_MZ_BLOCK
-        | ID_MZ_STATIC => {
-            obj.width = if obj.id == ID_MZ_BLOCK {
-                32
-            } else if obj.id == ID_MOVING_BLOCK {
+        | ID_SYZ_BLOCK | ID_MZ_PLATFORM | ID_MZ_STATIC => {
+            obj.width = if obj.id == ID_MOVING_BLOCK {
                 // Capture SYZ subtype 0: Sonic lands at
                 // centre+28, supported to centre+45, leaves
                 // at centre+49, so solid half width 48.
@@ -411,13 +530,11 @@ fn init_defaults(obj: &mut Object) {
             } else {
                 24
             };
-            obj.height = if obj.id == ID_MZ_BLOCK {
-                32
-            } else if obj.id == ID_MOVING_BLOCK {
+            obj.height = if obj.id == ID_MOVING_BLOCK {
                 // Capture SYZ pf422: block y963, height
                 // radius 16, top 947, Sonic y928.97.
                 16
-            } else if obj.id == ID_MZ_PLATFORM || obj.id == ID_MZ_PLATFORM2 {
+            } else if obj.id == ID_MZ_PLATFORM {
                 // Capture MZ demo pf476: platform y650,
                 // Sonic lands feet at 601 (top = y-49).
                 49
@@ -455,7 +572,7 @@ fn init_defaults(obj: &mut Object) {
             obj.width = 32;
             obj.height = 8;
         }
-        ID_BOSS_GHZ | ID_BOSS_MZ | ID_BOSS_LZ | ID_BOSS_SLZ | ID_BOSS_SYZ => {
+        ID_BOSS_GHZ | ID_BOSS_LZ | ID_BOSS_SLZ | ID_BOSS_SYZ => {
             obj.width = 24;
             obj.height = 24;
             obj.extra[4] = BOSS_HITS;
@@ -567,10 +684,17 @@ fn init_defaults(obj: &mut Object) {
             obj.extra[0] = (obj.subtype & 0xF0) as i16;
         }
         ID_SHIELD => {
+            // Subtype 0 = shield; 1-4 = invincibility
+            // stars (routine 4, gfx $055C).
             obj.width = 16;
             obj.height = 16;
             obj.frame = 0;
-            obj.anim = 0;
+            obj.anim = obj.subtype.min(4);
+            if obj.subtype >= 1 {
+                obj.routine = 4;
+                obj.gfx_word = 0x055C;
+                obj.map_off = 0x143B2;
+            }
         }
         ID_COLLAPSING_FLOOR => {
             obj.width = 32;
@@ -631,6 +755,40 @@ fn init_defaults(obj: &mut Object) {
             obj.frame = 0;
             obj.extra[1] = (obj.subtype & 0x07) as i16;
         }
+        ID_TRAPDOOR => {
+            if obj.subtype >= 0x80 {
+                obj.width = 27;
+                obj.height = 7;
+                obj.extra[4] = ((obj.subtype & 0x0F) as i16) * 6;
+                obj.extra[5] =
+                    ((((obj.subtype & 0x70) as i32) + 0x10) << 2) as i16;
+            } else {
+                obj.width = 75;
+                obj.height = 12;
+                obj.extra[4] = ((obj.subtype & 0x0F) as i16) * 60;
+                obj.extra[5] = 0;
+            }
+            obj.extra[0] = obj.extra[4]; // countdown
+            obj.extra[1] = 0; // open flag
+        }
+        ID_DISAPPEAR_PLATFORM => {
+            obj.width = 16;
+            obj.height = 8;
+            let period = (((obj.subtype & 0x0F) as i32) + 1) * 128;
+            obj.extra[4] = period as i16;
+            obj.extra[5] = (((obj.subtype & 0xF0) as i32)
+                * (period + 128)
+                >> 8) as i16;
+            obj.extra[0] = obj.extra[4];
+            obj.extra[1] = 0;
+        }
+        ID_GIRDER => {
+            obj.width = 107;
+            obj.height = 24;
+            obj.extra[0] = 0; // cycle index
+            obj.extra[1] = 7; // pause countdown $3A
+            obj.extra[4] = 0; // duration $34
+        }
         ID_LZ_BLOCK => {
             obj.width = 16;
             obj.height = 16;
@@ -639,6 +797,102 @@ fn init_defaults(obj: &mut Object) {
                 0x27 => 2,
                 _ => 0,
             };
+        }
+        ID_LAVA_GEYSER => {
+            obj.width = 56;
+            obj.height = 16;
+            obj.frame = 19;
+            obj.anim = 4;
+            obj.extra[0] = 0;
+            obj.extra[1] = 0;
+        }
+        ID_LAVA_GEYSER_COLUMN => {
+            obj.width = 32;
+            obj.height = 64;
+            obj.frame = 6;
+            obj.anim = 2;
+            obj.gfx_word = 0x63A8;
+            obj.map_off = 0x0F24A;
+        }
+        ID_SBZ_WHEEL => {
+            obj.width = 48;
+            obj.height = 48;
+            obj.frame = 0;
+            obj.extra[0] = 7;
+            obj.extra[4] = 1;
+            obj.map_off = 0x15292;
+            obj.gfx_word = 0x4348;
+        }
+        ID_SBZ_ORBIT => {
+            obj.width = 8;
+            obj.height = 8;
+            obj.frame = 0;
+            obj.extra[4] = ((obj.subtype & 0xF0) as i16) >> 5;
+            if obj.subtype & 0x0F != 0 {
+                obj.extra[5] = 16;
+                obj.extra[6] = 56;
+            } else {
+                obj.extra[5] = 24;
+                obj.extra[6] = 72;
+            }
+        }
+        ID_SBZ_CONVEYOR_ZONE => {
+            obj.width = 8;
+            obj.height = 8;
+            obj.map_off = usize::MAX;
+            obj.extra[4] = ((obj.subtype & 0xF0) as i8 as i16) >> 4;
+            obj.extra[5] = if obj.subtype & 0x0F != 0 { 56 } else { 128 };
+        }
+        ID_ELECTRIC_ORB => {
+            obj.width = 16;
+            obj.height = 16;
+            obj.frame = 0;
+            obj.extra[1] = 0;
+            obj.extra[0] = 2;
+        }
+        ID_SLIDING_BLOCK => {
+            const T: [(u8, u8, i16, u8); 5] = [
+                (64, 12, 128, 1),
+                (28, 32, 56, 3),
+                (28, 32, 64, 4),
+                (28, 32, 96, 4),
+                (128, 64, 0, 5),
+            ];
+            let idx = (((obj.subtype >> 4) & 0x07) as usize).min(4);
+            obj.width = T[idx].0;
+            obj.height = T[idx].1;
+            obj.frame = idx as u8;
+            obj.extra[4] = T[idx].2;
+            if obj.subtype >= 0x80 {
+                obj.extra[7] = (obj.subtype & 0x0F) as i16;
+                obj.extra[5] = T[idx].3 as i16;
+            } else {
+                obj.extra[7] = -1;
+                obj.extra[5] = (obj.subtype & 0x0F) as i16;
+            }
+        }
+        ID_FLAME_JET => {
+            obj.width = 12;
+            obj.height = 40;
+            obj.frame = 0;
+            obj.extra[4] = ((obj.subtype & 0xF0) as i16) * 2;
+            obj.extra[5] = ((obj.subtype & 0x0F) as i16) << 5;
+            obj.extra[0] = obj.extra[4];
+            obj.extra[1] = 0;
+        }
+        ID_ELECTRIC_SPARK => {
+            obj.width = 40;
+            obj.height = 16;
+            obj.frame = 0;
+        }
+        ID_WAYPOINT_PLATFORM => {
+            obj.width = 27;
+            obj.height = 7;
+            obj.frame = 0;
+            obj.extra[1] = ((obj.subtype >> 4) & 0x07) as i16;
+            obj.extra[0] = (obj.subtype & 0x0F) as i16;
+            obj.map_off = if obj.subtype >= 0x80 { usize::MAX } else { 0x1593A };
+            obj.gfx_word = 0x04DF;
         }
         _ => {}
     }
@@ -995,7 +1249,8 @@ pub enum ObjEvent {
     PlatformStand { dx: i32, dy: i32, top_y: i32 },
     AirBubble,
     ButtonPressed(u8),
-    Teleport(u8),
+    /// SBZ2 $72 tube trigger: subtype + source pos.
+    Teleport { subtype: u8, x: i32, y: i32 },
     /// Wind/fan/stream push velocity for this frame (fixed point).
     Push { vx: i32, vy: i32 },
     BossHit { hits_left: i16 },
@@ -1003,6 +1258,9 @@ pub enum ObjEvent {
     /// push_x (px), zero xvel/gsp (capture GHZ rock
     /// pf1003, MZ platform pillar pf707).
     SideHit { push_x: i32 },
+    /// Clamp Sonic ground speed into [min, max]
+    /// ($67 orbiting disc, ROM $155E2).
+    GroundSpeedClamp { min: i32, max: i32 },
 }
 
 /// Player/camera snapshot the object update needs. Positions in pixels.
@@ -1035,6 +1293,20 @@ pub struct ObjCtx {
     pub boss_defeated: bool,
     /// Oscillator offsets (value>>8), $FFFE60 table.
     pub osc: [i32; 8],
+    pub player_gsp: i32,
+    pub player_airborne: bool,
+    /// $72 tube transport in progress ($FFF7C8 lock).
+    pub player_teleporting: bool,
+    /// ROM internal zone ($FFFE10: 0 GHZ, 1 LZ, 2 MZ,
+    /// 3 SLZ, 4 SYZ, 5 SBZ, 6 FZ); 0xFF = unknown.
+    /// Selects $52/$57 zone art variants.
+    pub zone: u8,
+    /// Button bitmask ($FFF7E0); the manager ORs in
+    /// its own pressed-button state.
+    pub buttons: u16,
+    /// Sonic trail, newest last (manager-filled).
+    pub trail: [(i32, i32); 64],
+    pub trail_len: usize,
 }
 
 impl ObjCtx {
@@ -1056,6 +1328,41 @@ impl ObjCtx {
             player_shield: false,
             boss_defeated: true,
             osc: [0; 8],
+            player_gsp: 0,
+            player_airborne: false,
+            player_teleporting: false,
+            zone: 0xFF,
+            buttons: 0,
+            trail: [(0, 0); 64],
+            trail_len: 0,
+        }
+    }
+
+    fn copy_ctx(&self) -> ObjCtx {
+        ObjCtx {
+            player_x: self.player_x,
+            player_y: self.player_y,
+            player_rolling: self.player_rolling,
+            player_jumping: self.player_jumping,
+            player_yvel: self.player_yvel,
+            player_yvel_now: self.player_yvel_now,
+            player_dead: self.player_dead,
+            frame: self.frame,
+            camera_x: self.camera_x,
+            camera_y: self.camera_y,
+            player_xvel: self.player_xvel,
+            player_rings: self.player_rings,
+            player_invincible: self.player_invincible,
+            player_shield: self.player_shield,
+            boss_defeated: self.boss_defeated,
+            osc: self.osc,
+            player_gsp: self.player_gsp,
+            player_airborne: self.player_airborne,
+            player_teleporting: self.player_teleporting,
+            zone: self.zone,
+            buttons: self.buttons,
+            trail: self.trail,
+            trail_len: self.trail_len,
         }
     }
 }
@@ -1071,7 +1378,12 @@ struct SpawnReq {
     extra1: i16,
     extra2: i16,
     extra3: i16,
+    extra4: i16,
     extra5: i16,
+    extra6: i16,
+    extra7: i16,
+    routine: u8,
+    anim: u8,
 }
 
 fn spawn_req(id: u8, x: i32, y: i32, subtype: u8, xvel: i32, yvel: i32) -> SpawnReq {
@@ -1086,7 +1398,12 @@ fn spawn_req(id: u8, x: i32, y: i32, subtype: u8, xvel: i32, yvel: i32) -> Spawn
         extra1: 0,
         extra2: 0,
         extra3: 0,
+        extra4: 0,
         extra5: 0,
+        extra6: 0,
+        extra7: 0,
+        routine: 0,
+        anim: 0,
     }
 }
 
@@ -1217,7 +1534,7 @@ fn is_enemy(id: u8) -> bool {
 
 fn is_boss(id: u8) -> bool {
     match id {
-        ID_BOSS_GHZ | ID_BOSS_MZ | ID_BOSS_LZ | ID_BOSS_SLZ | ID_BOSS_SYZ => true,
+        ID_BOSS_GHZ | ID_BOSS_LZ | ID_BOSS_SLZ | ID_BOSS_SYZ => true,
         _ => false,
     }
 }
@@ -1261,7 +1578,35 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
 
 /// Update all objects one frame; events appended to `events`
 /// (caller clears). Player interaction (touch responses) included.
-pub fn update_objects(mgr: &mut ObjectManager, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
+pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec<ObjEvent>) {
+    // Record the Sonic trail ($FFCB00) and decay the
+    // pressed-button state ($FFF7E0) the manager owns.
+    if mgr.trail_len < 64 {
+        mgr.trail[mgr.trail_len] = (ctx_in.player_x, ctx_in.player_y);
+        mgr.trail_len += 1;
+    } else {
+        let mut i = 0;
+        while i < 63 {
+            mgr.trail[i] = mgr.trail[i + 1];
+            i += 1;
+        }
+        mgr.trail[63] = (ctx_in.player_x, ctx_in.player_y);
+    }
+    let mut b = 0;
+    while b < 16 {
+        if mgr.button_timers[b] > 0 {
+            mgr.button_timers[b] -= 1;
+            if mgr.button_timers[b] == 0 {
+                mgr.buttons &= !(1u16 << b);
+            }
+        }
+        b += 1;
+    }
+    let mut ctx_owned = ctx_in.copy_ctx();
+    ctx_owned.buttons |= mgr.buttons;
+    ctx_owned.trail = mgr.trail;
+    ctx_owned.trail_len = mgr.trail_len;
+    let ctx = &ctx_owned;
     let mut spawns: Vec<SpawnReq> = Vec::new();
     let mut idx = 0;
     while idx < MAX_OBJECTS {
@@ -1279,7 +1624,20 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx: &ObjCtx, events: &mut Vec<Ob
                     if far && obj.respawn_idx < 0 {
                         delete = true;
                     } else {
+                        let ev0 = events.len();
                         update_one(obj, ctx, events, &mut spawns);
+                        // Button presses feed the shared
+                        // $FFF7E0 state other objects read
+                        // ($66 wheel, $6B door, $52 low7).
+                        let mut ei = ev0;
+                        while ei < events.len() {
+                            if let ObjEvent::ButtonPressed(v) = events[ei] {
+                                let bit = (v & 0x0F) as usize;
+                                mgr.buttons |= 1u16 << bit;
+                                mgr.button_timers[bit] = 180;
+                            }
+                            ei += 1;
+                        }
                         if !obj.alive {
                             delete = true;
                         }
@@ -1314,8 +1672,23 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx: &ObjCtx, events: &mut Vec<Ob
                 if req.extra3 != 0 {
                     obj.extra[3] = req.extra3;
                 }
+                if req.extra4 != 0 {
+                    obj.extra[4] = req.extra4;
+                }
                 if req.extra5 != 0 {
                     obj.extra[5] = req.extra5;
+                }
+                if req.extra6 != 0 {
+                    obj.extra[6] = req.extra6;
+                }
+                if req.extra7 != 0 {
+                    obj.extra[7] = req.extra7;
+                }
+                if req.routine != 0 {
+                    obj.routine = req.routine;
+                }
+                if req.anim != 0 {
+                    obj.anim = req.anim;
                 }
             }
         }
@@ -1748,14 +2121,66 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
     }
     match obj.id {
         ID_SHIELD => {
-            // $38 routine 2 (ROM $141A0): copy Sonic's
-            // position/status every frame, animate anim 0
-            // (script $1434C speed 1: frames 1,0,2,0,3,0;
-            // capture MZ demo slot 6, frame cycle dur 2,
-            // centred on Sonic). Deletes when the shield
-            // flag clears (hurt). Anim driving is wired in
-            // sonic.rs; frame counter here is the fallback
-            // for synthetic mode (no ROM scripts).
+            if obj.subtype >= 1 {
+                // Invincibility stars (ROM routine 4
+                // $141DC): delete when invincibility
+                // ends; otherwise sit on Sonic's trail
+                // delayed (anim-1)*6 + 1 + phase entries,
+                // phase cycling 0-5 ($30 += 4 mod 24).
+                if !ctx.player_invincible {
+                    obj.alive = false;
+                    return;
+                }
+                let phase = obj.extra[0] as usize % 6;
+                obj.extra[0] = ((phase + 1) % 6) as i16;
+                let delay = (obj.subtype as usize - 1) * 6 + 1 + phase;
+                if ctx.trail_len > 0 {
+                    let idx = if delay < ctx.trail_len {
+                        ctx.trail_len - 1 - delay
+                    } else {
+                        0
+                    };
+                    obj.x = ctx.trail[idx].0 << 8;
+                    obj.y = ctx.trail[idx].1 << 8;
+                }
+                // Anim scripts $1434C: anim1 speed5
+                // frames 4-7; anim2-4 speed0 patterns
+                // with frame0 gaps.
+                let f = ctx.frame as usize;
+                obj.frame = match obj.subtype {
+                    1 => 4 + ((f / 6) % 4) as u8,
+                    2 => {
+                        const P: [u8; 24] = [
+                            4, 4, 0, 4, 4, 0, 5, 5, 0, 5, 5, 0,
+                            6, 6, 0, 6, 6, 0, 7, 7, 0, 7, 7, 0,
+                        ];
+                        P[f % 24]
+                    }
+                    3 => {
+                        const P: [u8; 24] = [
+                            4, 4, 0, 4, 0, 0, 5, 5, 0, 5, 0, 0,
+                            6, 6, 0, 6, 0, 0, 7, 7, 0, 7, 0, 0,
+                        ];
+                        P[f % 24]
+                    }
+                    _ => {
+                        const P: [u8; 24] = [
+                            4, 0, 0, 4, 0, 0, 5, 0, 0, 5, 0, 0,
+                            6, 0, 0, 6, 0, 0, 7, 0, 0, 7, 0, 0,
+                        ];
+                        P[f % 24]
+                    }
+                };
+                return;
+            }
+            // $38 routine 2 (ROM $141A4): hidden while
+            // invincible ($FE2D), deletes when the
+            // shield flag clears, else copies Sonic's
+            // position, anim 0 frames 1,0,2,0,3,0.
+            if ctx.player_invincible {
+                obj.frame = 0;
+                return;
+            }
             if !ctx.player_shield {
                 obj.alive = false;
                 return;
@@ -1802,17 +2227,36 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             }
         }
         ID_MOVING_BLOCK_52 => {
+            // Zone art (ROM $FE1A): LZ (zone 1) map
+            // $100A0/gfx $43BC height 7; SBZ (zone 5)
+            // gfx $22C0 for subtype $28 else $4460;
+            // default map $1004A/gfx $42B8.
+            if ctx.zone == 1 {
+                obj.map_off = 0x100A0;
+                obj.gfx_word = 0x43BC;
+                obj.height = 7;
+                obj.frame = 0;
+            } else if ctx.zone == 5 {
+                obj.map_off = 0x1004A;
+                obj.gfx_word = if obj.subtype == 0x28 {
+                    0x22C0
+                } else {
+                    0x4460
+                };
+            } else if ctx.zone != 0xFF {
+                obj.map_off = 0x1004A;
+                obj.gfx_word = 0x42B8;
+            }
             // Movement dispatch by subtype low nibble
             // (ROM $FEE8 table): 0 static, 1 horizontal
             // oscillator 3 (x = origin-96-/+osc3, $FF12),
             // 2/4/9 wait-for-standing then 3/5/10,
             // 3 move right 2px/f while stood on then
-            // static, 5 move right then oscillator,
-            // 6 fall, 7 button-wait (static here),
+            // static, 5 move right then fall,
+            // 6 fall, 7 button-2 wait (-> 4),
             // 8 vertical oscillator 7 (y = origin-128
-            // -/+osc7, $FFCE), 10 slide right while
-            // stood on up to 2*width then static
-            // (provisional reading of $FFEE).
+            // -/+osc7, $FFCE), 10 slide 8px/f to
+            // 2*width, wait 300f, return (-> 9).
             let origin_x = obj.extra[2] as i32;
             let origin_y = obj.extra[3] as i32;
             let old_x = obj.x;
@@ -1831,13 +2275,18 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     }
                 }
                 3 | 5 => {
-                    if stood {
-                        obj.x += 2 << 8;
+                    // ROM $FF40/$FF60: move right 1px/f
+                    // regardless of standing once
+                    // triggered (wall stop unbound: no
+                    // tile access here, travel capped at
+                    // 512px from origin as a guard).
+                    if obj.x_px() < origin_x + 512 {
+                        obj.x += 1 << 8;
                         obj.extra[2] = obj.x_px() as i16;
                     } else if obj.extra[1] == 3 {
                         obj.extra[1] = 0;
                     } else {
-                        obj.extra[1] = 1;
+                        obj.extra[1] = 6;
                     }
                 }
                 6 => {
@@ -1854,11 +2303,41 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                         + if obj.render_flip_x { osc } else { -osc })
                         << 8;
                 }
+                7 => {
+                    // ROM $FFA2: button byte 2 pressed
+                    // sends it to type 4 (wait-for-stand).
+                    if ctx.buttons & (1u16 << 2) != 0 {
+                        obj.extra[1] = 4;
+                    }
+                }
                 10 => {
-                    if stood && obj.x_px() < origin_x + obj.width as i32 * 2 {
-                        obj.x += 2 << 8;
-                    } else if stood {
-                        obj.extra[1] = 0;
+                    // ROM $FFEE: slide 8px/f (flip
+                    // reverses) to 2*actwid, wait 300f,
+                    // slide back, return to type 9.
+                    // extra[6]=phase, extra[7]=timer.
+                    let dir = if obj.render_flip_x { -1 } else { 1 };
+                    let travel = obj.width as i32 * 2;
+                    let off = (obj.x_px() - origin_x) * dir;
+                    match obj.extra[6] {
+                        0 => {
+                            if off < travel {
+                                obj.x += dir * 8 << 8;
+                                obj.extra[7] = 300;
+                            } else {
+                                obj.extra[7] -= 1;
+                                if obj.extra[7] <= 0 {
+                                    obj.extra[6] = 1;
+                                }
+                            }
+                        }
+                        _ => {
+                            if off > 0 {
+                                obj.x -= dir * 8 << 8;
+                            } else {
+                                obj.extra[6] = 0;
+                                obj.extra[1] = 9;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1914,6 +2393,60 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 obj.alive = false;
                 return;
             }
+            solid_interact(obj, ctx, events);
+        }
+        ID_TRAPDOOR | ID_DISAPPEAR_PLATFORM => {
+            // Toggle solid/open. Trapdoor small variant
+            // phase-syncs to the frame counter (ROM
+            // $1582E); others count down from spawn.
+            let period = obj.extra[4] as i32;
+            if period > 0 {
+                if obj.id == ID_TRAPDOOR && obj.subtype >= 0x80 {
+                    let mask = obj.extra[5] as i32 - 1;
+                    let phase = (ctx.frame as i32) & mask.max(0);
+                    obj.extra[1] =
+                        ((phase / period.max(1)) & 1) as i16;
+                } else {
+                    obj.extra[0] -= 1;
+                    if obj.extra[0] < 0 {
+                        obj.extra[0] = period as i16;
+                        obj.extra[1] ^= 1;
+                    }
+                }
+            }
+            obj.frame = obj.extra[1] as u8;
+            if obj.extra[1] == 0 {
+                solid_interact(obj, ctx, events);
+            }
+        }
+        ID_GIRDER => {
+            const CYCLE: [(i32, i32, i16); 4] = [
+                (0x100, 0, 96),
+                (0, 0x100, 48),
+                (-0x100, -0x40, 96),
+                (0, -0x100, 24),
+            ];
+            let old_x = obj.x;
+            let old_y = obj.y;
+            if obj.extra[1] > 0 {
+                obj.extra[1] -= 1;
+                if obj.extra[1] == 0 && obj.extra[4] == 0 {
+                    let c = CYCLE[(obj.extra[0] & 3) as usize];
+                    obj.xvel = c.0;
+                    obj.yvel = c.1;
+                    obj.extra[4] = c.2;
+                    obj.extra[0] = (obj.extra[0] + 1) & 3;
+                }
+            } else if obj.extra[4] > 0 {
+                obj.x += obj.xvel;
+                obj.y += obj.yvel;
+                obj.extra[4] -= 1;
+                if obj.extra[4] == 0 {
+                    obj.extra[1] = 7;
+                }
+            }
+            obj.dx = obj.x - old_x;
+            obj.dy = obj.y - old_y;
             solid_interact(obj, ctx, events);
         }
         ID_ELEVATOR => {
@@ -2078,6 +2611,17 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     r -= 1;
                 }
             }
+            // Zone art (ROM $1079A): LZ (zone 1) map
+            // $1095E/gfx $0310 frames parent1/child0/
+            // centre2; elsewhere map $10956/gfx $03BA
+            // single frame, collision $98 (hurt).
+            if ctx.zone == 1 {
+                obj.map_off = 0x1095E;
+                obj.gfx_word = 0x0310;
+            } else if ctx.zone != 0xFF {
+                obj.map_off = 0x10956;
+                obj.gfx_word = 0x03BA;
+            }
             let radius = if is_child {
                 obj.extra[5] as i32
             } else {
@@ -2095,11 +2639,25 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 + sin256(angle) * radius;
             obj.dx = obj.x - old_x;
             obj.dy = obj.y - old_y;
-            obj.frame = if is_child {
+            obj.frame = if ctx.zone != 1 && ctx.zone != 0xFF {
+                0
+            } else if is_child {
                 if radius == 0 { 2 } else { 0 }
             } else {
                 1
             };
+            if ctx.zone != 1
+                && ctx.zone != 0xFF
+                && radius > 0
+                && !ctx.player_dead
+                && !standing_on(obj, ctx)
+                && overlaps(obj, ctx)
+            {
+                events.push(ObjEvent::Hurt {
+                    source_x: obj.x_px(),
+                    spikes: false,
+                });
+            }
             if radius > 0 && !ctx.player_dead && standing_on(obj, ctx) {
                 // Platform-object top only; side collision
                 // on the narrow spoke platforms blocked
@@ -2108,9 +2666,756 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 emit_stand(obj, ctx, events);
             }
         }
+        ID_LAVA_GEYSER => {
+            // ROM $ED84: timer check every 120f; trigger
+            // when Sonic is above the base within 368px.
+            match obj.extra[1] {
+                0 => {
+                    obj.extra[0] -= 1;
+                    if obj.extra[0] < 0 {
+                        obj.extra[0] = 120;
+                        let dy = obj.y_px() - ctx.player_y;
+                        if dy > 0 && dy < 368 {
+                            obj.extra[1] = 1;
+                        }
+                    }
+                }
+                1 => {
+                    obj.extra[1] = 2;
+                    let mut req = spawn_req(
+                        ID_LAVA_GEYSER_COLUMN,
+                        obj.x_px(),
+                        obj.y_px(),
+                        obj.subtype,
+                        0,
+                        0,
+                    );
+                    req.extra1 = 0;
+                    req.extra3 = obj.y_px() as i16;
+                    spawns.push(req);
+                }
+                _ => {}
+            }
+            obj.frame = 19;
+        }
+        ID_LAVA_GEYSER_COLUMN => {
+            // ROM $EE70. extra[1]: 0 head, 1 segment,
+            // 2 second head; extra[3]=base y;
+            // extra[6]=initialised.
+            let origin_y = obj.extra[3] as i32;
+            if obj.extra[6] == 0 {
+                obj.extra[6] = 1;
+                if obj.extra[1] == 0 {
+                    if obj.subtype != 0 {
+                        obj.y -= 592 << 8;
+                    }
+                    let mut seg = spawn_req(
+                        ID_LAVA_GEYSER_COLUMN,
+                        obj.x_px(),
+                        obj.y_px() + 96,
+                        0,
+                        0,
+                        0,
+                    );
+                    seg.extra1 = 1;
+                    seg.extra3 = origin_y as i16;
+                    spawns.push(seg);
+                    if obj.subtype != 0 {
+                        let mut head2 = spawn_req(
+                            ID_LAVA_GEYSER_COLUMN,
+                            obj.x_px(),
+                            obj.y_px() + 256,
+                            1,
+                            0,
+                            0,
+                        );
+                        head2.extra1 = 2;
+                        head2.extra3 = origin_y as i16;
+                        spawns.push(head2);
+                    }
+                    obj.yvel = if obj.subtype != 0 {
+                        0
+                    } else {
+                        -0x500
+                    };
+                }
+            }
+            obj.yvel += 0x18;
+            obj.y += obj.yvel;
+            obj.dy = obj.yvel;
+            let cycle = ((ctx.frame / 3) % 2) as u8;
+            obj.frame = match obj.extra[1] {
+                1 => 14 + ((ctx.frame / 8) % 3) as u8,
+                2 => 17 + cycle,
+                _ => 6 + cycle,
+            };
+            let top_y = if obj.extra[1] == 1 {
+                obj.y_px() - 96
+            } else {
+                obj.y_px()
+            };
+            if top_y > origin_y {
+                obj.alive = false;
+                return;
+            }
+            // Only the segment carries collision $93.
+            if obj.extra[1] == 1
+                && !ctx.player_dead
+                && overlaps(obj, ctx)
+            {
+                events.push(ObjEvent::Hurt {
+                    source_x: obj.x_px(),
+                    spikes: false,
+                });
+            }
+        }
+        ID_SBZ_WHEEL => {
+            const RIM: [(i32, i32); 16] = [
+                (-32, 0), (-30, 14), (-24, 24), (-14, 30),
+                (0, 32), (14, 30), (24, 24), (30, 14),
+                (32, 0), (30, -14), (24, -24), (14, -30),
+                (0, -32), (-14, -30), (-24, -24), (-30, -14),
+            ];
+            if obj.extra[1] == 2 {
+                obj.frame = 16; // static child disc
+                return;
+            }
+            if obj.extra[7] == 0 {
+                obj.extra[7] = 1;
+                let mut req = spawn_req(
+                    ID_SBZ_WHEEL,
+                    obj.x_px(),
+                    obj.y_px(),
+                    obj.subtype,
+                    0,
+                    0,
+                );
+                req.extra1 = 2;
+                spawns.push(req);
+            }
+            // Button byte reverses rotation once per
+            // press (ROM $15200).
+            let pressed =
+                ctx.buttons & (1u16 << (obj.subtype & 0x0F)) != 0;
+            if pressed && obj.extra[5] == 0 {
+                obj.extra[4] = -obj.extra[4];
+                obj.extra[5] = 1;
+            } else if !pressed {
+                obj.extra[5] = 0;
+            }
+            obj.extra[0] -= 1;
+            if obj.extra[0] < 0 {
+                obj.extra[0] = 7;
+                obj.frame =
+                    ((obj.frame as i16 + obj.extra[4]) & 0x0F) as u8;
+            }
+            if obj.extra[1] == 1 {
+                // Carrying: release at frame 4 (drop,
+                // vy $800) or 7 (vx+vy $800).
+                if (obj.frame == 4 || obj.frame == 7)
+                    && obj.frame as i16 != obj.extra[6]
+                {
+                    obj.extra[1] = 0;
+                    events.push(ObjEvent::PlayerLaunch {
+                        vx: if obj.frame == 7 { 0x800 } else { 0 },
+                        vy: 0x800,
+                    });
+                    return;
+                }
+                let (ox, oy) = RIM[obj.frame as usize];
+                obj.standing = true;
+                events.push(ObjEvent::PlatformStand {
+                    dx: (obj.x_px() + ox - ctx.player_x) << 8,
+                    dy: 0,
+                    top_y: (obj.y_px() + oy + 19) << 8,
+                });
+                return;
+            }
+            // ROM $1512C-$1515E: SolidObject d1=d2=$30,
+            // d3=$31, then btst #5 (pushing bit, set by
+            // SolidObject $FB7C on a grounded side push,
+            // NOT the standing-on-top bit #3). Grab at
+            // frame 14 (Sonic west) / 7 (east). The side
+            // push destination is centre-+48 (d1 already
+            // spans to Sonic's centre; cf. $31 passing
+            // width+11 explicitly at $B7A8). The generic
+            // solid_interact pushed to centre-+59 and
+            // required standing on top, so a grounded
+            // Sonic at the SBZ1 wheel (1424,1136, floor
+            // y1120, ceiling slab y1072) could never
+            // mount: best_x pinned at 1365.
+            let dx = ctx.player_x - obj.x_px();
+            let feet = ctx.player_y + player_half_height(ctx);
+            let top = obj.y_px() - obj.height as i32;
+            let mut pushing = false;
+            if !ctx.player_dead && standing_on(obj, ctx) {
+                obj.standing = true;
+                emit_stand(obj, ctx, events);
+            } else if !ctx.player_dead
+                && !ctx.player_airborne
+                && dx != 0
+                && dx.abs() < obj.width as i32 + 11
+                && feet > top + 4
+                && ctx.player_y < obj.y_px() + obj.height as i32
+            {
+                pushing = true;
+                events.push(ObjEvent::SideHit {
+                    push_x: if dx < 0 {
+                        obj.x_px() - obj.width as i32
+                    } else {
+                        obj.x_px() + obj.width as i32
+                    },
+                });
+            }
+            let target = if ctx.player_x < obj.x_px() {
+                14
+            } else {
+                7
+            };
+            if (pushing || obj.standing) && obj.frame == target {
+                obj.extra[1] = 1;
+                obj.extra[6] = obj.frame as i16;
+            }
+        }
+        ID_SBZ_ORBIT => {
+            if obj.extra[7] == 0 {
+                obj.extra[7] = 1;
+                obj.extra[0] = if obj.render_flip_y {
+                    128
+                } else if obj.render_flip_x {
+                    64
+                } else {
+                    0
+                };
+            }
+            obj.extra[0] = obj.extra[0].wrapping_add(obj.extra[4]);
+            let angle = obj.extra[0] as i32;
+            let radius = obj.extra[5] as i32;
+            obj.x = ((obj.extra[2] as i32) << 8)
+                + cos256(angle) * radius;
+            obj.y = ((obj.extra[3] as i32) << 8)
+                + sin256(angle) * radius;
+            obj.frame = 0;
+            let box_half = obj.extra[6] as i32;
+            if !ctx.player_dead
+                && !ctx.player_airborne
+                && (ctx.player_x - obj.extra[2] as i32).abs()
+                    <= box_half
+                && (ctx.player_y - obj.extra[3] as i32).abs()
+                    <= box_half
+            {
+                let (min, max) = if obj.extra[4] < 0 {
+                    (-0xF00, -0x400)
+                } else {
+                    (0x400, 0xF00)
+                };
+                events.push(ObjEvent::GroundSpeedClamp { min, max });
+            }
+        }
+        ID_SBZ_CONVEYOR_ZONE => {
+            let dy = ctx.player_y - obj.y_px();
+            if !ctx.player_dead
+                && !ctx.player_airborne
+                && (ctx.player_x - obj.x_px()).abs()
+                    <= obj.extra[5] as i32
+                && dy >= -48
+                && dy < 0
+            {
+                events.push(ObjEvent::Push {
+                    vx: (obj.extra[4] as i32) << 8,
+                    vy: 0,
+                });
+            }
+        }
+        ID_ELECTRIC_ORB => {
+            let origin_x = obj.extra[2] as i32;
+            let origin_y = obj.extra[3] as i32;
+            let kind = obj.subtype & 0x07;
+            let mut hurt = kind < 3;
+            match kind {
+                1 => {
+                    let osc = ctx.osc[3].clamp(0, 96);
+                    let off = if obj.render_flip_x {
+                        96 - osc
+                    } else {
+                        osc
+                    };
+                    obj.x = (origin_x - off) << 8;
+                }
+                2 => {
+                    let osc = ctx.osc[1].clamp(0, 128);
+                    let off = if obj.render_flip_x {
+                        128 - osc
+                    } else {
+                        osc
+                    };
+                    obj.y = (origin_y - off) << 8;
+                }
+                3 | 4 => {
+                    if obj.extra[1] == 0 {
+                        let in_y = (ctx.player_y - obj.y_px())
+                            .abs()
+                            <= 128;
+                        let trigger = if kind == 3 {
+                            ctx.player_x - 192 >= obj.x_px()
+                        } else {
+                            ctx.player_x + 224 < obj.x_px()
+                        };
+                        if in_y && trigger && !ctx.player_dead {
+                            obj.extra[1] = 1;
+                            obj.xvel =
+                                if kind == 3 { 0x600 } else { -0x600 };
+                        }
+                    } else {
+                        hurt = true;
+                        obj.x += obj.xvel;
+                        obj.dx = obj.xvel;
+                    }
+                }
+                _ => {}
+            }
+            obj.extra[0] -= 1;
+            if obj.extra[0] < 0 {
+                obj.extra[0] = 2;
+                obj.frame ^= 1;
+            }
+            if kind >= 3 {
+                obj.frame = 2 + (obj.frame & 1);
+            } else if kind == 0 {
+                obj.frame = 0;
+            }
+            if hurt && !ctx.player_dead && overlaps(obj, ctx) {
+                events.push(ObjEvent::Hurt {
+                    source_x: obj.x_px(),
+                    spikes: false,
+                });
+            }
+        }
+        ID_SLIDING_BLOCK => {
+            let origin_x = obj.extra[2] as i32;
+            let origin_y = obj.extra[3] as i32;
+            let old_x = obj.x;
+            let old_y = obj.y;
+            let travel = obj.extra[4] as i32;
+            let pressed = obj.extra[7] >= 0
+                && ctx.buttons & (1u16 << (obj.extra[7] as u16))
+                    != 0;
+            match obj.extra[5] {
+                1 => {
+                    if pressed {
+                        obj.extra[1] = 1;
+                    }
+                    if obj.extra[1] != 0 {
+                        obj.extra[0] += 2;
+                        if obj.extra[0] as i32 >= travel {
+                            obj.extra[0] = travel as i16;
+                            obj.extra[5] = 2;
+                            obj.extra[6] = 180;
+                            obj.extra[1] = 0;
+                        }
+                    }
+                    let off = obj.extra[0] as i32;
+                    obj.x = (origin_x
+                        - if obj.render_flip_x {
+                            128 - off
+                        } else {
+                            off
+                        })
+                        << 8;
+                }
+                2 => {
+                    if obj.extra[1] == 0 {
+                        obj.extra[6] -= 1;
+                        if obj.extra[6] <= 0 {
+                            obj.extra[1] = 1;
+                        }
+                    } else {
+                        obj.extra[0] -= 2;
+                        if obj.extra[0] <= 0 {
+                            obj.extra[0] = 0;
+                            obj.extra[5] = 1;
+                            obj.extra[1] = 0;
+                        }
+                    }
+                    let off = obj.extra[0] as i32;
+                    obj.x = (origin_x
+                        - if obj.render_flip_x {
+                            128 - off
+                        } else {
+                            off
+                        })
+                        << 8;
+                }
+                3 => {
+                    if obj.extra[1] == 0 {
+                        if obj.extra[0] > 0 {
+                            obj.extra[0] -= 1;
+                        } else {
+                            obj.extra[6] -= 1;
+                            if obj.extra[6] < 0 {
+                                obj.extra[6] = 60;
+                                obj.extra[1] = 1;
+                            }
+                        }
+                    } else {
+                        obj.extra[0] += 8;
+                        if obj.extra[0] as i32 >= travel {
+                            obj.extra[0] = travel as i16;
+                            obj.extra[1] = 0;
+                        }
+                    }
+                    let off = obj.extra[0] as i32;
+                    obj.y = (origin_y
+                        + if obj.render_flip_x {
+                            56 - off
+                        } else {
+                            off
+                        })
+                        << 8;
+                }
+                4 => {
+                    if obj.extra[1] == 0 {
+                        if obj.extra[0] > 0 {
+                            obj.extra[0] =
+                                (obj.extra[0] - 8).max(0);
+                        } else {
+                            obj.extra[6] -= 1;
+                            if obj.extra[6] < 0 {
+                                obj.extra[6] = 60;
+                                obj.extra[1] = 1;
+                            }
+                        }
+                    } else if (obj.extra[0] as i32) < travel {
+                        obj.extra[0] = (obj.extra[0] + 8)
+                            .min(travel as i16);
+                    } else {
+                        obj.extra[6] -= 1;
+                        if obj.extra[6] < 0 {
+                            obj.extra[6] = 60;
+                            obj.extra[1] = 0;
+                        }
+                    }
+                    let off = obj.extra[0] as i32;
+                    obj.y = (origin_y
+                        + if obj.render_flip_x {
+                            56 - off
+                        } else {
+                            off
+                        })
+                        << 8;
+                }
+                5 => {
+                    if pressed {
+                        obj.extra[1] = 1;
+                    }
+                    if obj.extra[1] != 0 {
+                        obj.x -= 1 << 8;
+                        obj.y += 128;
+                        obj.extra[2] = obj.x_px() as i16;
+                        obj.extra[3] = obj.y_px() as i16;
+                        if obj.x_px() <= 2432 {
+                            obj.extra[5] = 0;
+                            obj.extra[1] = 0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            obj.dx = obj.x - old_x;
+            obj.dy = obj.y - old_y;
+            solid_interact(obj, ctx, events);
+        }
+        ID_FLAME_JET => {
+            obj.extra[0] -= 1;
+            obj.extra[6] += 1;
+            if obj.extra[0] < 0 {
+                obj.extra[1] ^= 1;
+                obj.extra[6] = 0;
+                // Anim 0 (grow/flicker) lasts the low
+                // duration, anim 1 (shrink/off) the high
+                // (ROM $E55C; first cycle is high).
+                obj.extra[0] = if obj.extra[1] != 0 {
+                    obj.extra[4]
+                } else {
+                    obj.extra[5]
+                };
+            }
+            let age = obj.extra[6] as usize;
+            let base = if obj.render_flip_y { 11 } else { 0 };
+            obj.frame = if obj.extra[1] == 0 {
+                // Grow (speed 3) then flicker at peak.
+                let f = age / 4;
+                if f < 10 {
+                    base + f as u8
+                } else {
+                    base + 9 + ((f % 2) as u8)
+                }
+            } else {
+                // Shrink script, then base frame.
+                const SHRINK: [u8; 6] = [9, 7, 5, 3, 1, 0];
+                base + SHRINK[age.min(5)]
+            };
+            // Collision $A3 only at the peak frame.
+            if (obj.frame == 10 || obj.frame == 21)
+                && !ctx.player_dead
+                && (ctx.player_x - obj.x_px()).abs() <= 20
+                && ctx.player_y >= obj.y_px() - 25
+                && ctx.player_y <= obj.y_px() + 56
+            {
+                events.push(ObjEvent::Hurt {
+                    source_x: obj.x_px(),
+                    spikes: false,
+                });
+            }
+        }
+        ID_ELECTRIC_SPARK => {
+            let period = ((obj.subtype as u64) << 4).max(16);
+            let phase = (ctx.frame % period) as usize;
+            const SEQ: [u8; 12] =
+                [1, 1, 1, 2, 3, 3, 4, 4, 4, 5, 5, 5];
+            obj.frame = if phase < SEQ.len() {
+                SEQ[phase]
+            } else {
+                0
+            };
+            // Collision $A4 only at frame 4.
+            if obj.frame == 4
+                && !ctx.player_dead
+                && (ctx.player_x - obj.x_px()).abs() <= 64
+                && ctx.player_y >= obj.y_px() - 10
+                && ctx.player_y <= obj.y_px() + 24
+            {
+                events.push(ObjEvent::Hurt {
+                    source_x: obj.x_px(),
+                    spikes: false,
+                });
+            }
+        }
+        ID_WAYPOINT_PLATFORM => {
+            // Group origins/waypoints (ROM $164A6):
+            // corners are origin + [(-108,0),(111,-110),
+            // (111,-48),(-108,62)].
+            const GROUPS: [(i32, i32); 6] = [
+                (3712, 880), (3968, 736), (4224, 624),
+                (3968, 1392), (7040, 1648), (7296, 1504),
+            ];
+            const CORNERS: [(i32, i32); 4] =
+                [(-108, 0), (111, -110), (111, -48), (-108, 62)];
+            let group = (obj.extra[1] as usize).min(5);
+            let (gx, gy) = GROUPS[group];
+            if obj.subtype >= 0x80 {
+                if obj.extra[7] == 0 {
+                    obj.extra[7] = 1;
+                    const OFF: [(i32, i32, u8); 8] = [
+                        (0, 0, 0), (70, -35, 1), (140, -70, 1),
+                        (211, -105, 1), (219, -48, 2),
+                        (149, -13, 3), (79, 22, 3), (8, 57, 3),
+                    ];
+                    let mut i = 0;
+                    while i < 8 {
+                        let mut req = spawn_req(
+                            ID_WAYPOINT_PLATFORM,
+                            gx + CORNERS[0].0 + OFF[i].0,
+                            gy + CORNERS[0].1 + OFF[i].1,
+                            ((group as u8) << 4) | OFF[i].2,
+                            0,
+                            0,
+                        );
+                        req.extra1 = group as i16;
+                        req.extra0 = OFF[i].2 as i16;
+                        spawns.push(req);
+                        i += 1;
+                    }
+                }
+                obj.alive = false;
+                return;
+            }
+            let target = (obj.extra[0] as usize) & 3;
+            let tx = gx + CORNERS[target].0;
+            let ty = gy + CORNERS[target].1;
+            let dx = tx - obj.x_px();
+            let dy = ty - obj.y_px();
+            let old_x = obj.x;
+            let old_y = obj.y;
+            if dx.abs() <= 1 && dy.abs() <= 1 {
+                obj.x = tx << 8;
+                obj.y = ty << 8;
+                obj.extra[0] = ((target + 1) & 3) as i16;
+            } else if dx.abs() >= dy.abs() {
+                obj.x += dx.signum() << 8;
+                obj.y += dy * 256 / dx.abs().max(1);
+            } else {
+                obj.y += dy.signum() << 8;
+                obj.x += dx * 256 / dy.abs().max(1);
+            }
+            obj.dx = obj.x - old_x;
+            obj.dy = obj.y - old_y;
+            obj.frame = 0;
+            solid_interact(obj, ctx, events);
+        }
+        ID_MZ_BLOCK => {
+            // ROM $B834 dispatch by subtype low nibble:
+            // 0 button-controlled (pressed: rise 0.5px/f
+            // to offset 0; else sink with accel $70),
+            // 3/5 proximity (|dx|<$90 -> low+1 auto),
+            // 1/2/4/6 auto sink to travel, wait 60f,
+            // rise 0.5px/f to 0, repeat. Sink: offset
+            // += old vy, vy += $70 (ROM $B8B2/$B94C).
+            // Previously modelled as a 32x32 vertical
+            // oscillator, which put the MZ1 gate blocks
+            // (4176,860 s$23 / 4288,828 s$02) ~60px too
+            // high with a fraction of the real travel.
+            let origin_y = obj.extra[3] as i32;
+            let old_y = obj.y;
+            let travel = (obj.extra[4] as i32) << 8;
+            let sink = |obj: &mut Object| -> bool {
+                let v = obj.yvel;
+                obj.xvel += v;
+                obj.yvel += 0x70;
+                if obj.xvel >= travel {
+                    obj.xvel = travel;
+                    obj.yvel = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            match obj.extra[1] {
+                0 => {
+                    let pressed = obj.extra[7] >= 0
+                        && ctx.buttons
+                            & (1u16 << (obj.extra[7] as u16))
+                            != 0;
+                    if pressed {
+                        obj.xvel = (obj.xvel - 0x80).max(0);
+                        obj.yvel = 0;
+                    } else {
+                        sink(obj);
+                    }
+                }
+                3 | 5 => {
+                    if !ctx.player_dead
+                        && (ctx.player_x - obj.x_px()).abs()
+                            < 0x90
+                    {
+                        obj.extra[1] += 1;
+                    }
+                }
+                1 | 2 | 4 | 6 => {
+                    if obj.extra[5] == 0 {
+                        if sink(obj) {
+                            obj.extra[5] = 1;
+                            obj.extra[6] = 60;
+                        }
+                    } else if obj.extra[6] > 0 {
+                        obj.extra[6] -= 1;
+                    } else {
+                        obj.xvel = (obj.xvel - 0x80).max(0);
+                        if obj.xvel == 0 {
+                            obj.extra[5] = 0;
+                            obj.yvel = 0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            obj.y = (origin_y << 8) + obj.xvel;
+            obj.dy = obj.y - old_y;
+            solid_interact(obj, ctx, events);
+        }
+        ID_MZ_PLATFORM2 => {
+            // ROM $B4DE dispatch by subtype low 3 bits:
+            // 0 static; 1/2 oscillator $FE70 (bit3:
+            // offset = ((64-off)>>1)+32); 3 standing
+            // toggle sink; 4 button (subtype>>4) latch,
+            // offset 144 -> 0 at 2px/f, y = origin -
+            // offset (platform lowers). Bit3 on 3/4:
+            // oscillator offset osc-16. Previously a
+            // small vertical oscillator near placement,
+            // ~140px below the real MZ2 gate platform
+            // (1600,1064 s$14: starts y920 top864,
+            // button 1 lowers it to y1064 top1008).
+            let origin_y = obj.extra[3] as i32;
+            let old_y = obj.y;
+            let low = obj.extra[1] & 0x07;
+            let bit3 = obj.extra[1] & 0x08 != 0;
+            let osc = ctx.osc[4].clamp(0, 64);
+            match low {
+                1 | 2 => {
+                    let mut off = if low == 1 {
+                        osc
+                    } else {
+                        64 - osc
+                    };
+                    if bit3 {
+                        off = ((64 - off) >> 1) + 32;
+                    }
+                    obj.y = (origin_y - off) << 8;
+                }
+                3 if bit3 => {
+                    obj.y = (origin_y - (osc - 16)) << 8;
+                }
+                4 if bit3 => {
+                    obj.y = (origin_y - (osc - 16)) << 8;
+                }
+                3 => {
+                    // Standing toggle (ROM $B53E): each
+                    // fresh stand toggles $35; on the
+                    // second, sink 16px (64 if offset
+                    // already 64) after a 10f wait.
+                    let stood = !ctx.player_dead
+                        && standing_on(obj, ctx);
+                    if stood && obj.extra[5] & 1 == 0 {
+                        obj.extra[5] |= 1;
+                        obj.extra[5] ^= 2;
+                        if obj.extra[5] & 2 != 0 {
+                            obj.extra[6] = 10;
+                            obj.extra[0] =
+                                if obj.extra[4] == 64 {
+                                    64
+                                } else {
+                                    16
+                                };
+                        }
+                    } else if !stood {
+                        obj.extra[5] &= !1;
+                    }
+                    if obj.extra[0] > 0 {
+                        if obj.extra[6] > 0 {
+                            obj.extra[6] -= 1;
+                        } else if obj.extra[4] > 0 {
+                            obj.extra[4] -= 1;
+                            obj.extra[0] -= 1;
+                        } else {
+                            obj.extra[0] = 0;
+                        }
+                    }
+                    obj.y =
+                        (origin_y - obj.extra[4] as i32) << 8;
+                }
+                4 => {
+                    if obj.extra[5] == 0
+                        && obj.extra[7] >= 0
+                        && ctx.buttons
+                            & (1u16 << (obj.extra[7] as u16))
+                            != 0
+                    {
+                        obj.extra[5] = 1;
+                    }
+                    if obj.extra[5] != 0 && obj.extra[4] > 0 {
+                        obj.extra[4] =
+                            (obj.extra[4] - 2).max(0);
+                    }
+                    obj.y =
+                        (origin_y - obj.extra[4] as i32) << 8;
+                }
+                _ => {}
+            }
+            obj.dy = obj.y - old_y;
+            solid_interact(obj, ctx, events);
+        }
         ID_PLATFORM | ID_MOVING_BLOCK | ID_CIRCLING_PLATFORM
-        | ID_SYZ_BLOCK | ID_MZ_PLATFORM | ID_MZ_PLATFORM2 | ID_MZ_BLOCK
-        | ID_MZ_STATIC => {
+        | ID_SYZ_BLOCK | ID_MZ_PLATFORM | ID_MZ_STATIC => {
             // Subtype low bits path: 0 horizontal, 1 vertical,
             // 2 circular, 3 static. extra[2..3]=origin, extra[4]=range,
             // extra[5]=direction, extra[0]=phase for circular.
@@ -2119,8 +3424,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             let range = if obj.extra[4] > 0 { obj.extra[4] as i32 } else { 64 };
             let old_x = obj.x;
             let old_y = obj.y;
-            if obj.id == ID_MZ_PLATFORM || obj.id == ID_MZ_PLATFORM2
-                || obj.id == ID_MZ_BLOCK || obj.id == ID_MOVING_BLOCK
+            if obj.id == ID_MZ_PLATFORM || obj.id == ID_MOVING_BLOCK
             {
                 // Capture (MZ demo): vertical oscillation
                 // NOT symmetric about placement: low 1/2/3
@@ -2498,13 +3802,27 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             }
         }
         ID_TELEPORTER => {
-            if obj.extra[0] > 0 {
-                obj.extra[0] -= 1;
-            }
+            // ROM $16668: trigger box dx in [0,16)
+            // (mirrored when flipped), dy in [-32,32);
+            // subtype 7 needs >= 50 rings; no trigger
+            // while a tube transport is running.
             obj.frame = ((ctx.frame / 6) % 4) as u8;
-            if !ctx.player_dead && obj.extra[0] == 0 && overlaps(obj, ctx) {
-                obj.extra[0] = 120;
-                events.push(ObjEvent::Teleport(obj.subtype));
+            if !ctx.player_dead && !ctx.player_teleporting {
+                let mut dx = ctx.player_x - obj.x_px();
+                if obj.render_flip_x {
+                    dx += 15;
+                }
+                let dy = ctx.player_y - obj.y_px();
+                if (0..16).contains(&dx)
+                    && (-32..32).contains(&dy)
+                    && (obj.subtype & 0x07 != 7 || ctx.player_rings >= 50)
+                {
+                    events.push(ObjEvent::Teleport {
+                        subtype: obj.subtype,
+                        x: obj.x_px(),
+                        y: obj.y_px(),
+                    });
+                }
             }
         }
         ID_MISSILE | ID_CANNONBALL | ID_LAVA_BALL_EXT => {
@@ -3078,7 +4396,16 @@ pub fn object_name(id: u8) -> &'static str {
         ID_CATERKILLER => "Caterkiller",
         ID_LAMPPOST => "Lamppost",
         ID_HIDDEN_BONUS => "HiddenBonus",
-        ID_BOSS_MZ => "BossMZ",
+        ID_LAVA_GEYSER => "LavaGeyser",
+        ID_LAVA_GEYSER_COLUMN => "LavaGeyserColumn",
+        ID_SBZ_WHEEL => "SbzWheel",
+        ID_SBZ_ORBIT => "SbzOrbit",
+        ID_SBZ_CONVEYOR_ZONE => "SbzConveyorZone",
+        ID_ELECTRIC_ORB => "ElectricOrb",
+        ID_SLIDING_BLOCK => "SlidingBlock",
+        ID_FLAME_JET => "FlameJet",
+        ID_ELECTRIC_SPARK => "ElectricSpark",
+        ID_WAYPOINT_PLATFORM => "WaypointPlatform",
         ID_BOSS_LZ => "BossLZ",
         ID_BOSS_SLZ => "BossSLZ",
         ID_BOSS_SYZ => "BossSYZ",
@@ -3634,8 +4961,8 @@ mod tests {
         ctx.osc[3] = 90;
         update_objects(&mut mgr, &ctx, &mut events);
         assert_eq!(mgr.get(idx).unwrap().x_px(), 814);
-        // Sub$02: waits, then moves right 2px/f while
-        // stood on, then stops when Sonic leaves.
+        // Sub$02: waits for standing, then moves right
+        // 1px/f (ROM $FF40) until a wall.
         let mut mgr2 = ObjectManager::new();
         let idx2 = mgr2.spawn(ID_MOVING_BLOCK_52, 200, 200, 0x02).unwrap();
         let mut ctx2 = ctx_at(200, 173);
@@ -3645,10 +4972,13 @@ mod tests {
         update_objects(&mut mgr2, &ctx2, &mut ev);
         assert_eq!(mgr2.get(idx2).unwrap().extra[1], 3);
         update_objects(&mut mgr2, &ctx2, &mut ev);
-        assert_eq!(mgr2.get(idx2).unwrap().x_px(), 202);
+        assert_eq!(mgr2.get(idx2).unwrap().x_px(), 201);
         ctx2.player_x = 600;
         update_objects(&mut mgr2, &ctx2, &mut ev);
-        assert_eq!(mgr2.get(idx2).unwrap().extra[1], 0);
+        // Keeps moving without Sonic (ROM: no standing
+        // check in type 3).
+        assert_eq!(mgr2.get(idx2).unwrap().extra[1], 3);
+        assert_eq!(mgr2.get(idx2).unwrap().x_px(), 202);
     }
 
     #[test]
@@ -3827,6 +5157,50 @@ mod tests {
     }
 
     #[test]
+    fn sbz_trapdoor_girder_disappear_platform() {
+        // Trapdoor sub$01: solid 60f, open 60f.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_TRAPDOOR, 1000, 500, 0x01).unwrap();
+        assert_eq!(mgr.get(idx).unwrap().width, 75);
+        let ctx = ctx_at(1000, 469);
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(mgr.get(idx).unwrap().standing);
+        for _ in 0..70 {
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        assert_eq!(mgr.get(idx).unwrap().extra[1], 1);
+        assert!(!mgr.get(idx).unwrap().standing);
+        // Girder cycle returns to origin.
+        let mut mgr2 = ObjectManager::new();
+        let idx2 = mgr2.spawn(ID_GIRDER, 1000, 500, 0).unwrap();
+        let ctx2 = ctx_at(1000, 400);
+        for _ in 0..292 {
+            update_objects(&mut mgr2, &ctx2, &mut ev);
+        }
+        let o = mgr2.get(idx2).unwrap();
+        assert!(
+            (o.x_px() - 1000).abs() <= 2 && (o.y_px() - 500).abs() <= 2,
+            "girder at {},{}",
+            o.x_px(),
+            o.y_px()
+        );
+        // Disappearing platform sub$00 period 128.
+        let mut mgr3 = ObjectManager::new();
+        let idx3 = mgr3
+            .spawn(ID_DISAPPEAR_PLATFORM, 1000, 500, 0x00)
+            .unwrap();
+        assert_eq!(mgr3.get(idx3).unwrap().extra[4], 128);
+        let ctx3 = ctx_at(1000, 473);
+        update_objects(&mut mgr3, &ctx3, &mut ev);
+        assert!(mgr3.get(idx3).unwrap().standing);
+        for _ in 0..140 {
+            update_objects(&mut mgr3, &ctx3, &mut ev);
+        }
+        assert_eq!(mgr3.get(idx3).unwrap().extra[1], 1);
+    }
+
+    #[test]
     fn fan_blows_horizontally_and_circling_phases() {
         let mut mgr = ObjectManager::new();
         let fan = mgr.spawn(ID_FAN, 1000, 500, 0).unwrap();
@@ -3865,6 +5239,413 @@ mod tests {
         assert_eq!(mgr2.get(idxs[1]).unwrap().y_px(), 564);
         assert_eq!(mgr2.get(idxs[2]).unwrap().x_px(), 936);
         assert_eq!(mgr2.get(idxs[3]).unwrap().y_px(), 436);
+    }
+
+    #[test]
+    fn lava_geyser_spawns_column_when_sonic_above() {
+        let mut mgr = ObjectManager::new();
+        mgr.spawn(ID_LAVA_GEYSER, 1000, 1000, 1);
+        // Sonic below: no spawn.
+        let mut events: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx_at(1000, 1100), &mut events);
+        assert_eq!(mgr.active_count(), 1);
+        // Sonic above within 368: trigger, then spawn.
+        let mut ctx = ctx_at(1000, 800);
+        ctx.camera_x = 900;
+        ctx.camera_y = 700;
+        for _ in 0..125 {
+            events.clear();
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        // Base + head + segment + second head.
+        assert_eq!(mgr.active_count(), 4);
+        let mut kinds: Vec<i16> = Vec::new();
+        for i in 0..MAX_OBJECTS {
+            if let Some(o) = mgr.get(i) {
+                if o.id == ID_LAVA_GEYSER_COLUMN {
+                    kinds.push(o.extra[1]);
+                    if o.extra[1] == 0 {
+                        // Head started 592 above base.
+                        assert!(o.y_px() < 1000 - 500);
+                    }
+                }
+            }
+        }
+        kinds.sort();
+        assert_eq!(kinds, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn sbz_wheel_rotates_grabs_and_releases() {
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_SBZ_WHEEL, 1000, 1000, 0).unwrap();
+        // Sonic standing on top (top y-48, feet 952).
+        let mut ctx = ctx_at(990, 933);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        // Frame steps every 8f: 14 reached at f=112.
+        let mut grabbed = false;
+        for f in 0..200u64 {
+            ctx.frame = f;
+            events.clear();
+            update_objects(&mut mgr, &ctx, &mut events);
+            if mgr.get(idx).unwrap().extra[1] == 1 {
+                grabbed = true;
+                break;
+            }
+        }
+        assert!(grabbed);
+        assert_eq!(mgr.get(idx).unwrap().frame, 14);
+        // Carried around to frame 4, then released down.
+        let mut launched = None;
+        for f in 200..400u64 {
+            ctx.frame = f;
+            events.clear();
+            update_objects(&mut mgr, &ctx, &mut events);
+            for e in events.iter() {
+                if let ObjEvent::PlayerLaunch { vx, vy } = e {
+                    launched = Some((*vx, *vy));
+                }
+            }
+            if launched.is_some() {
+                break;
+            }
+        }
+        assert_eq!(launched, Some((0, 0x800)));
+        // Static child disc spawned.
+        assert!(mgr.active_count() >= 2);
+    }
+
+    #[test]
+    fn sbz_wheel_grabs_grounded_pushing_sonic() {
+        // ROM $1512C: grab needs the SolidObject pushing
+        // bit (grounded side contact), not standing on
+        // top. SBZ1 geometry: wheel (1424,1136), Sonic
+        // grounded west at floor y1120 (centre y1101),
+        // pushed to centre x1376 = wheel x-48.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_SBZ_WHEEL, 1424, 1136, 0).unwrap();
+        mgr.get_mut(idx).unwrap().frame = 14;
+        mgr.get_mut(idx).unwrap().extra[0] = 7;
+        let mut ctx = ctx_at(1366, 1101);
+        ctx.camera_x = 1200;
+        ctx.camera_y = 1000;
+        ctx.player_airborne = false;
+        ctx.player_xvel = 0x100;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert_eq!(mgr.get(idx).unwrap().extra[1], 1);
+        let mut push = None;
+        for e in events.iter() {
+            if let ObjEvent::SideHit { push_x } = e {
+                push = Some(*push_x);
+            }
+        }
+        assert_eq!(push, Some(1376));
+        // Airborne side contact does not grab (ROM
+        // $FB74: pushing bit only when not airborne).
+        let mut mgr2 = ObjectManager::new();
+        let idx2 = mgr2.spawn(ID_SBZ_WHEEL, 1424, 1136, 0).unwrap();
+        mgr2.get_mut(idx2).unwrap().frame = 14;
+        mgr2.get_mut(idx2).unwrap().extra[0] = 7;
+        let mut ctx2 = ctx_at(1366, 1101);
+        ctx2.camera_x = 1200;
+        ctx2.camera_y = 1000;
+        ctx2.player_airborne = true;
+        let mut ev2: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr2, &ctx2, &mut ev2);
+        assert_eq!(mgr2.get(idx2).unwrap().extra[1], 0);
+    }
+
+    #[test]
+    fn mz_block_31_travel_and_proximity() {
+        // ROM $B67C: 4176,860 s$23 -> width 16,
+        // height 12, travel 120, proximity low3 -> 4
+        // auto sink; 4288,828 s$02 -> width 56,
+        // travel 80 auto; s$80 -> button 0 low0,
+        // offset starts at travel 112, button rises.
+        let mut mgr = ObjectManager::new();
+        let a = mgr.spawn(ID_MZ_BLOCK, 4176, 860, 0x23).unwrap();
+        let o = mgr.get(a).unwrap();
+        assert_eq!((o.width, o.height, o.y_px()), (16, 12, 860));
+        assert_eq!(o.extra[4], 120);
+        let mut ctx = ctx_at(4085, 688);
+        ctx.camera_x = 4000;
+        ctx.camera_y = 700;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.get(a).unwrap().extra[1], 4);
+        for _ in 0..40 {
+            ev.clear();
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        assert_eq!(mgr.get(a).unwrap().y_px(), 980);
+        let mut mgr2 = ObjectManager::new();
+        let b = mgr2.spawn(ID_MZ_BLOCK, 4288, 828, 0x02).unwrap();
+        assert_eq!(mgr2.get(b).unwrap().width, 56);
+        assert_eq!(mgr2.get(b).unwrap().extra[4], 80);
+        let mut mgr3 = ObjectManager::new();
+        let c = mgr3.spawn(ID_MZ_BLOCK, 2656, 892, 0x80).unwrap();
+        assert_eq!(mgr3.get(c).unwrap().y_px(), 892 + 112);
+        let mut ctx3 = ctx_at(2000, 800);
+        ctx3.camera_x = 2400;
+        ctx3.camera_y = 800;
+        ctx3.buttons = 1;
+        let mut ev3: Vec<ObjEvent> = Vec::new();
+        for _ in 0..300 {
+            ev3.clear();
+            update_objects(&mut mgr3, &ctx3, &mut ev3);
+        }
+        assert_eq!(mgr3.get(c).unwrap().y_px(), 892);
+    }
+
+    #[test]
+    fn mz_platform_30_button_lowers() {
+        // ROM $B39E: 1600,1064 s$14 -> width 32,
+        // height 56, starts y920 (offset 144);
+        // button 1 latch lowers 2px/f to y1064.
+        let mut mgr = ObjectManager::new();
+        let a = mgr
+            .spawn(ID_MZ_PLATFORM2, 1600, 1064, 0x14)
+            .unwrap();
+        let o = mgr.get(a).unwrap();
+        assert_eq!((o.width, o.height, o.y_px()), (32, 56, 920));
+        let mut ctx = ctx_at(1551, 856);
+        ctx.camera_x = 1400;
+        ctx.camera_y = 900;
+        ctx.buttons = 1 << 1;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        for _ in 0..100 {
+            ev.clear();
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        assert_eq!(mgr.get(a).unwrap().y_px(), 1064);
+    }
+
+    #[test]
+    fn sbz_orbit_clamps_ground_speed_and_zone_pushes() {
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_SBZ_ORBIT, 1000, 1000, 0x40).unwrap();
+        let mut ctx = ctx_at(1000, 1000);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut events);
+        let mut clamp = None;
+        for e in events.iter() {
+            if let ObjEvent::GroundSpeedClamp { min, max } = e {
+                clamp = Some((*min, *max));
+            }
+        }
+        assert_eq!(clamp, Some((0x400, 0xF00)));
+        // Angle stepped by 2, disc offset from origin.
+        let o = mgr.get(idx).unwrap();
+        assert_eq!(o.extra[0], 2);
+        assert!(o.x_px() > 1000);
+        // Conveyor zone subtype $20 pushes +2px/f,
+        // $E0 pushes -2, only grounded in the band.
+        for (subtype, expect) in [(0x20u8, 0x200), (0xE0, -0x200)] {
+            let mut mgr2 = ObjectManager::new();
+            mgr2.spawn(ID_SBZ_CONVEYOR_ZONE, 1000, 1000, subtype);
+            let mut ctx2 = ctx_at(1000, 980);
+            ctx2.camera_x = 900;
+            ctx2.camera_y = 900;
+            let mut ev2: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr2, &ctx2, &mut ev2);
+            let mut push = None;
+            for e in ev2.iter() {
+                if let ObjEvent::Push { vx, .. } = e {
+                    push = Some(*vx);
+                }
+            }
+            assert_eq!(push, Some(expect));
+            // Airborne: no push.
+            ctx2.player_airborne = true;
+            ev2.clear();
+            update_objects(&mut mgr2, &ctx2, &mut ev2);
+            assert!(ev2.is_empty());
+        }
+    }
+
+    #[test]
+    fn electric_orb_oscillates_and_launches() {
+        // Subtype 1 horizontal oscillator (osc3).
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_ELECTRIC_ORB, 1000, 1000, 1).unwrap();
+        let mut ctx = ctx_at(2000, 1000);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        ctx.osc[3] = 48;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert_eq!(mgr.get(idx).unwrap().x_px(), 952);
+        // Subtype 3 launches right at $600 when Sonic
+        // is 192+ px to its right in the y band.
+        let mut mgr2 = ObjectManager::new();
+        let idx2 = mgr2.spawn(ID_ELECTRIC_ORB, 1000, 1000, 3).unwrap();
+        let mut ctx2 = ctx_at(1300, 1000);
+        ctx2.camera_x = 900;
+        ctx2.camera_y = 900;
+        let mut ev2: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr2, &ctx2, &mut ev2);
+        update_objects(&mut mgr2, &ctx2, &mut ev2);
+        let o2 = mgr2.get(idx2).unwrap();
+        assert_eq!(o2.xvel, 0x600);
+        assert!(o2.x_px() > 1000);
+    }
+
+    #[test]
+    fn sliding_block_button_and_vertical_cycle() {
+        // Subtype $88: frame0, button 8, type 1 slide.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_SLIDING_BLOCK, 1000, 1000, 0x88).unwrap();
+        let o = mgr.get(idx).unwrap();
+        assert_eq!((o.width, o.height, o.extra[4]), (64, 12, 128));
+        let mut ctx = ctx_at(2000, 1000);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert_eq!(mgr.get(idx).unwrap().x_px(), 1000);
+        ctx.buttons = 1u16 << 8;
+        for _ in 0..10 {
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        assert_eq!(mgr.get(idx).unwrap().x_px(), 980);
+        // Subtype $13: type 3 vertical, travel 56.
+        let mut mgr2 = ObjectManager::new();
+        let idx2 = mgr2.spawn(ID_SLIDING_BLOCK, 1000, 1000, 0x13).unwrap();
+        let mut ctx2 = ctx_at(2000, 1000);
+        ctx2.camera_x = 900;
+        ctx2.camera_y = 900;
+        let mut ev2: Vec<ObjEvent> = Vec::new();
+        for _ in 0..20 {
+            update_objects(&mut mgr2, &ctx2, &mut ev2);
+        }
+        assert!(mgr2.get(idx2).unwrap().y_px() > 1000);
+    }
+
+    #[test]
+    fn flame_jet_and_spark_hurt_only_at_peak() {
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_FLAME_JET, 1000, 1000, 0x43).unwrap();
+        let mut ctx = ctx_at(1000, 1010);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        let mut hurt_frames = 0;
+        let mut total = 0;
+        for f in 0..400u64 {
+            ctx.frame = f;
+            events.clear();
+            update_objects(&mut mgr, &ctx, &mut events);
+            total += 1;
+            for e in events.iter() {
+                if let ObjEvent::Hurt { .. } = e {
+                    hurt_frames += 1;
+                    assert_eq!(mgr.get(idx).unwrap().frame, 10);
+                }
+            }
+        }
+        assert!(hurt_frames > 0 && hurt_frames < total / 2);
+        // Spark subtype 8: period 128, hurt frame 4
+        // at phases 6-8 only.
+        let mut mgr2 = ObjectManager::new();
+        mgr2.spawn(ID_ELECTRIC_SPARK, 1000, 1000, 8);
+        let mut ctx2 = ctx_at(1000, 1005);
+        ctx2.camera_x = 900;
+        ctx2.camera_y = 900;
+        let mut ev2: Vec<ObjEvent> = Vec::new();
+        let mut hurt_at: Vec<u64> = Vec::new();
+        for f in 0..128u64 {
+            ctx2.frame = f;
+            ev2.clear();
+            update_objects(&mut mgr2, &ctx2, &mut ev2);
+            for e in ev2.iter() {
+                if let ObjEvent::Hurt { .. } = e {
+                    hurt_at.push(f);
+                }
+            }
+        }
+        assert_eq!(hurt_at, vec![6, 7, 8]);
+    }
+
+    #[test]
+    fn waypoint_platform_chain_spawns_and_moves() {
+        let mut mgr = ObjectManager::new();
+        mgr.spawn(ID_WAYPOINT_PLATFORM, 3712, 896, 0x80);
+        let mut ctx = ctx_at(3604, 800);
+        ctx.camera_x = 3400;
+        ctx.camera_y = 700;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut events);
+        // Spawner deleted, 8 platforms remain.
+        assert_eq!(mgr.active_count(), 8);
+        let mut first = None;
+        for i in 0..MAX_OBJECTS {
+            if let Some(o) = mgr.get(i) {
+                if o.subtype == 0 {
+                    first = Some((o.x_px(), o.y_px()));
+                }
+            }
+        }
+        assert_eq!(first, Some((3604, 880)));
+        // Platforms move along the path.
+        for _ in 0..30 {
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        let mut moved = false;
+        for i in 0..MAX_OBJECTS {
+            if let Some(o) = mgr.get(i) {
+                if o.subtype == 0 && o.x_px() > 3604 {
+                    moved = true;
+                }
+            }
+        }
+        assert!(moved);
+    }
+
+    #[test]
+    fn shield_stars_follow_trail_and_zone_art_variants() {
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_SHIELD, 1000, 1000, 2).unwrap();
+        let mut ctx = ctx_at(1000, 1000);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        ctx.player_invincible = true;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        // Walk right, building the trail.
+        for f in 0..40i32 {
+            ctx.player_x = 1000 + f * 4;
+            ctx.frame = f as u64;
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        let o = mgr.get(idx).unwrap();
+        // Star 2 trails Sonic by ~7-12 entries.
+        assert!(o.x_px() < ctx.player_x - 20);
+        assert!(o.x_px() > ctx.player_x - 60);
+        ctx.player_invincible = false;
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert!(mgr.get(idx).is_none());
+        // $52/$57 zone art selection.
+        let mut mgr2 = ObjectManager::new();
+        let b = mgr2.spawn(ID_MOVING_BLOCK_52, 1000, 1000, 0x28).unwrap();
+        let sp = mgr2.spawn(ID_SPOKE_PLATFORM, 1200, 1000, 0x54).unwrap();
+        let mut ctx2 = ctx_at(2000, 1000);
+        ctx2.camera_x = 900;
+        ctx2.camera_y = 900;
+        ctx2.zone = 5; // SBZ
+        let mut ev2: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr2, &ctx2, &mut ev2);
+        assert_eq!(mgr2.get(b).unwrap().gfx_word, 0x22C0);
+        assert_eq!(mgr2.get(sp).unwrap().map_off, 0x10956);
+        ctx2.zone = 1; // LZ
+        update_objects(&mut mgr2, &ctx2, &mut ev2);
+        assert_eq!(mgr2.get(b).unwrap().map_off, 0x100A0);
+        assert_eq!(mgr2.get(b).unwrap().gfx_word, 0x43BC);
+        assert_eq!(mgr2.get(sp).unwrap().map_off, 0x1095E);
+        assert_eq!(mgr2.get(sp).unwrap().gfx_word, 0x0310);
     }
 
     #[test]
@@ -3935,6 +5716,10 @@ impl Clone for ObjectManager {
     fn clone(&self) -> ObjectManager {
         ObjectManager {
             slots: self.slots.clone(),
+            buttons: self.buttons,
+            button_timers: self.button_timers,
+            trail: self.trail,
+            trail_len: self.trail_len,
         }
     }
 }
@@ -3995,6 +5780,13 @@ impl Clone for ObjCtx {
             player_shield: self.player_shield.clone(),
             boss_defeated: self.boss_defeated.clone(),
             osc: self.osc.clone(),
+            player_gsp: self.player_gsp,
+            player_airborne: self.player_airborne,
+            player_teleporting: self.player_teleporting,
+            zone: self.zone,
+            buttons: self.buttons,
+            trail: self.trail,
+            trail_len: self.trail_len,
         }
     }
 }
@@ -4012,7 +5804,12 @@ impl Clone for SpawnReq {
             extra1: self.extra1.clone(),
             extra2: self.extra2.clone(),
             extra3: self.extra3.clone(),
+            extra4: self.extra4.clone(),
             extra5: self.extra5.clone(),
+            extra6: self.extra6.clone(),
+            extra7: self.extra7.clone(),
+            routine: self.routine,
+            anim: self.anim,
         }
     }
 }
@@ -4040,10 +5837,11 @@ impl Clone for ObjEvent {
             ObjEvent::PlatformStand { dx, dy, top_y } => ObjEvent::PlatformStand { dx: *dx, dy: *dy, top_y: *top_y },
             ObjEvent::AirBubble => ObjEvent::AirBubble,
             ObjEvent::ButtonPressed(v) => ObjEvent::ButtonPressed(*v),
-            ObjEvent::Teleport(v) => ObjEvent::Teleport(*v),
+            ObjEvent::Teleport { subtype, x, y } => ObjEvent::Teleport { subtype: *subtype, x: *x, y: *y },
             ObjEvent::Push { vx, vy } => ObjEvent::Push { vx: *vx, vy: *vy },
             ObjEvent::BossHit { hits_left } => ObjEvent::BossHit { hits_left: *hits_left },
             ObjEvent::SideHit { push_x } => ObjEvent::SideHit { push_x: *push_x },
+            ObjEvent::GroundSpeedClamp { min, max } => ObjEvent::GroundSpeedClamp { min: *min, max: *max },
         }
     }
 }

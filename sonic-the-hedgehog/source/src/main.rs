@@ -67,6 +67,9 @@ struct Args {
     plan2: bool,
     plan3: bool,
     plan4: bool,
+    plan5: bool,
+    plan_noise: f64,
+    plan_stagnate: u64,
     plan_wall: u64,
     plan_frontier: usize,
     plan_hweight: f64,
@@ -75,6 +78,7 @@ struct Args {
     plan_novelty: f64,
     plan_require_emerald: bool,
     plan_prefix: String,
+    plan_wp_start: bool,
 }
 
 fn parse_args() -> Args {
@@ -118,6 +122,9 @@ fn parse_args() -> Args {
         plan2: false,
         plan3: false,
         plan4: false,
+        plan5: false,
+        plan_noise: 120.0,
+        plan_stagnate: 30000,
         plan_wall: 240,
         plan_frontier: 1400,
         plan_hweight: 12.0,
@@ -126,6 +133,7 @@ fn parse_args() -> Args {
         plan_novelty: 22.0,
         plan_require_emerald: false,
         plan_prefix: String::new(),
+        plan_wp_start: false,
     };
     let mut i: usize = 1;
     while i < argv.len() {
@@ -181,6 +189,9 @@ fn parse_args() -> Args {
             "--plan2" => { args.plan = true; args.plan2 = true; }
             "--plan3" => { args.plan = true; args.plan3 = true; }
             "--plan4" => { args.plan = true; args.plan4 = true; }
+            "--plan5" => { args.plan = true; args.plan5 = true; }
+            "--plan-noise" => { args.plan_noise = next.and_then(|v| v.parse().ok()).unwrap_or(120.0); i += 1; }
+            "--plan-stagnate" => { args.plan_stagnate = next.and_then(|v| v.parse().ok()).unwrap_or(30000); i += 1; }
             "--plan-wall" => { args.plan_wall = next.and_then(|v| v.parse().ok()).unwrap_or(240); i += 1; }
             "--plan-frontier" => { args.plan_frontier = next.and_then(|v| v.parse().ok()).unwrap_or(9000); i += 1; }
             "--plan-hweight" => { args.plan_hweight = next.and_then(|v| v.parse().ok()).unwrap_or(12.0); i += 1; }
@@ -197,6 +208,7 @@ fn parse_args() -> Args {
             "--plan-seed" => { args.plan_seed = next.and_then(|v| v.parse().ok()).unwrap_or(0); i += 1; }
             "--plan-wp" => { args.plan_wp = next.clone().unwrap_or_default(); i += 1; }
             "--plan-no-wp" => args.plan_no_wp = true,
+            "--plan-wp-start" => args.plan_wp_start = true,
             "--continue-after" => args.continue_after = true,
             "--probe" => {
                 let x = next.and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
@@ -647,7 +659,7 @@ fn print_placements(sonic: &Sonic) {
         let mut items: Vec<String> = Vec::new();
         for pl in &sonic.placements {
             if pl.id == id {
-                items.push(format!("{},{}s{:02x}", pl.x, pl.y, pl.subtype));
+                items.push(format!("{},{}s{:02x}{}{}", pl.x, pl.y, pl.subtype, if pl.flip_x {"X"} else {""}, if pl.flip_y {"Y"} else {""}));
             }
         }
         if !items.is_empty() {
@@ -817,7 +829,9 @@ fn main() {
         println!("sonic-dev: granted {r} rings (dev only)");
     }
     if args.plan {
-        if args.plan4 {
+        if args.plan5 {
+            run_planner5(&args, sonic);
+        } else if args.plan4 {
             run_planner4(&args, sonic);
         } else if args.plan3 {
             run_planner3(&args, sonic);
@@ -2619,20 +2633,30 @@ impl NavField {
             let mut gx = 0;
             while gx < w {
                 // Slope-tolerant: floor within two cells
-                // below (or diagonally below), headroom clear.
+                // below (or diagonally below with the
+                // diagonal cell itself clear), headroom
+                // clear. The diagonal-clear condition is
+                // v8: without it every cell beside a
+                // vertical wall was standable (diagonal
+                // wall cell below), so nav distance
+                // climbed the SLZ3 x2816 wall face and
+                // all planners converged on that trap.
                 standable[(gy * w + gx) as usize] = !is_solid(gx, gy)
                     && !is_solid(gx, gy - 1)
                     && (is_solid(gx, gy + 1) || is_solid(gx, gy + 2)
-                        || is_solid(gx - 1, gy + 1) || is_solid(gx + 1, gy + 1));
+                        || (is_solid(gx - 1, gy + 1) && !is_solid(gx - 1, gy))
+                        || (is_solid(gx + 1, gy + 1) && !is_solid(gx + 1, gy)));
                 gx += 1;
             }
             gy += 1;
         }
         // Platform-like placements: standable cell above them.
         let mut spring_cells: Vec<(i32, i32)> = Vec::new();
+        let mut bumper_cells: Vec<(i32, i32)> = Vec::new();
         let mut hspring_cells: Vec<(i32, i32)> = Vec::new();
         let mut fan_cells: Vec<(i32, i32)> = Vec::new();
-        let mut tele_cells: Vec<(i32, i32)> = Vec::new();
+        let mut seesaw_cells: Vec<(i32, i32)> = Vec::new();
+        let mut tele_cells: Vec<(i32, i32, u8)> = Vec::new();
         let mut elev_cols: Vec<i32> = Vec::new();
         for pl in &sonic.placements {
             let gx = pl.x.div_euclid(16);
@@ -2649,6 +2673,7 @@ impl NavField {
                 // and the beam discarded the only route
                 // (MZ2 upper, LZ3 spokes).
                 | 0x71 | 0x52 | 0x57 | 0x53 | 0x61 | 0x5b | 0x62
+                | 0x46 | 0x51 | 0x69 | 0x6c | 0x70
                 | 0x0b | 0x47 => {
                     // Mark a small span above the object.
                     let mut dx = -2;
@@ -2668,8 +2693,16 @@ impl NavField {
                     if pl.id == 0x59 {
                         elev_cols.push(gx);
                     }
+                    if pl.id == 0x47 {
+                        bumper_cells.push((gx, gy));
+                    }
                     if pl.id == 0x5e {
-                        spring_cells.push((gx, gy)); // seesaw launch
+                        // Seesaw launch is vy-1024 (36px
+                        // rise), not a spring: link only
+                        // nearby cells (v8; the spring link
+                        // leaked nav distance up 16 cells
+                        // through SLZ3 ceilings).
+                        seesaw_cells.push((gx, gy));
                     }
                 }
                 0x41 => {
@@ -2680,7 +2713,32 @@ impl NavField {
                     }
                 }
                 0x5d => fan_cells.push((gx, gy)),
-                0x72 => tele_cells.push((gx, gy)),
+                0x72 => {
+                    tele_cells.push((gx, gy, pl.subtype));
+                    // Source and destination cells are
+                    // standable for nav purposes (tube
+                    // arrival drops from the destination).
+                    let (dx_px, dy_px) =
+                        sonic1::sonic::teleport_destination(pl.subtype);
+                    for (cx0, cy0) in
+                        [(gx, gy), (dx_px.div_euclid(16), dy_px.div_euclid(16))]
+                    {
+                        let mut dx = -2;
+                        while dx <= 2 {
+                            let mut dy = -2;
+                            while dy <= 2 {
+                                let (cx, cy) = (cx0 + dx, cy0 + dy);
+                                if cx >= 0 && cy >= 0 && cx < w && cy < h
+                                    && !is_solid(cx, cy)
+                                {
+                                    standable[(cy * w + cx) as usize] = true;
+                                }
+                                dy += 1;
+                            }
+                            dx += 1;
+                        }
+                    }
+                }
                 _ => (),
             }
         }
@@ -2756,22 +2814,33 @@ impl NavField {
                     fy -= 1;
                 }
             }
-            // Jump: dx up to 8 cells (128px), rise up to 6
-            // cells (96px); require headroom at both ends
-            // and a clear midpoint.
+            // Jump (v8 tightened): rise up to 5 cells
+            // (80px; jump apex ~96px), dx limited when
+            // rising, arc clearance sampled at quarters.
+            // The old dx14/rise6 edge leaked goal distance
+            // through the SLZ3 x2816 wall (top y784 from
+            // floor y992), so every planner converged on
+            // the impassable middle spring wall.
             let mut dx = -14i32;
             while dx <= 14 {
                 if dx != 0 {
-                    // Predecessor rows: jump rises up to 6
-                    // cells and falls up to 4, so P.y is in
-                    // [gy-4, gy+6].
                     let mut dy = -4i32;
-                    while dy <= 6 {
+                    while dy <= 5 {
+                        let dx_max = if dy >= 3 {
+                            8
+                        } else if dy >= 0 {
+                            11
+                        } else {
+                            14
+                        };
                         let (nx, ny) = (gx + dx, gy + dy);
-                        if stand(&standable, nx, ny)
+                        if dx.abs() <= dx_max
+                            && stand(&standable, nx, ny)
                             && !is_solid(gx, gy - 2)
                             && !is_solid(nx, ny - 2)
-                            && !is_solid(gx + dx / 2, gy.min(ny) - 2)
+                            && !is_solid(gx + dx / 4, gy.min(ny) - 3)
+                            && !is_solid(gx + dx / 2, gy.min(ny) - 3)
+                            && !is_solid(gx + 3 * dx / 4, gy.min(ny) - 3)
                         {
                             visit(nx, ny, 3 + dx.abs(), &mut dist, &mut queue);
                         }
@@ -2779,6 +2848,40 @@ impl NavField {
                     }
                 }
                 dx += 1;
+            }
+            // Seesaw launch: small hop (vx+-2, vy-4 px/f)
+            // to cells within 8 across / 4 up.
+            for &(sx, sy) in &seesaw_cells {
+                if (gx - sx).abs() <= 8 && gy >= sy - 6 && gy < sy - 1 {
+                    let mut tx = sx - 2;
+                    while tx <= sx + 2 {
+                        let mut ty = sy - 3;
+                        while ty <= sy {
+                            visit(tx, ty, 6, &mut dist, &mut queue);
+                            ty += 1;
+                        }
+                        tx += 1;
+                    }
+                }
+            }
+            // Bumper launch (replan-b): SYZ routes bounce
+            // off $47 bumpers radially; without a link the
+            // nav field is unreachable from spawn in all
+            // SYZ acts. Reverse edge: a cell within bounce
+            // range of a bumper is reached from cells
+            // adjacent to that bumper.
+            for &(sx, sy) in &bumper_cells {
+                if (gx - sx).abs() <= 12 && (gy - sy).abs() <= 14 {
+                    let mut tx = sx - 2;
+                    while tx <= sx + 2 {
+                        let mut ty = sy - 2;
+                        while ty <= sy + 2 {
+                            visit(tx, ty, 8, &mut dist, &mut queue);
+                            ty += 1;
+                        }
+                        tx += 1;
+                    }
+                }
             }
             // Spring/seesaw launch: cell near a spring links
             // to standable cells well above it (and reverse).
@@ -2812,13 +2915,16 @@ impl NavField {
                     }
                 }
             }
-            // Fan: cell above a fan is reached from below it.
+            // Fan (v8): $5D is horizontal wind, not a
+            // vertical lift; link sideways like a
+            // horizontal spring. The old up-18-cells link
+            // leaked nav distance through SLZ ceilings.
             for &(sx, sy) in &fan_cells {
-                if (gx - sx).abs() <= 4 && gy >= sy - 18 && gy < sy - 2 {
+                if (gy - sy).abs() <= 6 && (gx - sx).abs() >= 4 && (gx - sx).abs() <= 20 {
                     let mut tx = sx - 2;
                     while tx <= sx + 2 {
-                        let mut ty = sy - 2;
-                        while ty <= sy + 2 {
+                        let mut ty = sy - 3;
+                        while ty <= sy + 3 {
                             visit(tx, ty, 6, &mut dist, &mut queue);
                             ty += 1;
                         }
@@ -2831,24 +2937,45 @@ impl NavField {
                 if (gx - ex).abs() <= 2 {
                     let mut ty = gy - 24;
                     while ty <= gy + 24 {
-                        visit(gx, ty, 8, &mut dist, &mut queue);
+                        // No solid floor between the cells
+                        // (v8: the unchecked column leaked
+                        // through SLZ/SBZ floors).
+                        let (lo, hi) = if ty < gy { (ty, gy) } else { (gy, ty) };
+                        let mut clear = true;
+                        let mut cy = lo + 1;
+                        while cy < hi {
+                            if is_solid(gx, cy) {
+                                clear = false;
+                                break;
+                            }
+                            cy += 1;
+                        }
+                        if clear {
+                            visit(gx, ty, 8, &mut dist, &mut queue);
+                        }
                         ty += 1;
                     }
                 }
             }
-            // Teleporters: all-to-all (approx pairing).
-            for &(tx0, ty0) in &tele_cells {
-                if (gx - tx0).abs() <= 3 && (gy - ty0).abs() <= 3 {
-                    for &(ox, oy) in &tele_cells {
-                        let mut dx = -2;
-                        while dx <= 2 {
-                            let mut dy = -2;
-                            while dy <= 2 {
-                                visit(ox + dx, oy + dy, 10, &mut dist, &mut queue);
-                                dy += 1;
-                            }
-                            dx += 1;
+            // Teleporters ($72 tube, ROM $16668):
+            // directed source -> waypoint destination.
+            // BFS runs from the goal, so a cell near a
+            // destination is reached from the source
+            // teleporter cells. Cost ~ spin+travel.
+            for &(tx0, ty0, subtype) in &tele_cells {
+                let (dx_px, dy_px) =
+                    sonic1::sonic::teleport_destination(subtype);
+                let (dgx, dgy) =
+                    (dx_px.div_euclid(16), dy_px.div_euclid(16));
+                if (gx - dgx).abs() <= 3 && (gy - dgy).abs() <= 3 {
+                    let mut dx = -2;
+                    while dx <= 2 {
+                        let mut dy = -2;
+                        while dy <= 2 {
+                            visit(tx0 + dx, ty0 + dy, 24, &mut dist, &mut queue);
+                            dy += 1;
                         }
+                        dx += 1;
                     }
                 }
             }
@@ -3363,6 +3490,7 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
         st.auto.attempt = st.auto.attempt.wrapping_add(param as u32);
     }
     let mut jump_hold: u32 = 0;
+    let mut jumped = false;
     let mut was_dead = st.sonic.player.dead;
     let mut prev_mode = st.sonic.flow.mode;
     let mut t: u32 = 0;
@@ -3371,7 +3499,8 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
             0 | 1 | 99 => st.auto.decide(&st.sonic),
             2 => dir_bit,
             3 | 4 | 9 => {
-                if t as i32 == param && !st.sonic.player.airborne {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
                     jump_hold = match kind { 4 => 6, 9 => 22, _ => 14 };
                 }
                 if jump_hold > 0 {
@@ -3383,7 +3512,8 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
             }
             5 => if t % 4 < 2 { dir_bit } else { 0 },
             6 => {
-                if t as i32 == param && !st.sonic.player.airborne {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
                     jump_hold = 14;
                 }
                 if jump_hold > 0 {
@@ -3442,6 +3572,39 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
                     dir_bit | B_D
                 }
             }
+            16 => if (t as i32) < param { 0 } else { dir_bit },
+            // replan-a: jump then neutral ride (wheel /
+            // platform carry: holding dir walks off).
+            18 | 19 => {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    if kind == 18 { dir_bit } else { 0 }
+                } else {
+                    0
+                }
+            }
+            // replan-a: move then neutral ride.
+            20 => if (t as i32) < param { dir_bit } else { 0 },
+            17 => {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
             _ => 0,
         };
         if kind != 0 && kind != 1 && kind != 99 {
@@ -3455,8 +3618,10 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
         if px > st.best_x { st.best_x = px; }
         while st.wp_idx < st.waypoints.len() {
             let (wx, wy) = st.waypoints[st.wp_idx];
-            if (px - wx).abs() < 112
-                && (st.sonic.player.y_px() - wy).abs() < 160
+            if ((px - wx).abs() < 112
+                && (st.sonic.player.y_px() - wy).abs() < 160)
+                || (px > wx + 320
+                    && (st.sonic.player.y_px() - wy).abs() < 160)
             {
                 st.wp_idx += 1;
             } else {
@@ -3933,6 +4098,9 @@ pub fn run_planner3(args: &Args, mut sonic: Sonic) {
         let px = sonic.player.x_px();
         let py = sonic.player.y_px();
         let mut pr = frames as f64 * args.plan_fweight;
+        if sonic.teleport.is_some() {
+            pr -= 900.0;
+        }
         if sonic.flow.mode == 5 {
             // Special stage: chase rings/emerald, exit.
             pr -= 30000.0;
@@ -4698,7 +4866,8 @@ pub fn run_planner4(args: &Args, mut sonic: Sonic) {
                 *cell_visits.entry(cell).or_insert(0) += 1;
                 let child_flags = (st.sonic.player.airborne as u8)
                     | ((st.sonic.player.rolling as u8) << 1)
-                    | ((st.sonic.player.on_object as u8) << 2);
+                    | ((st.sonic.player.on_object as u8) << 2)
+                    | ((st.sonic.teleport.is_some() as u8) << 3);
                 let node = P3Node {
                     parent: nid as i32,
                     macro_idx: mi as i16,
@@ -4953,9 +5122,1401 @@ pub fn run_planner4(args: &Args, mut sonic: Sonic) {
     }
 }
 
+
+// Planner v5 (phase-v8, dev harness only): persistent
+// best-first frontier on planner4's shared-level clones.
+// Planner4's generational beam forces every lineage to the
+// same depth: once a gate (seesaw timing, climb junction)
+// stalls progress, the beam must keep moving, novelty
+// disperses it, and the gate lineage is lost (v7 logs:
+// best_x reached by gen ~60-120, then ~350s of wandering).
+// V5 keeps a persistent frontier (backtracking to earlier
+// gate states), expands the best batch each round with a
+// per-cell cap, prunes the frontier with route-band /
+// grounded / on-object / furthest / novelty reserves,
+// uses fine-timing macros (jump/wait offsets every 2-3f,
+// jump-on-landing), a visited-state cap keyed with
+// velocity + time phase (moving-object timing variants
+// survive), small seed noise, and stagnation restarts
+// from an elite archive with a bumped seed and decayed
+// visit counts. Pad bits only; records replay-verified
+// in full mode before any completion claim.
+
+fn p5_macros(seg: u32) -> Vec<(u8, i32, u8)> {
+    let s = seg as i32;
+    let mut v: Vec<(u8, i32, u8)> = vec![
+        (0, 0, 0),       // autopilot
+        (1, 1, 0),       // autopilot attempt+1
+        (1, 2, 0),
+        (1, 3, 0),
+        (1, 5, 0),
+        (2, 0, B_R),     // hold right
+        (2, 0, B_L),     // hold left
+        (2, 0, 0),       // wait
+        (2, 0, B_D),     // down
+        (8, 0, B_R),     // roll right
+        (8, 0, B_L),     // roll left
+        (13, 0, B_R),    // bunny hop right
+        (13, 0, B_L),    // bunny hop left
+        (11, 0, B_R),    // right+up
+        (11, 0, B_L),    // left+up
+        (7, 16, 0),      // neutral jump
+        (10, s / 2, B_R), // jump right, reverse
+        (10, s / 2, B_L), // jump left, reverse
+        (6, s / 2 + 4, B_R), // roll then jump right
+        (15, s / 2, B_R), // run then roll
+    ];
+    // Fine jump timing: jump at offset k (or on landing
+    // after k), both directions, three hold lengths.
+    for k in [0, 3, 6] {
+        if k < s {
+            v.push((3, k, B_R));
+            v.push((3, k, B_L));
+        }
+    }
+    for k in [0, 4] {
+        if k < s {
+            v.push((9, k, B_R)); // full-height
+            v.push((4, k, B_R)); // short hop
+        }
+    }
+    if s > 0 {
+        v.push((9, 0, B_L));
+    }
+    // Wait-then-move / wait-then-jump: seesaw/platform
+    // phase alignment without drifting off the gate.
+    for k in [3, 6] {
+        if k < s {
+            v.push((16, k, B_R));
+            v.push((16, k, B_L));
+            v.push((17, k, B_R));
+            v.push((17, k, B_L));
+            v.push((17, k, 0));
+        }
+    }
+    // replan-a ride macros (jump/move then neutral).
+    for k in [0, 4, 8] {
+        if k < s {
+            v.push((18, k, B_R));
+            v.push((18, k, B_L));
+            v.push((19, k, B_R));
+            v.push((20, k, B_R));
+            v.push((20, k, B_L));
+        }
+    }
+    v
+}
+
+struct P5Elite {
+    node: usize,
+    progress: f64,
+    sonic: Sonic,
+    auto: Autopilot,
+    lvl_loop: Vec<bool>,
+    lvl_bounds: [i32; 4],
+    lvl_water: i32,
+    lvl_has_water: bool,
+}
+
+
+// replan-b: manhattan cell distance from SS player to the
+// nearest emerald cell (ids $3B-$40), for SS-aware planner
+// priority/progress. Without it SS progress never improved
+// (level coords frozen), stagnation restarts kept resetting
+// the SS search to the root elite, and no SS exit was found.
+fn ss_emerald_cell_dist(sonic: &Sonic) -> Option<i32> {
+    let ss = sonic.special.as_ref()?;
+    let (pxf, pyf) = ss.player_pos();
+    let (px, py) = (pxf >> 8, pyf >> 8);
+    let cx = (px - 736).div_euclid(24);
+    let cy = (py - 688).div_euclid(24);
+    let grid = ss.grid();
+    let mut best: Option<i32> = None;
+    for y in 0..64i32 {
+        for x in 0..64i32 {
+            let id = grid[(y * 64 + x) as usize];
+            if (0x3b..=0x40).contains(&id) {
+                let d = (x - cx).abs() + (y - cy).abs();
+                if best.map(|b| d < b).unwrap_or(true) {
+                    best = Some(d);
+                }
+            }
+        }
+    }
+    best
+}
+
+
+// replan-b: BFS distance-to-emerald field over the SS grid
+// (GOAL/walls impassable, glass/bumpers passable), computed
+// once per planner5 run. Manhattan distance trapped the SS
+// search behind walls; this is the route-aware heuristic.
+fn ss_nav_field(grid: &[u8]) -> Vec<i32> {
+    let solid = |id: u8| -> bool {
+        if id > 0x4e { return false; }
+        !matches!(id, 0x00 | 0x25 | 0x28 | 0x2d..=0x30
+            | 0x3a..=0x41 | 0x42..=0x4a)
+    };
+    let mut dist = vec![-1i32; 64 * 64];
+    let mut queue: Vec<(i32, i32)> = Vec::new();
+    for y in 0..64i32 {
+        for x in 0..64i32 {
+            let id = grid[(y * 64 + x) as usize];
+            if (0x3b..=0x40).contains(&id) {
+                dist[(y * 64 + x) as usize] = 0;
+                queue.push((x, y));
+            }
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (x, y) = queue[head];
+        head += 1;
+        let d = dist[(y * 64 + x) as usize];
+        for (nx, ny) in [(x+1,y),(x-1,y),(x,y+1),(x,y-1)] {
+            if nx < 0 || ny < 0 || nx >= 64 || ny >= 64 { continue; }
+            let i = (ny * 64 + nx) as usize;
+            if dist[i] >= 0 || solid(grid[i]) { continue; }
+            let mut near_goal = false;
+            for (gx, gy) in [(nx+1,ny),(nx-1,ny),(nx,ny+1),(nx,ny-1)] {
+                if gx >= 0 && gy >= 0 && gx < 64 && gy < 64
+                    && grid[(gy * 64 + gx) as usize] == 0x27 {
+                    near_goal = true;
+                }
+            }
+            dist[i] = d + 1 + if near_goal { 24 } else { 0 };
+            queue.push((nx, ny));
+        }
+    }
+    dist
+}
+
+fn ss_nav_dist(field: &[i32], sonic: &Sonic) -> Option<i32> {
+    if field.len() != 64 * 64 { return None; }
+    let ss = sonic.special.as_ref()?;
+    let (pxf, pyf) = ss.player_pos();
+    let cx = ((pxf >> 8) - 736).div_euclid(24).clamp(0, 63);
+    let cy = ((pyf >> 8) - 688).div_euclid(24).clamp(0, 63);
+    let mut best: Option<i32> = None;
+    for dy in -1..=1i32 {
+        for dx in -1..=1i32 {
+            let (x, y) = (cx + dx, cy + dy);
+            if x < 0 || y < 0 || x >= 64 || y >= 64 { continue; }
+            let d = field[(y * 64 + x) as usize];
+            if d >= 0 && best.map(|b| d < b).unwrap_or(true) {
+                best = Some(d);
+            }
+        }
+    }
+    best
+}
+
+pub fn run_planner5(args: &Args, mut sonic: Sonic) {
+    let start_zone = sonic.flow.zone;
+    let start_act = sonic.flow.act;
+    let (goal, goal_kind, lamps) = plan_goal(&sonic, args.giant_ring);
+    let mut waypoints: Vec<(i32, i32)> =
+        if args.plan_no_wp { Vec::new() } else { lamps.clone() };
+    for part in args.plan_wp.split(';') {
+        let mut it = part.split(',');
+        if let (Some(x), Some(y)) = (it.next(), it.next()) {
+            if let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) {
+                waypoints.push((x, y));
+            }
+        }
+    }
+    // Route hints are ordered as given (a route may go
+    // down then up); only dedup consecutive repeats.
+    waypoints.dedup();
+    let spawn_x = sonic.player.x_px();
+    let mut navs: Vec<NavField> = Vec::new();
+    for wp in &waypoints {
+        navs.push(NavField::build(&sonic, *wp));
+    }
+    navs.push(NavField::build(&sonic, goal));
+    let nav = &navs[navs.len() - 1];
+    let batch = if args.plan_beam > 0 { args.plan_beam } else { 64 };
+    let frontier_cap = if args.plan_frontier > 0 { args.plan_frontier } else { 6000 };
+    println!(
+        "planner5: zone {} act {} goal ({},{}) kind {} nav_start {:?} batch {} frontier {} seg {} max {} wall {} hweight {} fweight {} novelty {} noise {} visit_cap {} stagnate {} seed {} giant_ring {} waypoints {:?}",
+        start_zone, start_act, goal.0, goal.1, goal_kind,
+        nav.dist_at(sonic.player.x_px(), sonic.player.y_px()),
+        batch, frontier_cap, args.plan_seg, args.plan_max, args.plan_wall,
+        args.plan_hweight, args.plan_fweight, args.plan_novelty,
+        args.plan_noise, args.plan_visit_cap, args.plan_stagnate,
+        args.plan_seed, args.giant_ring as u8, waypoints
+    );
+    sonic.dev_fast = true;
+    let mut auto0 = Autopilot::new();
+    auto0.giant_ring = args.giant_ring;
+    let mut pre: Vec<u8> = Vec::new();
+    while sonic.act_frames == 0 && sonic.flow.mode == 4 && pre.len() < 400 {
+        apply_bits(&mut sonic, 0);
+        sonic.tick();
+        pre.push(0);
+        auto0.frame += 1;
+    }
+    if let Some((wx, wy)) = args.warp {
+        apply_warp(&mut sonic, wx, wy);
+    }
+    let mut prefix_inputs: Vec<u8> = Vec::new();
+    let mut root_best_x = spawn_x;
+    let mut root_max_rings: u16 = 0;
+    // replan-b: track SS/boss state through the prefix so a
+    // prefix ending inside the special stage (or after it)
+    // seeds the root correctly; previously root always
+    // claimed ss_entered=0/emeralds=0.
+    let mut root_ss_entered = false;
+    let mut root_ss_exited = false;
+    let mut root_emeralds: u8 = 0;
+    let mut root_rings_at_ss: u16 = 0;
+    let mut root_boss_min: i32 = 99;
+    if !args.plan_prefix.is_empty() {
+        let text = std::fs::read_to_string(&args.plan_prefix).unwrap_or_default();
+        prefix_inputs = parse_rle(&text);
+        let mut prev_mode = sonic.flow.mode;
+        let mut prev_rings: u16 = 0;
+        for bits in prefix_inputs.iter().skip(pre.len()) {
+            apply_bits(&mut sonic, *bits);
+            sonic.tick();
+            auto0.frame += 1;
+            root_best_x = root_best_x.max(sonic.player.x_px());
+            root_max_rings = root_max_rings.max(sonic.player.rings);
+            if prev_mode != 5 && sonic.flow.mode == 5 {
+                root_ss_entered = true;
+                root_rings_at_ss = prev_rings;
+            }
+            if prev_mode == 5 && sonic.flow.mode != 5 {
+                root_ss_exited = true;
+                root_emeralds = sonic.flow.emeralds;
+            }
+            prev_mode = sonic.flow.mode;
+            prev_rings = sonic.player.rings;
+            if let Some(boss) = &sonic.boss {
+                if (boss.hits_left as i32) < root_boss_min {
+                    root_boss_min = boss.hits_left as i32;
+                }
+            }
+        }
+        println!(
+            "planner5: prefix {} frames -> player ({},{}) best_x {} rings {} mode {} ss_entered {} ss_exited {} rings_at_ss {} emeralds {:06b} boss_min {}",
+            prefix_inputs.len(), sonic.player.x_px(),
+            sonic.player.y_px(), root_best_x, sonic.player.rings,
+            sonic.flow.mode, root_ss_entered as u8,
+            root_ss_exited as u8, root_rings_at_ss, root_emeralds,
+            root_boss_min
+        );
+    }
+    // replan-b: SS nav field from prefix SS grid, else from
+    // the next special stage layout in ROM.
+    let ss_nav: Vec<i32> = match &sonic.special {
+        Some(ss) => ss_nav_field(ss.grid()),
+        None if args.giant_ring && !sonic.rom.is_empty() => {
+            let stage = sonic.flow.next_special_stage().unwrap_or(0) as usize;
+            match sonic1::romdata::load_special_layout(&sonic.rom, stage) {
+                Some(grid) => ss_nav_field(&grid),
+                None => Vec::new(),
+            }
+        }
+        None => Vec::new(),
+    };
+    let mut rom = std::mem::take(&mut sonic.rom);
+    sonic.dev_strip_level = true;
+    let mut shared_level = sonic.level.take();
+    let pristine_level = shared_level.clone();
+    let (root_lvl_loop, root_lvl_bounds, root_lvl_water, root_lvl_has_water) =
+        match &shared_level {
+            Some(l) => (
+                l.loop_swapped.clone(),
+                [l.boundary_left, l.boundary_right, l.boundary_top, l.boundary_bottom],
+                l.water_level,
+                l.has_water,
+            ),
+            None => (Vec::new(), [0; 4], 0, false),
+        };
+    // replan-c: --plan-wp-start keeps westward route
+    // waypoints (SBZ2 teleporter escape) unskipped.
+    let root_wp_idx = if args.plan_wp_start {
+        0
+    } else {
+        waypoints
+            .iter()
+            .filter(|w| w.0 < sonic.player.x_px() - 320)
+            .count()
+    };
+    let root_template_sonic = sonic.clone();
+    let root_template_auto = auto0.clone();
+    let root_frames = if prefix_inputs.is_empty() {
+        pre.len() as u64
+    } else {
+        prefix_inputs.len() as u64
+    };
+    let root = P3Node {
+        parent: -1,
+        macro_idx: -1,
+        seg_len: pre.len() as u16,
+        px: sonic.player.x_px(),
+        py: sonic.player.y_px(),
+        rings: sonic.player.rings,
+        mode: sonic.flow.mode,
+        zone: sonic.flow.zone,
+        act: sonic.flow.act,
+        lives: sonic.flow.lives,
+        sonic: Some(Box::new(sonic.clone())),
+        auto: Some(Box::new(auto0.clone())),
+        frames: root_frames,
+        best_x: root_best_x,
+        boss_min_hits: root_boss_min,
+        ss_entered: root_ss_entered,
+        ss_exited: root_ss_exited,
+        emeralds: root_emeralds,
+        rings_at_ss: root_rings_at_ss,
+        max_rings: root_max_rings,
+        wp_idx: root_wp_idx,
+        flags: 0,
+        lvl_loop: root_lvl_loop.clone(),
+        lvl_bounds: root_lvl_bounds,
+        lvl_water: root_lvl_water,
+        lvl_has_water: root_lvl_has_water,
+    };
+    let macros = p5_macros(args.plan_seg);
+    let t0 = std::time::Instant::now();
+    let mut nodes: Vec<P3Node> = vec![root];
+    let mut frontier: Vec<(f64, usize)> = vec![(0.0, 0)];
+    let mut cell_visits: std::collections::HashMap<(i32, i32), u32> =
+        std::collections::HashMap::new();
+    let mut visited: std::collections::HashMap<(i32, i32, u8, u8, i32, i32, u8, u8), u32> =
+        std::collections::HashMap::new();
+    let mut expansions: u64 = 0;
+    let mut generated: u64 = 0;
+    let mut best_progress_node: usize = 0;
+    let mut best_progress: f64 = f64::MIN;
+    let mut best_goal_dist: i32 = i32::MAX;
+    let mut last_progress_exp: u64 = 0;
+    let mut epoch: u64 = 0;
+    let mut seed = args.plan_seed;
+    let mut completed_node: Option<usize> = None;
+    // Elite archive for stagnation restarts (root first).
+    let mut elites: Vec<P5Elite> = vec![P5Elite {
+        node: 0,
+        progress: 0.0,
+        sonic,
+        auto: auto0,
+        lvl_loop: root_lvl_loop,
+        lvl_bounds: root_lvl_bounds,
+        lvl_water: root_lvl_water,
+        lvl_has_water: root_lvl_has_water,
+    }];
+
+    let priority_of = |sonic: &Sonic,
+                       frames: u64,
+                       wp_idx: usize,
+                       boss_min: i32,
+                       ss_entered: bool,
+                       ss_exited: bool,
+                       emeralds: u8,
+                       max_rings: u16,
+                       cell_visits: &std::collections::HashMap<(i32, i32), u32>,
+                       seed: u64,
+                       mi: usize,
+                       bounds: [i32; 4]|
+     -> f64 {
+        // replan-e: mid-tube ($72) states score at the
+        // tube destination; the path wraps y through
+        // the level edge and nav there is unreachable,
+        // which pruned every teleporter lineage.
+        let (px, py) = match &sonic.teleport {
+            Some(st) => sonic1::sonic::teleport_destination(st.subtype),
+            None => (sonic.player.x_px(), sonic.player.y_px()),
+        };
+        let mut pr = frames as f64 * args.plan_fweight;
+        if sonic.flow.mode == 5 {
+            pr -= 30000.0;
+            if let Some(ss) = &sonic.special {
+                pr -= ss.rings() as f64 * 5.0;
+                if ss.emerald_got() {
+                    pr -= 50000.0;
+                } else if let Some(d) = ss_nav_dist(&ss_nav, sonic)
+                    .or_else(|| ss_emerald_cell_dist(sonic)) {
+                    pr += d as f64 * 200.0;
+                }
+            }
+            return pr;
+        }
+        if ss_exited {
+            pr -= 60000.0;
+            if emeralds != 0 {
+                pr -= 40000.0;
+            }
+            return pr;
+        }
+        if ss_entered {
+            pr -= 25000.0;
+        }
+        let wi = wp_idx.min(navs.len() - 1);
+        let target = if wp_idx < waypoints.len() {
+            waypoints[wp_idx]
+        } else {
+            goal
+        };
+        match navs[wi].dist_at(px, py) {
+            Some(d) => pr += d as f64 * args.plan_hweight,
+            None => {
+                let gd = (((target.0 - px) as f64).powi(2)
+                    + ((target.1 - py) as f64).powi(2))
+                .sqrt();
+                pr += 3500.0 + gd * 0.55;
+            }
+        }
+        // Weak goal-nav term even while targeting a
+        // waypoint, so a passed/missed waypoint cannot
+        // trap the frontier behind it.
+        if wi + 1 < navs.len() {
+            if let Some(d) = navs[navs.len() - 1].dist_at(px, py) {
+                pr += d as f64 * args.plan_hweight * 0.18;
+            }
+        }
+        pr -= wp_idx as f64 * 1200.0;
+        pr -= px as f64 * 0.08;
+        let lamps_passed = lamps.iter().filter(|l| px > l.0).count();
+        pr -= lamps_passed as f64 * 150.0;
+        if boss_min < 99 {
+            // replan-c: boss hits dominate capsule nav
+            // (LZ3 boss hovers east of the capsule; the
+            // old past-goal penalty kept lineages west).
+            pr -= (8 - boss_min).max(0) as f64 * 7000.0;
+            if boss_min == 0 {
+                pr -= 12000.0;
+            }
+        }
+        if let Some(boss) = &sonic.boss {
+            if boss.state >= 2 {
+                pr -= 6000.0;
+            } else if boss.state == 1 {
+                pr -= 6000.0;
+                let bd = (((boss.x >> 8) - px) as f64).abs()
+                    + (((boss.y >> 8) - py) as f64).abs();
+                pr += bd.min(400.0) * 6.0; // capped: LZ chase boss flees away
+            }
+        }
+        // replan-c: elevator proximity/riding bonus
+        // (SLZ1/SLZ2 gates: waiting on/near a $59
+        // elevator looks like stagnation to nav).
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive && o.id == 0x59 {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        pr -= 700.0 * prox + 150.0;
+                        if sonic.player.on_object {
+                            pr -= 500.0;
+                        }
+                    }
+                }
+            }
+        }
+        if sonic.player.on_object {
+            pr -= 500.0;
+        }
+        // replan-a (dev-only): mechanism gates (MZ $2f/$30
+        // platforms, $31 blocks, $32 buttons, SBZ $66 wheel,
+        // $6f platforms) look like regression while waiting
+        // for / riding them; reward proximity and especially
+        // standing on one, else gate lineages are pruned.
+        // replan-e: $72 tube mouths are narrow trigger
+        // boxes against a wall; approaching states look
+        // like a dead end to nav (gradient only 24 cells
+        // through the tube) and were pruned at x1939,
+        // 1px short of the s0 trigger.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive && o.id == 0x72 && sonic.teleport.is_none() {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 224 && dy < 128 {
+                        let prox = 1.0 - (dx as f64) / 224.0;
+                        pr -= 1100.0 * prox + 200.0;
+                        if dy < 40 {
+                            pr -= 500.0 * prox;
+                        }
+                    }
+                }
+            }
+        }
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive
+                    && matches!(o.id, 0x2f | 0x30 | 0x31 | 0x32 | 0x41 | 0x46 | 0x52 | 0x66 | 0x6b | 0x6f)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 160 && dy < 160 {
+                        let prox = 1.0 - (dx as f64) / 160.0;
+                        pr -= 350.0 * prox;
+                        if sonic.player.on_object && dx < 80 && dy < 96 {
+                            pr -= 700.0;
+                        }
+                    }
+                }
+            }
+        }
+        // replan-a: boss dead -> capsule switch is east;
+        // reward closing on the goal x directly.
+        if boss_min == 0 {
+            pr += (goal.0 - px).abs() as f64 * 3.0;
+            pr += (goal.1 - py).abs() as f64 * 1.5;
+        }
+        // Seesaw double-trigger (SLZ): ball starts right,
+        // first stand launches Sonic left; only after the
+        // ~66f ball flight flips it left does a stand
+        // launch right. Reward staying near a triggered
+        // or flipped seesaw, else the leftward launch and
+        // wait look like pure regression and the lineage
+        // is pruned before the second stand.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive && o.id == 0x5e && o.extra[2] == 0 {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 384 && dy < 320 {
+                        let prox = 1.0 - (dx as f64) / 384.0;
+                        if o.extra[1] < 0 && o.extra[0] == 0 {
+                            pr -= 900.0 * prox + 200.0;
+                        } else if o.extra[0] > 0 {
+                            pr -= 550.0 * prox + 100.0;
+                        }
+                    }
+                }
+            }
+        }
+        if px > goal.0 - 160 && py > goal.1 + 320 {
+            pr += 8000.0 + (py - goal.1) as f64 * 4.0;
+        }
+        // Below the act boundary is a pit fall, not
+        // progress (SBZ1 best_x was a fall to y2034,
+        // bounds B1824, nav dist still low).
+        if py > bounds[3] {
+            pr += 6000.0 + (py - bounds[3]) as f64 * 8.0;
+        }
+        // replan-b: underwater air is a hard resource; LZ
+        // lineages that dawdle drown at the x3653 gate and
+        // the frontier exhausts. Reward remaining air.
+        if sonic.player.underwater {
+            pr -= sonic.player.drown_timer as f64 * 2.0;
+        }
+        let rings = sonic.player.rings as f64;
+        if args.giant_ring {
+            pr -= rings.min(64.0) * 110.0;
+            pr -= (max_rings as f64).min(64.0) * 25.0;
+        } else {
+            pr -= rings.min(50.0) * args.plan_rings_weight * 2.5;
+        }
+        let spd = (sonic.player.gsp.abs().min(4096) as f64) / 256.0;
+        pr -= spd * 16.0;
+        if sonic.player.airborne && sonic.player.yvel > 1024 {
+            pr += (sonic.player.yvel - 1024) as f64 / 6.0;
+        }
+        if sonic.player.shield {
+            pr -= 60.0;
+        }
+        if sonic.player.invincible_timer > 0 {
+            pr -= 120.0;
+        }
+        let cell = (px.div_euclid(96), py.div_euclid(96));
+        let cv = cell_visits.get(&cell).copied().unwrap_or(0);
+        pr += (cv.min(30) as f64) * args.plan_novelty;
+        if seed != 0 && args.plan_noise > 0.0 {
+            let mut h = seed
+                .wrapping_mul(0x9E3779B97F4A7C15)
+                ^ ((px as i64 as u64).wrapping_mul(0xBF58476D1CE4E5B9))
+                ^ ((py as i64 as u64).wrapping_mul(0x94D049BB133111EB))
+                ^ ((mi as u64).wrapping_mul(0x2545F4914F6CDD1D));
+            h ^= h >> 29;
+            h = h.wrapping_mul(0xBF58476D1CE4E5B9);
+            h ^= h >> 32;
+            pr += ((h % 1600) as f64 - 800.0) / 800.0 * args.plan_noise;
+        }
+        pr
+    };
+
+    while completed_node.is_none()
+        && t0.elapsed().as_secs() <= args.plan_wall
+        && !frontier.is_empty()
+    {
+        // Stagnation restart: reseed frontier from elites
+        // with a new seed and decayed visit counts. The
+        // arena/parents are kept, so records still
+        // reconstruct from the root through the elite.
+        if args.plan_stagnate > 0
+            && expansions > 0
+            && expansions - last_progress_exp >= args.plan_stagnate
+        {
+            epoch += 1;
+            seed = args.plan_seed.wrapping_add(epoch.wrapping_mul(7919));
+            for v in cell_visits.values_mut() {
+                *v /= 4;
+            }
+            for v in visited.values_mut() {
+                *v /= 4;
+            }
+            for &(_, id) in &frontier {
+                nodes[id].sonic = None;
+                nodes[id].auto = None;
+            }
+            frontier.clear();
+            let elite_snapshot: Vec<(usize, f64)> =
+                elites.iter().map(|e| (e.node, e.progress)).collect();
+            for (ei, (enode, _)) in elite_snapshot.iter().enumerate() {
+                let e = &elites[ei];
+                let src = &nodes[*enode];
+                let node = P3Node {
+                    parent: *enode as i32,
+                    macro_idx: -2, // restart clone, no inputs
+                    seg_len: 0,
+                    px: src.px,
+                    py: src.py,
+                    rings: src.rings,
+                    mode: src.mode,
+                    zone: src.zone,
+                    act: src.act,
+                    lives: src.lives,
+                    sonic: Some(Box::new(e.sonic.clone())),
+                    auto: Some(Box::new(e.auto.clone())),
+                    frames: src.frames,
+                    best_x: src.best_x,
+                    boss_min_hits: src.boss_min_hits,
+                    ss_entered: src.ss_entered,
+                    ss_exited: src.ss_exited,
+                    emeralds: src.emeralds,
+                    rings_at_ss: src.rings_at_ss,
+                    max_rings: src.max_rings,
+                    wp_idx: src.wp_idx,
+                    flags: src.flags,
+                    lvl_loop: e.lvl_loop.clone(),
+                    lvl_bounds: e.lvl_bounds,
+                    lvl_water: e.lvl_water,
+                    lvl_has_water: e.lvl_has_water,
+                };
+                nodes.push(node);
+                let cid = nodes.len() - 1;
+                let pr = priority_of(
+                    &e.sonic, nodes[cid].frames, nodes[cid].wp_idx,
+                    nodes[cid].boss_min_hits, nodes[cid].ss_entered,
+                    nodes[cid].ss_exited, nodes[cid].emeralds,
+                    nodes[cid].max_rings, &cell_visits, seed, ei,
+                    nodes[cid].lvl_bounds,
+                );
+                frontier.push((pr, cid));
+            }
+            last_progress_exp = expansions;
+            let b = &nodes[best_progress_node];
+            println!(
+                "planner5: epoch {} restart elites {} expansions {} best player ({},{}) best_x {} frames {} boss_min {} goal_dist {} wall_s {:.1}",
+                epoch, frontier.len(), expansions, b.px, b.py,
+                b.best_x, b.frames, b.boss_min_hits, best_goal_dist,
+                t0.elapsed().as_secs_f64()
+            );
+            continue;
+        }
+        // Select expansion batch: best priority, per-cell
+        // cap so one lineage area cannot fill the batch.
+        frontier.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut to_expand: Vec<usize> = Vec::new();
+        let mut rest: Vec<(f64, usize)> = Vec::new();
+        let mut batch_cells: std::collections::HashMap<(i32, i32), u32> =
+            std::collections::HashMap::new();
+        let prio_quota = (batch / 2).max(1);
+        let mut deferred: Vec<(f64, usize)> = Vec::new();
+        for (pr, id) in frontier.drain(..) {
+            if to_expand.len() < prio_quota {
+                let cell = (nodes[id].px.div_euclid(96), nodes[id].py.div_euclid(96));
+                let c = batch_cells.get(&cell).copied().unwrap_or(0);
+                if c < 10 {
+                    *batch_cells.entry(cell).or_insert(0) += 1;
+                    to_expand.push(id);
+                    continue;
+                }
+            }
+            deferred.push((pr, id));
+        }
+        // Reserve batch slots: best per route band, then
+        // furthest progress, then priority fill. A single
+        // route (e.g. SLZ3 middle spring wall) must not
+        // monopolise expansion while upper/lower lineages
+        // sit unexpanded in the frontier.
+        {
+            let mut chosen: std::collections::HashSet<usize> =
+                to_expand.iter().copied().collect();
+            // Island reserve: round-robin over
+            // (wp_idx, y-band) islands so each route
+            // keeps expanding even when one route's
+            // nav priority dominates the frontier.
+            let mut islands: std::collections::HashMap<(usize, i32), Vec<usize>> =
+                std::collections::HashMap::new();
+            let mut island_order: Vec<(usize, i32)> = Vec::new();
+            for &(_, id) in &deferred {
+                if chosen.contains(&id) {
+                    continue;
+                }
+                let key = (nodes[id].wp_idx, nodes[id].py.div_euclid(384));
+                if !islands.contains_key(&key) {
+                    island_order.push(key);
+                }
+                islands.entry(key).or_default().push(id);
+            }
+            let mut island_pos: std::collections::HashMap<(usize, i32), usize> =
+                std::collections::HashMap::new();
+            while to_expand.len() < batch * 17 / 20 {
+                let mut took = false;
+                for key in &island_order {
+                    if to_expand.len() >= batch * 17 / 20 {
+                        break;
+                    }
+                    let pos = island_pos.entry(*key).or_insert(0);
+                    if let Some(ids) = islands.get(key) {
+                        while *pos < ids.len() && chosen.contains(&ids[*pos]) {
+                            *pos += 1;
+                        }
+                        if *pos < ids.len() {
+                            let id = ids[*pos];
+                            *pos += 1;
+                            chosen.insert(id);
+                            to_expand.push(id);
+                            took = true;
+                        }
+                    }
+                }
+                if !took {
+                    break;
+                }
+            }
+            let mut by_x: Vec<usize> = deferred.iter().map(|d| d.1).collect();
+            by_x.sort_by_key(|&id| {
+                std::cmp::Reverse(
+                    nodes[id].wp_idx as i64 * 20000 + nodes[id].best_x as i64,
+                )
+            });
+            for id in by_x {
+                if to_expand.len() >= batch * 19 / 20 {
+                    break;
+                }
+                if chosen.insert(id) {
+                    to_expand.push(id);
+                }
+            }
+            for &(_, id) in &deferred {
+                if to_expand.len() >= batch {
+                    break;
+                }
+                if chosen.insert(id) {
+                    to_expand.push(id);
+                }
+            }
+            for (pr, id) in deferred {
+                if !chosen.contains(&id) {
+                    rest.push((pr, id));
+                }
+            }
+        }
+        frontier = rest;
+        for nid in to_expand {
+            if nodes[nid].frames > args.plan_max {
+                nodes[nid].sonic = None;
+                nodes[nid].auto = None;
+                continue;
+            }
+            let parent_sonic = match nodes[nid].sonic.take() {
+                Some(s) => *s,
+                None => continue,
+            };
+            let parent_auto = match nodes[nid].auto.take() {
+                Some(a) => *a,
+                None => continue,
+            };
+            let parent_frames = nodes[nid].frames;
+            expansions += 1;
+            for (mi, &(kind, param, dir_bit)) in macros.iter().enumerate() {
+                // replan-e: mid-tube ($72) inputs are
+                // ignored; all macros yield the identical
+                // child and the visited cap then kills the
+                // lineage. Expand one wait macro only.
+                if parent_sonic.teleport.is_some()
+                    && !(kind == 2 && dir_bit == 0)
+                {
+                    continue;
+                }
+                let mut st = RollState {
+                    sonic: parent_sonic.clone(),
+                    auto: parent_auto.clone(),
+                    inputs: Vec::new(),
+                    deaths: 0,
+                    best_x: nodes[nid].best_x,
+                    boss_min_hits: nodes[nid].boss_min_hits,
+                    ss_entered: nodes[nid].ss_entered,
+                    ss_exited: nodes[nid].ss_exited,
+                    emeralds: nodes[nid].emeralds,
+                    rings_at_ss: nodes[nid].rings_at_ss,
+                    max_rings: nodes[nid].max_rings,
+                    path: Vec::new(),
+                    wp_idx: nodes[nid].wp_idx,
+                    waypoints: waypoints.clone(),
+                };
+                st.sonic.rom = std::mem::take(&mut rom);
+                if let Some(l) = &mut shared_level {
+                    l.loop_swapped = nodes[nid].lvl_loop.clone();
+                    l.boundary_left = nodes[nid].lvl_bounds[0];
+                    l.boundary_right = nodes[nid].lvl_bounds[1];
+                    l.boundary_top = nodes[nid].lvl_bounds[2];
+                    l.boundary_bottom = nodes[nid].lvl_bounds[3];
+                    l.water_level = nodes[nid].lvl_water;
+                    l.has_water = nodes[nid].lvl_has_water;
+                }
+                st.sonic.level = shared_level.take();
+                apply_macro(&mut st, kind, param, dir_bit, args.plan_seg);
+                rom = std::mem::take(&mut st.sonic.rom);
+                let same_act = st.sonic.flow.zone == start_zone
+                    && st.sonic.flow.act == start_act;
+                let (child_lvl_loop, child_lvl_bounds, child_lvl_water, child_lvl_has_water) =
+                    if same_act {
+                        match st.sonic.level.take() {
+                            Some(l) => {
+                                let f = (
+                                    l.loop_swapped.clone(),
+                                    [l.boundary_left, l.boundary_right, l.boundary_top, l.boundary_bottom],
+                                    l.water_level,
+                                    l.has_water,
+                                );
+                                shared_level = Some(l);
+                                f
+                            }
+                            None => {
+                                shared_level = pristine_level.clone();
+                                (nodes[nid].lvl_loop.clone(), nodes[nid].lvl_bounds, nodes[nid].lvl_water, nodes[nid].lvl_has_water)
+                            }
+                        }
+                    } else {
+                        st.sonic.level = None;
+                        shared_level = pristine_level.clone();
+                        (nodes[nid].lvl_loop.clone(), nodes[nid].lvl_bounds, nodes[nid].lvl_water, nodes[nid].lvl_has_water)
+                    };
+                generated += 1;
+                let frames = parent_frames + st.inputs.len() as u64;
+                if frames > args.plan_max {
+                    continue;
+                }
+                let done = plan_completed(
+                    &st.sonic, start_zone, start_act, args.giant_ring, st.ss_exited,
+                );
+                if st.deaths > 0 && !done {
+                    continue;
+                }
+                let mode = st.sonic.flow.mode;
+                if (mode == 8 || mode == 1 || mode == 3) && !done {
+                    continue;
+                }
+                if args.giant_ring && mode == 6 && !st.ss_exited {
+                    continue;
+                }
+                if args.plan_require_emerald && st.ss_exited && st.emeralds == 0 {
+                    continue;
+                }
+                if mode == 4 && st.sonic.teleport.is_none()
+                    && st.sonic.player.airborne && st.sonic.player.yvel > 0
+                    && st.sonic.player.y_px() > child_lvl_bounds[3] + 96
+                {
+                    continue;
+                }
+                // replan-b: node coords are SS coords in
+                // mode 5 so batch islands, frontier prune
+                // reserves, elites and novelty cells keep
+                // SS positional diversity (level coords are
+                // frozen in SS and collapsed all reserves).
+                let (px, py) = if mode == 5 {
+                    match &st.sonic.special {
+                        Some(ss) => {
+                            let (sx, sy) = ss.player_pos();
+                            (sx >> 8, sy >> 8)
+                        }
+                        None => (st.sonic.player.x_px(),
+                                 st.sonic.player.y_px()),
+                    }
+                } else {
+                    (st.sonic.player.x_px(), st.sonic.player.y_px())
+                };
+                let child_flags = (st.sonic.player.airborne as u8)
+                    | ((st.sonic.player.rolling as u8) << 1)
+                    | ((st.sonic.player.on_object as u8) << 2)
+                    | ((st.sonic.teleport.is_some() as u8) << 3);
+                // Visited cap with velocity + time phase:
+                // exact-ish duplicates are pruned, timing
+                // variants at a gate are not.
+                if !done && args.plan_visit_cap > 0
+                    && st.sonic.teleport.is_none()
+                {
+                    // Nearby mechanism state signature:
+                    // returning to a seesaw/elevator/
+                    // trapdoor after it flips is a new
+                    // state, not a duplicate.
+                    let mut sig: u8 = 0;
+                    for idx in 0..128 {
+                        if let Some(o) = st.sonic.objects.get(idx) {
+                            if o.alive
+                                && matches!(o.id, 0x5e | 0x59 | 0x69 | 0x6c | 0x70 | 0x5b | 0x52 | 0x5a | 0x2f | 0x30 | 0x31 | 0x32 | 0x66 | 0x6f | 0x6b | 0x67 | 0x15 | 0x53)
+                                && (o.x_px() - px).abs() < 288
+                                && (o.y_px() - py).abs() < 288
+                            {
+                                sig ^= (o.id.wrapping_mul(31))
+                                    ^ ((o.extra[0] / 16) as u8).wrapping_mul(7)
+                                    ^ (o.extra[1] as u8).wrapping_mul(13)
+                                    ^ o.routine.wrapping_mul(3);
+                            }
+                        }
+                    }
+                    // replan-b: in the special stage the
+                    // level player coords/vel are frozen, so
+                    // the plain key collapsed every SS state
+                    // into a few buckets and the visit cap
+                    // pruned the SS lineage before exit.
+                    // Key SS states on SS pos/vel instead.
+                    // replan-b: SS maze angle + emerald/rings
+                    // are critical state; same pos/vel at a
+                    // different rotation has a different future.
+                    if st.sonic.player.underwater {
+                        sig ^= (st.sonic.player.drown_timer / 240) as u8;
+                    }
+                    if let Some(stt) = &st.sonic.teleport {
+                        sig ^= 0x72u8
+                            ^ stt.subtype.wrapping_mul(17)
+                            ^ (stt.wp_idx as u8).wrapping_mul(29);
+                    }
+                    if st.sonic.flow.mode == 5 {
+                        if let Some(ss) = &st.sonic.special {
+                            sig ^= ss.angle() / 8;
+                            sig ^= (ss.rings().min(63) as u8).wrapping_mul(11);
+                            if ss.emerald_got() { sig ^= 0x5a; }
+                        }
+                    }
+                    let (kpx, kpy, kvx, kvy) =
+                        if st.sonic.flow.mode == 5 {
+                            match &st.sonic.special {
+                                Some(ss) => {
+                                    let (sx, sy) = ss.player_pos();
+                                    let (vx, vy) = ss.player_vel();
+                                    (sx >> 8, sy >> 8, vx, vy)
+                                }
+                                None => (px, py, 0, 0),
+                            }
+                        } else {
+                            (px, py, st.sonic.player.xvel,
+                             st.sonic.player.yvel)
+                        };
+                    let key = (
+                        kpx.div_euclid(20),
+                        kpy.div_euclid(20),
+                        st.wp_idx.min(15) as u8,
+                        child_flags,
+                        (kvx / 512).clamp(-4, 4),
+                        (kvy / 512).clamp(-4, 4),
+                        ((frames % 128) / 32) as u8,
+                        sig ^ (st.sonic.flow.mode.wrapping_mul(37)),
+                    );
+                    let c = visited.entry(key).or_insert(0);
+                    if *c >= args.plan_visit_cap {
+                        continue;
+                    }
+                    *c += 1;
+                }
+                let pr = priority_of(
+                    &st.sonic, frames, st.wp_idx, st.boss_min_hits,
+                    st.ss_entered, st.ss_exited, st.emeralds,
+                    st.max_rings, &cell_visits, seed, mi,
+                    child_lvl_bounds,
+                );
+                let cell = (px.div_euclid(96), py.div_euclid(96));
+                *cell_visits.entry(cell).or_insert(0) += 1;
+                let node = P3Node {
+                    parent: nid as i32,
+                    macro_idx: mi as i16,
+                    seg_len: st.inputs.len() as u16,
+                    px,
+                    py,
+                    rings: st.sonic.player.rings,
+                    mode,
+                    zone: st.sonic.flow.zone,
+                    act: st.sonic.flow.act,
+                    lives: st.sonic.flow.lives,
+                    sonic: Some(Box::new(st.sonic)),
+                    auto: Some(Box::new(st.auto)),
+                    frames,
+                    best_x: st.best_x,
+                    boss_min_hits: st.boss_min_hits,
+                    ss_entered: st.ss_entered,
+                    ss_exited: st.ss_exited,
+                    emeralds: st.emeralds,
+                    rings_at_ss: st.rings_at_ss,
+                    max_rings: st.max_rings,
+                    wp_idx: st.wp_idx,
+                    flags: child_flags,
+                    lvl_loop: child_lvl_loop,
+                    lvl_bounds: child_lvl_bounds,
+                    lvl_water: child_lvl_water,
+                    lvl_has_water: child_lvl_has_water,
+                };
+                nodes.push(node);
+                let cid = nodes.len() - 1;
+                let (dpx, dpy) = match &nodes[cid].sonic {
+                    Some(s) => match &s.teleport {
+                        Some(stt) => {
+                            sonic1::sonic::teleport_destination(stt.subtype)
+                        }
+                        None => (px, py),
+                    },
+                    None => (px, py),
+                };
+                let goal_dist = if mode == 5 { 0 } else {
+                    navs[navs.len() - 1].dist_at(dpx, dpy).unwrap_or(4000)
+                };
+                // Progress by goal-nav distance first:
+                // raw best_x/wp_idx rewarded the SLZ3
+                // middle spring wall (x2805, waypoints
+                // skipped from the wrong route) over the
+                // lower route it was meant to follow.
+                let wp_dist = if mode == 5 { 0 } else {
+                    navs[nodes[cid].wp_idx.min(navs.len() - 1)]
+                        .dist_at(dpx, dpy).unwrap_or(4000)
+                };
+                let ss_prog = if mode == 5 {
+                    match &nodes[cid].sonic {
+                        Some(s) => match &s.special {
+                            Some(ss) => ss.rings() as f64 * 20.0
+                                + if ss.emerald_got() { 20000.0 } else { 0.0 }
+                                - ss_nav_dist(&ss_nav, s)
+                                    .or_else(|| ss_emerald_cell_dist(s))
+                                    .unwrap_or(64) as f64 * 300.0,
+                            None => 0.0,
+                        },
+                        None => 0.0,
+                    }
+                } else { 0.0 };
+                // replan-c: boss fight timer/state is
+                // progress (LZ chase boss auto-defeats
+                // after 2700f; waiting at the capsule
+                // must survive as an elite lineage).
+                let boss_bonus = match &nodes[cid].sonic {
+                    Some(s) => match &s.boss {
+                        Some(b) if b.state >= 2 => 20000.0,
+                        Some(b) if b.state == 1 => {
+                            (b.timer as f64).min(2700.0) * 4.0
+                        }
+                        _ => 0.0,
+                    },
+                    None => 0.0,
+                };
+                let progress = ss_prog + nodes[cid].wp_idx as f64 * 6000.0
+                    - wp_dist as f64 * 8.0
+                    - goal_dist as f64 * 2.0
+                    + nodes[cid].best_x as f64 * 0.25
+                    + boss_bonus
+                    + if nodes[cid].boss_min_hits < 99 {
+                        (8 - nodes[cid].boss_min_hits).max(0) as f64 * 4000.0
+                    } else { 0.0 }
+                    + if nodes[cid].ss_entered { 30000.0 } else { 0.0 }
+                    + if nodes[cid].flags & 4 != 0 { 800.0 } else { 0.0 }
+                    + if nodes[cid].flags & 8 != 0 { 2500.0 } else { 0.0 }
+                    + if nodes[cid].ss_exited { 60000.0 } else { 0.0 }
+                    + if nodes[cid].emeralds != 0 { 40000.0 } else { 0.0 }
+                    - frames as f64 * 0.02;
+                let mut progressed = false;
+                if progress > best_progress + 24.0 {
+                    progressed = true;
+                }
+                if goal_dist + 8 < best_goal_dist {
+                    best_goal_dist = goal_dist;
+                    progressed = true;
+                }
+                if progress > best_progress {
+                    best_progress = progress;
+                    best_progress_node = cid;
+                }
+                if progressed {
+                    last_progress_exp = expansions;
+                }
+                // Elite archive: diverse near-best states.
+                if progress > best_progress - 1500.0 && !done {
+                    // replan-b: SS elites keyed on SS pos,
+                    // not frozen level coords.
+                    let (epx, epy) = if mode == 5 {
+                        match &nodes[cid].sonic {
+                            Some(s) => match &s.special {
+                                Some(ss) => {
+                                    let (sx, sy) = ss.player_pos();
+                                    (sx >> 8, sy >> 8)
+                                }
+                                None => (px, py),
+                            },
+                            None => (px, py),
+                        }
+                    } else { (px, py) };
+                    let ecell = (epx.div_euclid(192), epy.div_euclid(192));
+                    let mut dominated = false;
+                    for e in elites.iter_mut() {
+                        let en = &nodes[e.node];
+                        if (en.px.div_euclid(192), en.py.div_euclid(192)) == ecell
+                            && en.wp_idx == nodes[cid].wp_idx
+                        {
+                            if progress > e.progress {
+                                e.node = cid;
+                                e.progress = progress;
+                                if let (Some(s), Some(a)) =
+                                    (&nodes[cid].sonic, &nodes[cid].auto)
+                                {
+                                    e.sonic = (**s).clone();
+                                    e.auto = (**a).clone();
+                                }
+                                e.lvl_loop = nodes[cid].lvl_loop.clone();
+                                e.lvl_bounds = nodes[cid].lvl_bounds;
+                                e.lvl_water = nodes[cid].lvl_water;
+                                e.lvl_has_water = nodes[cid].lvl_has_water;
+                            }
+                            dominated = true;
+                            break;
+                        }
+                    }
+                    if !dominated {
+                        if let (Some(s), Some(a)) =
+                            (&nodes[cid].sonic, &nodes[cid].auto)
+                        {
+                            elites.push(P5Elite {
+                                node: cid,
+                                progress,
+                                sonic: (**s).clone(),
+                                auto: (**a).clone(),
+                                lvl_loop: nodes[cid].lvl_loop.clone(),
+                                lvl_bounds: nodes[cid].lvl_bounds,
+                                lvl_water: nodes[cid].lvl_water,
+                                lvl_has_water: nodes[cid].lvl_has_water,
+                            });
+                        }
+                        if elites.len() > 64 {
+                            // Keep root + best 63.
+                            let mut tail: Vec<P5Elite> = elites.drain(1..).collect();
+                            tail.sort_by(|a, b| {
+                                b.progress.partial_cmp(&a.progress)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            tail.truncate(63);
+                            elites.extend(tail);
+                        }
+                    }
+                }
+                if done {
+                    completed_node = Some(cid);
+                    break;
+                }
+                frontier.push((pr, cid));
+            }
+            drop(parent_sonic);
+            drop(parent_auto);
+            if completed_node.is_some() {
+                break;
+            }
+            if t0.elapsed().as_secs() > args.plan_wall {
+                break;
+            }
+        }
+        if completed_node.is_some() {
+            break;
+        }
+        // Frontier prune with reserves.
+        if frontier.len() > frontier_cap {
+            frontier.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let keep = frontier_cap * 2 / 3;
+            let mut in_keep: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            let mut kept: Vec<(f64, usize)> = Vec::new();
+            let take = |pr: f64, id: usize,
+                            kept: &mut Vec<(f64, usize)>,
+                            in_keep: &mut std::collections::HashSet<usize>| {
+                if kept.len() < keep && in_keep.insert(id) {
+                    kept.push((pr, id));
+                }
+            };
+            for &(pr, id) in frontier.iter().take(keep / 2) {
+                take(pr, id, &mut kept, &mut in_keep);
+            }
+            // Route-band reserve: best per (y-band, wp).
+            let mut bands: std::collections::HashMap<(i32, usize), (f64, usize)> =
+                std::collections::HashMap::new();
+            for &(pr, id) in &frontier {
+                let key = (nodes[id].py.div_euclid(192), nodes[id].wp_idx);
+                let e = bands.entry(key).or_insert((pr, id));
+                if pr < e.0 {
+                    *e = (pr, id);
+                }
+            }
+            let mut band_best: Vec<(f64, usize)> = bands.into_values().collect();
+            band_best.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (pr, id) in band_best {
+                if kept.len() >= keep * 5 / 8 {
+                    break;
+                }
+                take(pr, id, &mut kept, &mut in_keep);
+            }
+            for &(pr, id) in &frontier {
+                if kept.len() >= keep * 3 / 4 {
+                    break;
+                }
+                if nodes[id].flags & 1 == 0 {
+                    take(pr, id, &mut kept, &mut in_keep);
+                }
+            }
+            for &(pr, id) in &frontier {
+                if kept.len() >= keep * 17 / 20 {
+                    break;
+                }
+                if nodes[id].flags & 4 != 0 {
+                    take(pr, id, &mut kept, &mut in_keep);
+                }
+            }
+            let mut by_x: Vec<(f64, usize)> = frontier.clone();
+            by_x.sort_by_key(|&(_, id)| {
+                std::cmp::Reverse(
+                    nodes[id].wp_idx as i64 * 20000 + nodes[id].best_x as i64
+                        + if nodes[id].boss_min_hits < 99 {
+                            (8 - nodes[id].boss_min_hits).max(0) as i64 * 4000
+                        } else { 0 },
+                )
+            });
+            for (pr, id) in by_x {
+                if kept.len() >= keep * 9 / 10 {
+                    break;
+                }
+                take(pr, id, &mut kept, &mut in_keep);
+            }
+            let mut by_novel: Vec<(u32, f64, usize)> = frontier
+                .iter()
+                .map(|&(pr, id)| {
+                    let cell = (nodes[id].px.div_euclid(96), nodes[id].py.div_euclid(96));
+                    (cell_visits.get(&cell).copied().unwrap_or(0), pr, id)
+                })
+                .collect();
+            by_novel.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, pr, id) in by_novel {
+                if kept.len() >= keep {
+                    break;
+                }
+                take(pr, id, &mut kept, &mut in_keep);
+            }
+            for &(pr, id) in &frontier {
+                if kept.len() >= keep {
+                    break;
+                }
+                take(pr, id, &mut kept, &mut in_keep);
+            }
+            for &(_, id) in &frontier {
+                if !in_keep.contains(&id) {
+                    nodes[id].sonic = None;
+                    nodes[id].auto = None;
+                }
+            }
+            frontier = kept;
+        }
+        if expansions % 5120 < batch as u64 {
+            let b = &nodes[best_progress_node];
+            println!(
+                "planner5: epoch {} expansions {} generated {} frontier {} elites {} best player ({},{}) best_x {} frames {} boss_min {} rings {} goal_dist {} wall_s {:.1}",
+                epoch, expansions, generated, frontier.len(), elites.len(),
+                b.px, b.py, b.best_x, b.frames, b.boss_min_hits, b.rings,
+                best_goal_dist, t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    let (final_id, completed) = match completed_node {
+        Some(id) => (id, true),
+        None => (best_progress_node, false),
+    };
+    let mut chain: Vec<usize> = Vec::new();
+    let mut cur = final_id as i32;
+    while cur >= 0 {
+        chain.push(cur as usize);
+        cur = nodes[cur as usize].parent;
+    }
+    chain.reverse();
+    let mut inputs: Vec<u8> = if prefix_inputs.is_empty() {
+        pre.clone()
+    } else {
+        prefix_inputs.clone()
+    };
+    {
+        let mut st = RollState {
+            sonic: root_template_sonic,
+            auto: root_template_auto,
+            inputs: Vec::new(),
+            deaths: 0,
+            best_x: spawn_x,
+            boss_min_hits: 99,
+            ss_entered: false,
+            ss_exited: false,
+            emeralds: 0,
+            rings_at_ss: 0,
+            max_rings: 0,
+            path: Vec::new(),
+            wp_idx: 0,
+            waypoints: waypoints.clone(),
+        };
+        st.sonic.rom = std::mem::take(&mut rom);
+        st.sonic.level = shared_level.take().or_else(|| pristine_level.clone());
+        if let Some(l) = &mut st.sonic.level {
+            l.loop_swapped = nodes[0].lvl_loop.clone();
+            l.boundary_left = nodes[0].lvl_bounds[0];
+            l.boundary_right = nodes[0].lvl_bounds[1];
+            l.boundary_top = nodes[0].lvl_bounds[2];
+            l.boundary_bottom = nodes[0].lvl_bounds[3];
+            l.water_level = nodes[0].lvl_water;
+            l.has_water = nodes[0].lvl_has_water;
+        }
+        for id in chain.iter().skip(1) {
+            let node = &nodes[*id];
+            if node.macro_idx < 0 {
+                continue; // restart clone
+            }
+            let (kind, param, dir_bit) = macros[node.macro_idx as usize];
+            st.inputs.clear();
+            apply_macro(&mut st, kind, param, dir_bit, node.seg_len as u32);
+            inputs.extend_from_slice(&st.inputs);
+        }
+        let fnode = &nodes[final_id];
+        if st.sonic.player.x_px() != fnode.px || st.sonic.player.y_px() != fnode.py {
+            println!(
+                "planner5: WARNING reconstruction end ({},{}) != node ({},{})",
+                st.sonic.player.x_px(), st.sonic.player.y_px(), fnode.px, fnode.py
+            );
+        }
+    }
+    let f = &nodes[final_id];
+    println!(
+        "planner5: {} frames {} deaths 0 best_x {} boss_min_hits {} ss_entered {} ss_exited {} rings_at_ss {} emeralds {:06b} max_rings {} mode {} zone {} act {} player ({},{}) rings {} lives {} expansions {} generated {} epochs {} wall_s {:.1}",
+        if completed { "COMPLETED" } else { "FAILED" },
+        inputs.len(), f.best_x, f.boss_min_hits,
+        f.ss_entered as u8, f.ss_exited as u8, f.rings_at_ss,
+        f.emeralds, f.max_rings, f.mode, f.zone, f.act,
+        f.px, f.py, f.rings, f.lives,
+        expansions, generated, epoch, t0.elapsed().as_secs_f64()
+    );
+    if let Some(path) = &args.record {
+        let _ = std::fs::write(path, format_rle(&inputs));
+        println!("planner5: recorded {} frames to {path}", inputs.len());
+    }
+}
+
 }
 #[cfg(feature = "dev-tools")]
-use planner::{run_planner, run_planner2, run_planner3, run_planner4};
+use planner::{run_planner, run_planner2, run_planner3, run_planner4, run_planner5};
 #[cfg(not(feature = "dev-tools"))]
 fn run_planner(_args: &Args, _sonic: Sonic) {
     eprintln!("sonic-dev: planner requires --features dev-tools");
@@ -4970,6 +6531,10 @@ fn run_planner3(_args: &Args, _sonic: Sonic) {
 }
 #[cfg(not(feature = "dev-tools"))]
 fn run_planner4(_args: &Args, _sonic: Sonic) {
+    eprintln!("sonic-dev: planner requires --features dev-tools");
+}
+#[cfg(not(feature = "dev-tools"))]
+fn run_planner5(_args: &Args, _sonic: Sonic) {
     eprintln!("sonic-dev: planner requires --features dev-tools");
 }
 
