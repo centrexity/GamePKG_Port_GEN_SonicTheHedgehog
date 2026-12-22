@@ -1,0 +1,24 @@
+[package]
+name = "sonic1"
+version = "0.1.0"
+edition = "2021"
+build = false
+
+[features]
+# Dev-harness only (Task B planner clone support).
+# The shipped guest build never enables this.
+dev-tools = []
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sonic-dev"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

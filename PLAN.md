@@ -1,0 +1,1850 @@
+# Sonic the Hedgehog (Genesis) native-services port — plan
+
+## Goal
+
+100% accurate, 100% Rust, native (no emulation) port of Sonic the
+Hedgehog (Sega Genesis / Mega Drive, 1991) to GamePKG, using only
+the compatibility/native-services layer — no changes to GamePKG
+itself. Static build, backtick stats overlay, Alt+Enter fullscreen
+and Alt+F4 quit (host window behavior), resolution options,
+resizable window scaling from the internal 320x224 render,
+keyboard and controller support, SIMD optimisation where it pays.
+Frame-time standard: zero individual frames over 10 ms.
+
+Target ROM: **REV01 (USA/Europe), 512 KiB**. s1disasm's default
+build is REV01; REV00 differs in a handful of bugfixes and the
+spike behavior. The header validator accepts either revision and
+reports which one loaded; gameplay targets REV01 semantics.
+
+## Behaviour reference (read-only)
+
+**sonicretro/s1disasm** — complete disassembly that rebuilds
+REV00 and REV01 byte-for-byte. It is the ground truth for game
+logic, object behavior, physics constants, the SMPS sound driver,
+and data formats (Nemesis/Kosinski compression, 256x256
+metatiles, sprite mappings, level layouts, object placement).
+
+The guest is an original Rust reimplementation of that documented
+behavior — not translated assembly, not 68000/Z80 emulation. The
+VDP, YM2612, and SN76489 are reimplemented as software models
+driven by the reimplemented game logic, the same way the DOOM
+port reimplements its renderer and OPL synth.
+
+**Access status (2026-12-21):** a defensive `--no-checkout` clone
+of s1disasm into `~/workspace/sonic-verification/s1disasm` failed
+an execution-risk check. It is left untouched — no checkout, no
+git commands inside it, no copying — pending Jeffrey's explicit
+go-ahead. Until then, reference reading is via GitHub web pages
+only. This does not block Phase 0; it will slow Phase 1+ object
+work if unresolved.
+
+## Host contract (GamePKG 0.1.38)
+
+Same contract as the DOOM recipe:
+
+- `native_services = true`, `native_service_entry = "game_tick"`,
+  export `game_tick(u32, u64) -> u64`.
+- Persistent state in the host-injected `gamepkg::GameState` cell.
+- ROM through the kind-3 ROM grant (`grants` / `file_size` /
+  `file_rom_view` / `scoped_file_read` in 1 MiB chunks).
+- Present: one `draw_image` per tick, 320x224 at 2x = 640x448
+  centered on the host's 640x480 tick canvas. Render scale from
+  launch settings (op 67) in a later phase; package cap 4x.
+- Input: physical key events (USB HID), pad-0 tick word, raw
+  gamepad (op 41) → Genesis 3-button pad state.
+- Audio: stereo 48 kHz PCM16 via `audio_submit_stereo`,
+  ≤800 frames per call.
+- Save: tick-save blob via `save_read`/`save_write` (config and
+  options; Sonic 1 has no SRAM save in the original).
+- Backtick stats overlay via `draw_rect` (no host text API).
+
+## Guest rules (enforced by the host derive scan)
+
+No Cargo dependencies, no build.rs / proc macros / unsafe, no
+`#[derive]` (manual impls), no direct `std::fs` / `std::net` /
+process / env, no `std::arch` or CPUID, SIMD only through
+GamePKG `simd_f32x4` / `simd_u32x4` helpers, no macros / aliases /
+closures / function pointers / dynamic dispatch in the guest
+path. `CARGO_BUILD_JOBS=2` on this VM.
+
+## Working location: LOCAL ONLY (Jeffrey, 2026-12-21)
+
+Jeffrey directed: "Just work locally not on GitHub yet." No
+commits, no pushes, no git commands in the GamePKG_Ports tree,
+no catalog changes, no dedicated-repo steps until he says so.
+The working copy is `~/workspace/sonic-the-hedgehog/`,
+structured so it can later drop into a dedicated repo or the
+ports tree unchanged. A Phase 0 copy also sits uncommitted in
+the ports tree; it is left as-is and is not the working copy.
+
+## Layout (`~/workspace/sonic-the-hedgehog/`)
+
+The repo split its eleven ports into dedicated
+`centrexity/GamePKG_Port_<Platform>_<Game>` repositories; the
+top-level folders here are pinned submodules and new port work
+belongs in a dedicated repo. No dedicated Sonic repo exists yet
+and the GamePKG_Ports deploy key cannot create one, so Phase 0
+lands in this folder structured exactly as the dedicated repo
+would be (recipe in the same-named child folder), ready to split
+into `centrexity/GamePKG_Port_GEN_SonicTheHedgehog` when the
+maintainer creates it. Catalog registration
+(`ports.gamepkglist` + `port-repositories.json` + README row +
+thumbnail) waits for that split: `tools/check_catalog.py`
+requires catalog IDs to match registered dedicated repos 1:1,
+and registering a repository URL/commit that does not exist
+would be fabrication. Exact registration steps are recorded
+under Phase 6.
+
+```
+sonic-the-hedgehog/
+  README.md            status and build instructions
+  PLAN.md              this file
+  LICENSE              Apache-2.0 (port code)
+  sonic-the-hedgehog/  the package recipe
+    manifest.toml      com.gamepkg.sonic-the-hedgehog, GEN title, ROM entry
+    NOTICE             attribution
+    LICENSE            Apache-2.0
+    source/
+      Cargo.toml       dependency-free, lib + sonic-dev bin
+      Cargo.lock
+      src/
+        lib.rs         game_tick, SonicLoop, ROM grant, present
+        gamepkg.rs     dev shim mirroring the injected host module
+        sonic.rs       engine state, ROM header validation
+        vdp.rs         VDP model + software renderer, DMA queue
+        decompress.rs  Nemesis / Kosinski (+moduled) / Enigma
+        video.rs       320x224 RGBA framebuffer, framehash
+        input.rs       host input -> Genesis pad
+        overlay.rs     backtick stats overlay
+        main.rs        sonic-dev headless harness (dev only)
+```
+
+## Architecture
+
+### VDP software renderer (`vdp.rs`, Phase 1+)
+
+Model the Genesis VDP as the game programs it, render in
+software to the 320x224 RGBA framebuffer:
+
+- VRAM 64 KiB, CRAM 64 colors (4 palettes x 16, 9-bit BGR),
+  VSRAM vertical scroll table.
+- Planes A and B (tile maps, 8x8 tiles, per-tile palette /
+  priority / flip), window plane, per-scanline horizontal
+  scroll (full-screen, per-cell, per-line modes) and per-column
+  vertical scroll — Green Hill's parallax and Labyrinth's water
+  line depend on these.
+- Sprites: 80-sprite table, sizes 1x1..4x4 tiles, priority,
+  per-scanline sprite limit and overflow behavior.
+- Priority resolution exactly as hardware: plane/sprite
+  priority bits, shadow/highlight mode (used by a few effects).
+- DMA model: the game DMAs tile art and sprite tables during
+  VBlank; the port performs the same transfers at the same
+  frame points so mid-frame effects (palette swaps at the water
+  line, scroll splits) land on the same scanlines.
+- Raster effects via HBlank interrupts where the game uses them
+  (water palette, title screen splits).
+
+The renderer is verified pixel-for-pixel against emulator
+reference captures from the first rendered frame (see Reference
+comparison below) — determinism hashes alone are not accepted as
+rendering proof. That is the Blast Corps lesson: hashes passed
+on consistently wrong pixels because no reference comparison
+existed.
+
+### Object system and game logic (Phase 2+)
+
+Reimplement from s1disasm documentation:
+
+- Object manager: 128 object slots, per-object state machines,
+  mappings/animation scripts, collision (solid objects, slopes
+  via height maps and angle maps, loops).
+- Sonic physics: the exact constants and subpixel arithmetic
+  (ground speed, acceleration, friction, slope factor, jump
+  velocity, rolling, spindash does not exist in Sonic 1).
+- Level engine: 256x256 metatiles, chunk/block collision,
+  level layouts, object placement streaming, dynamic level
+  events (boss arenas, collapsing platforms, water level).
+- Game modes: Sega screen, title, level select / debug mode
+  (cheats are part of the original; include them), special
+  stages, ending/credits, demo mode (attract demos are recorded
+  input — a determinism gift: replay and compare).
+- Zones: Green Hill, Marble, Spring Yard, Labyrinth, Star
+  Light, Scrap Brain (+ Final Zone), each 3 acts except Final.
+
+### Sound (`smps.rs`, `ym2612.rs`, `psg.rs`, Phase 4)
+
+- SMPS driver reimplementation: the Z80/68k sound driver
+  behavior (music sequences, SFX, DAC samples, tempo, priority
+  and channel stealing) as documented in the disassembly.
+- YM2612 FM synthesis in software: 6 channels, 4 operators,
+  algorithms, envelopes, LFO, DAC channel. Original
+  implementation, verified against reference captures
+  (spectrum/RMS/peak, and note timing).
+- SN76489 PSG: 3 square channels + noise.
+- Mix to stereo 48 kHz PCM16, submit in ≤800-frame chunks.
+
+### Data formats (`decompress.rs`, Phase 1)
+
+- Nemesis decompression (most tile art), Kosinski (metatiles,
+  some art), Enigma (tile maps), uncompressed art paths.
+- Palette, mappings, animation script, level layout, object
+  placement parsers reading the player's ROM at runtime. No
+  extracted assets are ever committed.
+
+### Special stages (Phase 5)
+
+The rotating maze: the original renders a rotating tile plane
+with per-line scroll/rotation math. Reimplement the same math;
+verify against reference captures frame by frame (rotation
+makes hash-only verification especially weak here).
+
+## Reference comparison (from the start)
+
+Every rendered frame that matters is compared pixel-for-pixel
+against the real game in an emulator. Setup, to run once
+Jeffrey supplies the ROM:
+
+1. Install MAME (Ubuntu 24.04 universe: `sudo apt install mame`)
+   — the `megadriv` driver is deterministic and scriptable.
+   BlastEm (`sudo apt install blastem`) is the accuracy
+   cross-check; it is the most accurate Genesis emulator but
+   less scriptable.
+2. Capture harness under `~/workspace/sonic-verification/`:
+   MAME Lua autoboot script that loads the ROM, injects a
+   recorded input sequence frame by frame, and dumps raw frames
+   (and optionally 68k RAM) at chosen frame numbers.
+3. The same input sequence drives `sonic-dev`; frames compare
+   byte-for-byte (320x224 RGBA after palette conversion —
+   normalize emulator output format once, document the mapping).
+4. Pinned comparison points: Sega screen, title, Green Hill
+   Act 1 frames 1/60/300/600, first loop, first boss, special
+   stage entry, Labyrinth water line. Each pinned with the
+   input script that reaches it, re-run on every phase landing.
+5. Attract demos: the game's own recorded demos replayed in
+   both, full-length frame comparison — the strongest sync
+   proof, same role DEMO1 played for DOOM.
+
+No emulator is installed on this VM yet (checked 2026-12-21)
+and captures need the ROM, so this is documented, not set up.
+Installing MAME/BlastEm needs sudo; ask Jeffrey before
+installing. Do not download ROMs.
+
+## Phases
+
+- **Phase 0 — scaffold (this landing).** Recipe, manifest,
+  guest skeleton (game_tick, ROM grant, present, overlay,
+  input), ROM header validation, dev harness, PLAN, hostcheck.
+  No game rendering yet; test pattern only. Blocked on ROM for
+  anything beyond this.
+- **Phase 1 — foundations + video (in progress).**
+  Decompressors, VDP model and renderer, palette, DMA queue:
+  done locally 2026-12-21 (see Phase 1 record). Remaining:
+  Sega screen + title screen rendering and first reference
+  pixel comparisons, both blocked on the ROM.
+- **Phase 2 — game core.** Object manager, Sonic physics,
+  level engine, Green Hill Act 1 playable end to end. Input
+  source split (keyboard/pad/gamepad ORed properly). Demo
+  replay harness.
+- **Phase 3 — zones.** Marble, Spring Yard, Labyrinth (water),
+  Star Light, Scrap Brain, Final Zone; bosses; level select
+  and debug mode; ending.
+- **Phase 4 — sound.** SMPS driver, YM2612 + PSG synthesis,
+  music/SFX/DAC, audio verification vs reference.
+- **Phase 5 — special stages + polish.** Rotating maze,
+  emeralds, continues/game over flow, config save, resolution
+  options from launch settings.
+- **Phase 6 — verification + catalog.** Full playthrough
+  pinned as tests (autopilot drives like DOOM's), attract demo
+  sync, frame-time measurement (zero frames over 10 ms),
+  optimization pass, thumbnail + provenance, catalog
+  registration once the dedicated repo exists:
+  `port-repositories.json` row (platform GEN), submodule
+  gitlink, `ports.gamepkglist` entry (GEN title, version
+  matching manifest, download_url at the next release),
+  README table row. Then `python3 tools/check_catalog.py`.
+
+## Verification bar (same as DOOM/TM2/Blast)
+
+- Host-faithful stub check 0 errors
+  (`~/workspace/sonic-verification/sonic-hostcheck.py`).
+- `cargo build --release` clean, zero warnings;
+  `cargo test --release` passing.
+- `python3 tools/check_catalog.py` passing.
+- 0 `#[derive]` in guest code, no unsafe, no banned std in
+  guest code (test-only and dev-binary reads excepted).
+- Determinism: framehashes identical across repeated runs.
+- **Reference pixel comparison at every phase** (above).
+- Frame times: zero individual frames over 10 ms in the
+  reproducible sense (host-noise spikes identified as such,
+  never averaged away).
+
+## Phase 0 record (2026-12-21)
+
+- Main fast-forwarded 73390b1 -> 8282d77 (repo split into
+  dedicated per-port repos happened since DOOM work parked).
+  Submodules initialized; check_catalog baseline green
+  (11 entries).
+- Scaffold landed as above. Guest skeleton compiles, 9 tests
+  pass (ROM header/checksum/revision, framebuffer, input
+  mapping), build zero warnings, no-ROM test pattern
+  framehash deterministic across runs.
+- s1disasm clone blocked by execution-risk check (see above);
+  reference reading via GitHub web pages until Jeffrey rules.
+- No emulator installed; reference-capture setup documented,
+  needs ROM + install approval.
+- Blocked on Jeffrey: the ROM (REV01 USA/Europe), s1disasm
+  checkout go-ahead, emulator install go-ahead, dedicated
+  repo creation for catalog registration.
+
+## Phase 1 record (2026-12-21, local only)
+
+- Scaffold relocated to `~/workspace/sonic-the-hedgehog/`
+  (ports-tree copy left untouched, no git commands run
+  there). Relocated copy verified before Phase 1 work:
+  build zero warnings, 9 tests, hostcheck 0 errors.
+- `vdp.rs`: register-level VDP model — VRAM/CRAM/VSRAM, 24
+  registers, control/data port protocol, DMA fill and VRAM
+  copy immediate, queued 68k->VDP transfers applied at
+  VBlank (`DmaQueue`, source resolved against ROM/RAM bus
+  addresses), scanline renderer: planes A/B, window plane,
+  sprites (link list, column-major tiles, flips, per-line
+  count/pixel limits, overflow/collision flags), hscroll
+  full/per-8-lines/per-line, vscroll full/per-2-cells,
+  backdrop, priority compositing, shadow/highlight with
+  operator sprites. RGB level tables and shadow/highlight
+  corner cases follow documented behaviour and are pinned
+  by unit tests; both need reference-capture calibration.
+- `decompress.rs`: Nemesis (code table, inline runs, XOR
+  mode), Kosinski (literal/inline/separate matches,
+  terminator, no-op), Kosinski moduled (size header, 0x1000
+  modules, even padding), Enigma (header, flag mask,
+  common/incrementing/inline-repeat/inline-sequence modes,
+  starting-tile relocation). Synthetic hand-built vectors
+  for each, including error cases. Enigma's terminator and
+  sequence-count conventions follow the documented
+  structure and must be verified against real ROM streams
+  in Phase 2.
+- `Sonic` now owns the VDP, DMA queue, and 64 KiB work RAM;
+  `tick()` applies queued DMA at VBlank and renders. Dev
+  harness `--scene` renders a synthetic VDP test scene
+  (tiles, both planes with per-line scroll, window strip,
+  sprites) through the real renderer.
+- Verification: build zero warnings, **29 tests pass**,
+  hostcheck 0 errors, 0 derives, unsafe/banned-std only in
+  comments (dev binary excepted), scene framehash
+  `0e557d51` at frame 60 identical across runs, no-ROM
+  framehash unchanged `ef6ef2d9`. Scene frame dumped to
+  `~/workspace/sonic-verification/scene-frame60.rgba`.
+- Still blocked on Jeffrey: the ROM (REV01 USA/Europe,
+  512 KiB) for title/Green Hill rendering and reference
+  captures; emulator install approval (MAME/BlastEm);
+  s1disasm checkout go-ahead (reference reading remains
+  GitHub-web-pages-only); GitHub/dedicated-repo/catalog step
+  deferred by his local-only direction.
+
+## Phase 2-5 record (2026-12-21, local only)
+
+Jeffrey: "Keep going make it 100% and run at a solid 60fps."
+All engine systems are now built and integrated. What is
+NOT yet done is binding real ROM data (level layouts,
+object placements, art, palettes, songs, demo data) —
+that needs the ROM and/or the s1disasm reference, both
+still blocked (see below). Gameplay therefore runs on a
+synthetic demo level + synthetic SMPS music built in code,
+clearly labeled in-game and here. Nothing below should be
+read as "the real game verified": no reference pixel
+comparison has happened yet (Blast Corps lesson).
+
+### Phase 2 — game core (done)
+- `player.rs`: full Sonic physics with documented
+  constants (top 0x600, accel/friction 0x0C, decel 0x80,
+  slope 0x20 / roll 0x50/0x14, jump 0x680, gravity 0x38,
+  air accel 0x18, air drag, roll, skid, slope slip-off,
+  hurt knockback, drowning, underwater, speed shoes,
+  invincibility, look up/down, balancing). 17 tests.
+- `objects.rs`: 128-slot object manager, S1 sprite
+  mappings (5-byte pieces) + animation scripts
+  (FF/FE/FD/FC/FB/FA commands), respawn table, documented
+  object IDs, behaviors for rings/scattered rings,
+  monitors, springs, spikes, lamppost, signpost, giant
+  ring, prison capsule, platforms (moving/circling/
+  swinging/collapsing/bridge), lava, bubbles, fan,
+  conveyor, teleporter, bumper, projectiles, explosion,
+  points, animals, and badniks (Motobug, Crabmeat, Buzz
+  Bomber, Chopper, Newtron, Caterkiller, Jaws, Burrobot,
+  Orbinaut, Yadrin, Roller, Ball Hog, Bomb, Batbrain),
+  generic Eggman boss. 16 tests.
+- `level.rs`: block/chunk/layout/collision parsers
+  (verified chunk-entry bit layout; S1 has ONE collision
+  path — loops via chunk swapping, not S2-style dual
+  paths), heightmap sensors (floor/ceiling/walls, flip
+  angle transforms), camera (deadzone, 16 px/frame cap,
+  look offset), deformation tables per zone style,
+  palette cycling, HUD formatting, synthetic demo level.
+  15 tests.
+- `sonic.rs` engine integration: placement streaming
+  with respawn memory, event processing (rings, monitors,
+  hurt/scatter, springs, checkpoints, signpost, giant
+  ring, capsule, platform carry), boss touch/hazard,
+  dynamic level events, water state, death/continue flow,
+  debug placement mode, HUD, act-clear tally.
+- Input sources split and ORed (keyboard / pad word /
+  raw gamepad) in lib.rs.
+- Scripted playthrough pinned as a test: run + two jumps
+  clears the synthetic act, tally adds score, advances to
+  act 2. Determinism test: identical frame+audio hashes
+  across repeated runs.
+
+### Phase 3 — zones/content logic (done, synthetic data)
+- `zones.rs`: 7 zones / 19 levels progression (SBZ3 on
+  Labyrinth engine), per-zone gimmick lists, boss state
+  machines with per-zone patterns (GHZ/SYZ hover+swing,
+  MZ dip, LZ chase, SLZ seesaw hover, FZ strafe), 8 hits,
+  arena lock events. 4 tests.
+- `flow.rs`: Sega/title/level-select (+sound test)/demo/
+  level/special/act-clear/continue/game-over/ending/
+  credits modes, level-select + debug cheat codes, attract
+  demo playback machinery + rotation, pause, time/ring
+  bonus tally, 50k extra-life score tracking. 11 tests.
+- `special.rs`: rotating maze — 64x64 grid, full block ID
+  table ($00-$4E), rotation at documented base speed,
+  screen-space gravity/steering, wall collision, ring/
+  emerald/goal/up/down/R/bumper/glass/ghost/extra-life
+  effects, per-pixel rotation math for rendering.
+  15 tests.
+- `romdata.rs`: ROM binding layer — object placement
+  parser, palette loader, Nemesis/Kosinski art loaders,
+  Enigma map loader. `level_rom_data()` returns None
+  until offsets are confirmed; binding is a table
+  fill-in, not new code.
+
+### Phase 4 — audio (done)
+- `ym2612.rs`: 6 FM channels, algorithms 0-7, feedback,
+  detune/multiple, ADSR envelopes, LFO, panning, DAC
+  channel, channel-3 special mode basics. SSG-EG stored
+  not shaped (documented). 7 tests incl. A440 pitch.
+- `psg.rs`: SN76489, 3 tone + noise, attenuation table.
+  6 tests.
+- `smps.rs`: Sonic 1 SMPS (68k) driver — music/SFX
+  headers, note/duration streams, coordination flags
+  E0-F9 (verified set; rest marked UNVERIFIED), 25-byte
+  FM voices, DAC track with supplied samples, tempo/
+  divider, modulation, note fill, SFX channel override +
+  music restore, priority, fade. Bounds-checked: garbage
+  data never panics. 6 tests incl. synthetic song pitch
+  and loop, SFX override/resume.
+- Engine: synthetic SMPS songs (original loops) per mode
+  (title/level/special/invincible/boss), 18 synthetic
+  SFX, DAC drum sample, 800 stereo frames/frame at
+  48 kHz through `audio_submit_stereo`, volume config.
+  Audio hash pinned in determinism test; WAV dump in
+  harness (`--audio-dump`).
+
+### Phase 5 — shell (done)
+- `config.rs`: save blob (magic+checksum) — render scale,
+  volumes, fullscreen pref, best score/games completed.
+  Decision: Sonic 1 has no battery save; only port
+  preferences + clearly-separated best-score extra are
+  saved. Loaded/saved via host save service in lib.rs.
+- Present: render scale 1-4 from launch settings/config,
+  centered; overlay shows actual scale. Alt+Enter/Alt+F4
+  are host behavior. Controller mapping complete
+  (D-pad/stick, A/B, X/Y=C, Start).
+- `gfx.rs`: VRAM layout, original 8x8 font tiles, plane
+  text/numbers, synthetic tile art, sprite table writes.
+
+### Performance (measured 2026-12-21, this VM)
+Harness: `sonic-dev --heavy --frametimes --frames 3600`
+(127 objects, boss, 6 FM + 3 PSG + DAC music, full VDP
+render) and `--start-level 0 0 --frametimes`, 3 runs each.
+- Before optimization: mean 4.37 ms, p99 6.3 ms.
+- Optimizations: VDP scanline fast path (cell expansion +
+  sprite stamping + palette table, output hash-identical),
+  SMPS render chunking when DAC idle, tilemap/HUD redraw
+  caching, framebuffer clear by doubling copies.
+- After: **mean 2.25 ms, p50 2.20 ms, p99 3.3 ms**,
+  reproducible worst frame ~7 ms. Zero frames over 10 ms
+  in most runs; occasional 12-40 ms spikes at moving
+  frame indices with identical final hashes = host noise,
+  documented per the DOOM/Blast rule, not averaged away.
+- Solid 60 fps: mean frame is 13% of the 16.667 ms
+  budget; p99 is 20%. SIMD via GamePKG helpers evaluated:
+  no remaining hot loop benefits (composite is table
+  lookup, audio is scalar FM); not used, documented here.
+- Baselines preserved through optimization: no-ROM
+  `ef6ef2d9`, scene `0e557d51`, heavy final `edc45f95`.
+
+### Verification (2026-12-21)
+- `cargo build --release`: zero warnings.
+- `cargo test --release`: **144 passed** (was 29).
+- Hostcheck: 0 errors vs real GamePKG 0.1.38 host module.
+- Greps: 0 derives, unsafe/banned-std only in comments
+  (dev binary excepted).
+- Determinism: scripted playthrough twice, identical
+  frame hash `609475b9` + audio hash `5822cae9`.
+- Artifacts in ~/workspace/sonic-verification/:
+  title/level/special frame dumps, level audio WAV.
+- ~16,000 lines of Rust across 20 modules.
+
+### Honest completeness statement
+Proven: every engine system above, on synthetic data,
+with unit/integration tests, determinism, hostcheck, and
+frame times. NOT proven: anything requiring real game
+data — title/Green Hill rendering vs the real game,
+level layouts/object placements/art/palettes/music from
+ROM, attract demo sync, playthrough of real zones,
+reference pixel comparison, real signed-package run.
+UNVERIFIED markers in code list every constant/format
+detail that needs the disassembly or reference captures
+(~30 items: demo data format, screen durations, SMPS
+flag corners, envelope tables, camera constants,
+deformation bands, special-stage physics constants,
+object subtype encodings, boss hit count, etc.).
+
+### Exact next steps once Jeffrey supplies the ROM
+1. Install MAME/BlastEm (needs his sudo approval); build
+   reference capture harness per "Reference comparison".
+2. Bind ROM data: locate level-header/art/music/demo
+   tables (s1disasm web pages or ROM analysis), fill
+   `romdata::level_rom_data()` + song/SFX/demo tables,
+   load real palettes/art/mappings through existing
+   loaders.
+3. Pixel-compare pinned points (Sega, title, GHZ1 frames,
+   loop, boss, special entry, LZ water line); fix
+   palette levels / shadow-highlight / deformation /
+   Enigma conventions against captures.
+4. Attract demo full-length sync; scripted playthrough
+   per zone pinned as tests (DOOM pattern).
+5. Frame-time re-measure on real levels; optimize any
+   reproducible frame over 10 ms.
+6. GitHub step when Jeffrey says so: dedicated repo,
+   catalog registration (Phase 6), thumbnail/provenance.
+
+## ROM binding record (2026-12-21, local only)
+
+Jeffrey supplied Sonic 1 USA/Europe **REV00** (512 KiB,
+checksum $264A). This supersedes the earlier REV01-target
+wording above: the guest binds REV00 data/semantics, read at
+runtime via the ROM grant. No ROM bytes or assets are baked
+into source or copied into the recipe tree; tests use
+synthetic encodings. No git/catalog work was done.
+
+### Decompressor corrections
+- Kosinski: the next descriptor word is fetched immediately
+  after extracting the 16th bit, before that bit's data
+  bytes. Added a synthetic interleaving test.
+- Enigma: variable-length packet prefix (`00` common,
+  `01` incrementing, `100` inline-repeat, `101` inline-inc,
+  `110` inline-dec, `111` inline sequence, count 15 =
+  terminator); inline value = mask flag bits + packet-length
+  low bits. The synthetic Enigma test was rewritten to this
+  corrected format (the old test encoded the wrong format).
+
+### What is bound
+- `romdata.rs`: play-order -> ROM-order zone mapping
+  (SBZ3 = ROM LZ4), LevelHeaders, LevelSizeArray (signed
+  bounds), StartLocArray, ObjPos placements (flip X bit14,
+  flip Y bit15, remember bit), Level_Index FG/BG layouts
+  with separate dimensions, Enigma Blk16, Kosinski Blk256
+  (82 chunks/zone), collision index/AngleMap/CollArray1
+  (index $FF = full block, $00 = empty shape), PalPointers
+  incl. zone continuation colors, ArtLoadCues PLC execution
+  (189/189 entries), MusicIndex/SoundIndex pointers, demo
+  streams (button remap, duration+1), special-stage starts,
+  mappings/anim/DPLC parsing (table count by min-offset
+  rule), Sonic DPLC art from the uncompressed art after the
+  DPLC table.
+- Real VRAM layout in `gfx.rs`: plane A $C000, plane B
+  $E000, window $B000, sprites $F800, hscroll $FC00, Sonic
+  tiles $780. HUD labels are real PLC0 art/mappings; HUD
+  digits are synthetic glyphs in the real digit tile slots
+  (original 8x16 digit art source not located).
+- `sonic.rs`: real level load (layout/blocks/chunks/
+  collision/placements/start/bounds), PLC 0-3 + zone pair,
+  real palettes, object sprites from real mappings + gfx
+  words, Sonic via DPLC+mappings+anim scripts, real SMPS
+  music per LevelHeaders music id (FZ overridden to $8D),
+  SFX id mapping from call-site evidence (jump $A0, ring
+  $B5, spring $CC, hurt $BE, explosion $C1, checkpoint
+  $A1, boss hit $AC, splash $AA, giant ring $C3, ring loss
+  $C6, monitor $A8 provisional), attract demos from real
+  data (4 demos), special stage palette/PLC/music/start.
+- REV00 spikes: spike hurt ignores hurt-invincibility
+  frames in real mode (powerup invincibility still
+  protects); pinned by a unit test.
+- Sega screen: real art + colour-bar map on plane B at
+  cell (8,10) + logo map on plane A, palette 0 + blue
+  bars from capture RAM. Title: palette 1 + GHZ
+  continuation, PLC20 art + title art, 40x28 map.
+  Capture-derived timing: Sega ~260 frames, title idle
+  ~480 frames before demo (approximate, boot offset incl.).
+- GHZ animated-art placeholder tiles $326-$34D blanked to
+  $4000 as in capture RAM Blk16. BG vertical scroll
+  anchored at the bottom bound with half-rate parallax
+  (GHZ1 start matches capture composition; other zones
+  provisional). Backdrop = palette 3 index 0.
+
+### Object attribution confidence
+140-entry table in `romdata.rs` (mappings offset, gfx
+word, anim offset) with per-id evidence comments:
+capture-RAM-proven ids (Sonic, HUD, ring, monitor,
+explosion, animals, points, Crabmeat, Buzz Bomber,
+missile, Chopper, Motobug, spring, Newtron, spikes, rock,
+lamppost, bridge/scenery, platform, collapsing ledge,
+title objects), code-pattern ids within $200 of the
+ObjPtr entry (medium), $600-window ids (lower, may be a
+sub-object). 126/126 nonzero mappings parse. Anim
+attribution is the least certain column; object rendering
+is behavior-frame driven, clamped/modded by mapping frame
+count. Zero-mapping ids (dummies 2-7, triggers, some boss
+parts) render a placeholder sprite in real mode.
+
+### Verification (2026-12-21)
+- `cargo build --release`: zero warnings.
+- `cargo test --release`: **146 passed** (was 144).
+- Hostcheck: 0 errors. Greps: 0 actual `#[derive]`
+  (2 comment mentions), unsafe/banned-std only comments
+  and the dev binary.
+- Synthetic baselines unchanged: no-ROM (60f) `ef6ef2d9`,
+  scene (60f) `0e557d51`.
+- `--rom-check`: 19/19 levels, PLC 189/189, music 19/19,
+  SFX 49/49, Sonic mappings 88 / anim 31 / DPLC frame1
+  `[(3,0),(8,3),(3,11),(3,14)]`, attribution 126/126.
+- All 19 levels, 120 frames hold-right each: no panics.
+- Determinism: Sega/title/GHZ1 + one act per zone dumped
+  twice to `~/workspace/sonic-verification/binding/`;
+  frame+audio hashes identical across runs (e.g. GHZ1
+  frame `f1db0638`, audio `0e2cd61f`; title frame at 300
+  `80983168`).
+- Real GHZ1 frametimes (600f hold-right, 3 runs): mean
+  ~2.1-2.2 ms, p99 2.3-3.1 ms; one 38.6 ms spike at a
+  moving frame index with identical final hash = host
+  noise, not averaged away. Zero reproducible frames
+  over 10 ms in the other runs.
+- Visual check vs captures: GHZ1 start composition
+  (sky/mountains/water/grass/palms/Sonic/HUD/title card)
+  recognizably matches the reference frame; all seven
+  zone act-1 dumps render recognizable real levels.
+  Hashes alone were not treated as rendering proof.
+
+### Remaining UNVERIFIED / known gaps
+- Sega logo renders as blue fragments, not the solid
+  capture logo: colour-bar/logo plane interaction and
+  fade/cycle timing not yet solved. No SEGA chant
+  (PCM start/rate unknown).
+- Title emblem renders sheared/garbled: emblem object
+  composition, GHZ background plane, and title Sonic
+  animation not bound. Title music plays.
+- Special-stage layout byte interpretation unresolved:
+  Enigma streams contain sequential background-tilemap
+  runs interleaved with block ids; bytes >$4E are
+  sanitized to empty so the stage stays playable. Maze
+  extraction is NOT proven.
+- DAC drum sample/rate table not located: real SMPS
+  sequences play with a synthetic drum. PSG envelope
+  semantics provisional.
+- Palette cycling scripts, animated level art, loop
+  chunk layer swapping, water level derivation, boss
+  art/anchoring, deformation bands, and several SFX
+  mappings (pause/bubble/button/teleport) are
+  provisional. Animal art source in level mode and
+  original HUD digit art not located.
+- Object anim scripts do not generally drive objects;
+  some attribution entries are low confidence (see
+  table comments). FZ/ending animals placement list is
+  skipped in FZ gameplay.
+- Demo sync vs capture, full playthroughs, and reference
+  pixel comparison beyond GHZ1 start composition are
+  not yet done. Do not call the port complete/playable
+  on hashes or load checks alone.
+
+## Reference pixel calibration record (2026-12-21, local only)
+
+Compare tool: `~/workspace/sonic-verification/compare/compare.py`
+(exact-match %, row bands, quadrants, top color substitutions,
+diff + side-by-side PNGs in `compare/out/`; port dumps in
+`compare/port/`). Alignment is by event, not frame number:
+port Sega frame 60 = capture 240; port Presents frame 311
+(Sega 277 + 34) = capture 400; port title frame 571
+(277+131+163) = capture 660; `--start-level` card frame 21 =
+capture 760, card 161 = 900, gameplay frame 199 = capture
+937 (card phase 198 frames), then +3/+23/+60/+120/+180/+300
+= capture 940/960/997/1057/1117/1237 with Right held from
+gameplay start. Capture colors need no normalization
+(levels `[0,52,87,116,144,172,206,255]` = port normal
+levels); no shadow/highlight values appear in pinned
+scenes, so S/H tables remain UNVERIFIED vs MAME.
+
+### Headline bug: Enigma packet modes 00/01 were swapped
+
+Prefix `00` is the incrementing-value packet and `01` the
+common-value packet; the port (and archaeology `romlib.py`)
+had them reversed, corrupting every Enigma stream (Blk16
+blocks, screen maps, SS layouts). Proven packet-by-packet
+against the game's decoded Sega map in capture RAM; after
+the fix the Python decode matches capture RAM 1312/1312
+words and GHZ Blk16 matches RAM 1756/1756 words. The GHZ
+animated-art placeholder blanking hack was an artifact of
+this bug and is removed. SS layout interpretation must be
+re-derived with the corrected decoder (still UNVERIFIED).
+
+### Match % per pinned point (before -> after)
+
+| Point | Before | After | Residual cause |
+|---|---|---|---|
+| Sega static (cap 240) | 93.61 | **100.00** | shine sweep/fades not reproduced |
+| Presents (cap 400) | no mode | **100.00** | fade in/out not reproduced |
+| Title settled (cap 660) | 0.78 | 78.42 | animated water sparkle, finer GHZ deformation bands, palette-cycle phase, Sonic wag phase |
+| Card (cap 760) | 0.80 | 98.90 | ZONE slide-in curve approximate |
+| Card (cap 900) | 0.80 | **100.00** | - |
+| GHZ1 gameplay (cap 937) | 49.69 | 84.65 | animated water/flowers, palette-cycle phase |
+| GHZ1 (cap 940) | 49.33 | 81.72 | + Sonic anim frame |
+| GHZ1 (cap 960) | 35.94 | 77.18 | + physics (port x90 vs cap 88) |
+| GHZ1 hold-right (cap 997) | 11.01 | 76.19 | card slide-out, animated art, physics x145 vs 138 |
+| GHZ1 (cap 1057) | - | 34.75 | physics x368 vs 347, camera/deformation |
+| GHZ1 (cap 1117) | - | 38.48 | physics x721 vs 693, deformation bands |
+| GHZ1 (cap 1237) | - | 45.93 | port fell further (y1487 vs 1031) |
+
+Physics divergence is reported separately from rendering:
+port acceleration is ~4% fast (x90/145/368/721 vs capture
+88/138/347/693 at gameplay +23/+60/+120/+180), y off by
+1-3 px on the ground. Rendering residuals at 937 are
+dominated by animated level art (water sparkle pattern and
+flowers/sunflowers cycle through VRAM tile frames the port
+does not yet bind) and palette-cycle phase; composition,
+HUD, card, Sonic sprite, FG/BG planes and backdrop are
+capture-proven.
+
+### Bugs found/fixed this session
+
+- Enigma modes 00/01 swapped (above).
+- Sega palette: shine gradient indices 2-6 and colour-bar
+  lines (white idx0, blue elsewhere) from capture RAM.
+- Title binding was the Japanese credits map/art
+  ($20C7C/$20D3A); real emblem is Enigma $1E15A 34x22 at
+  cell (3,4), art $1E26E at tile 512, Sonic art $1F27A at
+  tile 768 with mappings $A888 (frame 7 origin (112,22)
+  capture-exact), TM art $20C48 at tile $510, GHZ BG plane
+  (cam 208, bg1 78, bg2 104, bg y 14), masking sprites
+  (30x tile $200 at x=-48) + sprite-limit ribbon masking,
+  title pal2 idx0 $0800 (GHZ $0E80).
+- Presents mode added (flow Sega 277 -> Presents 131 ->
+  title, demo at title+424, all capture-timed): art
+  $61F76 at tile $A6, mappings $172E2 frame 10 at
+  (160,112), palette 18 line 0 only. Static frame exact.
+- Level backdrop is pal2 idx0 ($20), not pal3 idx0; BG
+  y = 14 + (cam_y-bottom)/2; BG tilemap origin bg1-128
+  with full 64x32 coverage (bands no longer read stale
+  cells); GHZ deformation bands bg1=3/8 above line 96,
+  bg2=1/2 below (capture RAM $F708/$F710), invented water
+  wobble removed.
+- HUD: real digit glyph art at $1CADA (digits, colon,
+  'E', small lives digits) written into the mapping digit
+  slots; all HUD pieces drawn (score 'E' + right-aligned
+  score, M:SS, right-aligned rings, lives digit).
+- Title card: real mappings $C9E6 + PLC16 art at tile
+  $580, four card objects at capture origins, 198-frame
+  black card phase with slide-in, slide-out after
+  gameplay (gone by gameplay+120), palette restore.
+- Palette cycle destination corrected to pal2 idx8-11
+  (was rotating pal3 sky colors); phase/period still
+  provisional vs cycle data at $1B66/$1B86.
+
+### Waterline / special stage status
+
+Not captured this session: MAME (`/usr/games/mame`) is
+absent from the VM (apt replay still running, package
+lists empty), so new captures could not run. Level-select
+schedules are prepared and documented in
+`~/workspace/sonic-verification/harness/schedules/`
+(`level-select-lz.txt`: U D L R A+Start at title, Down x9
+to LZ1, Start, hold Right; `level-select-ss.txt`: Down
+x19 to special stage). Run them once MAME is back; port
+LZ water and SS rendering remain UNVERIFIED against
+reference pixels until then. Boss frame likewise pending.
+
+### Verification (2026-12-21 calibration)
+
+- `cargo build --release`: zero warnings.
+- `cargo test --release`: **146 passed**.
+- Hostcheck: 0 errors. Guest grep: derive/unsafe/banned
+  std only in comments and the dev binary.
+- Synthetic baselines unchanged: no-ROM `ef6ef2d9`,
+  scene `0e557d51`.
+- Determinism: GHZ hold-right 520f twice, identical frame
+  hash `f6811803` and audio hash `618ab775`.
+- Frametimes: idle/title 900f x3, worst 3.978 ms, zero
+  frames over 10 ms.
+- LOCAL ONLY throughout: no git, commits, pushes, catalog.
+
+### Remaining UNVERIFIED after calibration
+
+Animated level art (water sparkle, flowers, waterfall),
+palette-cycle scripts/phase, finer deformation bands
+(mountain/tree transition rows), Sega shine sweep and all
+screen fades, title Sonic rise/wag exact timing, physics
+acceleration constants (~4% fast), LZ waterline and SS
+reference frames (MAME absent), SS layout with corrected
+Enigma, DAC/SEGA chant, S/H tables vs MAME. Pixel % above
+is the evidence; the port is not complete/playable-proven
+on hashes.
+
+## Accuracy pass (2026-12-21, MAME back)
+
+### Physics: exact, root causes were arithmetic, not constants
+
+Hold-right x/y/gsp/xvel/yvel now match capture RAM
+frame-for-frame (port frame = capture-738 for RAM;
+capture *image* lags RAM by 2 frames, so image compares
+use capture-740). Exact at captures 937/940/960/997/
+1057/1117, and Motobug death at x765.6 both sides.
+Fixes: 68000 arithmetic-shift (`>>8`) instead of
+truncating division in all velocity projections; sine
+table floor magnitudes (cos($FC)=254, not 255); floor
+distance convention surface-y-1 (feet rest 1px above
+surface row); AngleMap $FF flat sentinel not negated by
+X-flip; initial ground angle preset from floor sensors;
+landing ground-speed quadrant buckets (gsp=xvel shallow,
+not tangent projection); running slope factor cannot
+push gsp past top speed (only rolling exceeds it);
+camera scroll update before player move (screen_x =
+160+xvel running); quadrant-rotated ground sensors
+(loop traversal); roll entry with Left/Right held;
+object streaming window widened to cam-128..cam+704
+(Motobug spawn/death alignment). Occasional capture lag
+frames repeat state then double-step; net drift zero,
+not modelled.
+
+### Animated art + palette cycling bound
+
+AnimateLevelGfx code at ROM $1C022, dispatch $1C044:
+GHZ 3 sets capture-proven (src $66AD6/$66CD6/$670D6,
+dest tiles $378/$35C/$36C, periods 6/16/8, flower
+pingpong with $7F hold, init counters/timers = capture
+RAM $F7B0-$F7B5 at first gameplay frame). MZ/SBZ/FZ
+sets decoded from same code pattern, phase provisional.
+LZ/SLZ/SYZ dispatch to bare copy: no animated art.
+Palette cycle: 4 colors, rotate right, period 6;
+GHZ level cycle B ($1B86) at pal2 idx8-11, title cycle
+A ($1B66), both capture-proven vs RAM $FB50; other
+zones first sequence/destination from OFFSETS.md,
+provisional. GHZ deformation capture-exact from
+hscroll table RAM $CC00: lines 0-97 bg1=3/8 cam,
+98-138 bg2=1/2 cam, 139-223 water band bg2 -
+round((line-138)*(1024-cam)/208), verified at cam
+0/182/208/527/671/2263/4145; title uses same at cam208.
+
+### Match % (image alignment, capture-740 gameplay)
+
+| point | before | now |
+|---|---|---|
+| Sega 240 | 100.00 | 100.00 |
+| Presents 400 | 100.00 | 100.00 |
+| Title 660 | 78.42 | 78.55 |
+| Card 900 | 100.00 | 100.00 |
+| GHZ 937 | 84.65 | 93.02 |
+| GHZ 940 | 81.72 | 90.25 |
+| GHZ 960 | 77.18 | 86.21 |
+| GHZ 997 | 76.19 | 84.20 |
+| GHZ 1057 | 34.75 | 94.87 |
+| GHZ 1117 | 38.48 | 93.83 |
+
+Residuals: title BG wrap/emblem wag; GHZ flower/
+waterfall band rows ~140-167 and BG plane wrap content
+below the waterline band.
+
+### Demo sync
+
+GHZ demo: demo-input fixes (00 00 is a 1-frame idle, not
+terminator; input not consumed during card; 1796f
+timer). Tracks capture position within a few px through
+the loop to x~2350 (capture 1740, rings 9 both), then
+diverges: Crabmeat projectile timing (spawn/fire phase)
+hurts port Sonic, capture passes above; port falls
+behind, dies/respawns, does not track to the end
+(capture final x7346). MZ demo: port tracks early, stuck
+at x1207 by gameplay ~600 (capture x1474+); SYZ demo
+diverges early; SS demo does not drive the SS player.
+Attract-cycle capture (`captures/attract-cycle`) has MZ
+(zone2, from ~4080) and SYZ (zone4, from ~7080)
+segments for future comparison.
+
+### Waterline / special stage / boss
+
+Level-select order is internal zone order: Down3=LZ1,
+Down9=SLZ1, Down19=SS (schedules' Down counts were
+play-order guesses). LZ1 capture (`lz1-real`): water
+height 188 (palette split screen row 80 at cam_y 108);
+waterline palette split implemented in VDP
+(cram_under = palette 11 overlay, per-scanline table),
+LZ1 water_level=188; other acts/SBZ3 heights uncaptured,
+surface kept below level. Port LZ route diverges
+(platform over water vs capture falling in), so no
+meaningful LZ frame % yet. SS capture obtained
+(`ss-level-select`, mode $10); SS layout sanitization
+removed (corrected Enigma words are block-id pairs), but
+port SS rendering matches only ~2% — art/rotation/
+palette still wrong, UNVERIFIED. GHZ3 start captured
+(`ghz3-start`, same start as GHZ1); boss arena not
+reachable scripted, boss anchoring/art UNVERIFIED.
+
+### Verification (accuracy pass)
+
+- `cargo build --release`: zero warnings.
+- `cargo test --release`: **146 passed** (5 expectations
+  updated for floor-distance convention, despawn window,
+  quadrant sensors).
+- Hostcheck: 0 errors. Guest greps clean (comments only).
+- Baselines unchanged: no-ROM `ef6ef2d9`, scene
+  `0e557d51` (both frame 60).
+- Determinism: GHZ hold-right 520f twice identical
+  frame hash `0b6e8a3e`, audio `a2b16eb7`.
+- Frametimes idle/title 900f x3: worst 4.456 ms rerun,
+  zero over 10 ms (one earlier 11.027 ms host spike,
+  non-repeating).
+- LOCAL ONLY: no git, commits, pushes, catalog.
+
+### Remaining UNVERIFIED
+
+Title BG wrap + Sonic wag phase; GHZ flower/waterfall
+band exact phase and BG wrap content; demo sync past
+Crabmeat (GHZ), MZ/SYZ/SS demos; ring formation
+spawning (one ring per placement); LZ route/platform
+behavior and other acts' water heights; SS rendering;
+boss arena; fades/shine sweep; DAC/SEGA chant.
+
+## Final verification record (2026-12-22, local only)
+
+### Demo divergence chase
+New per-frame RAM capture `attract-dense` (RAM 2100-12500
+slim, frames every 60) covering GHZ tail, MZ, SYZ and SS
+demos. Capture-proven fixes: Crabmeat walk speed -0x80
+(was -0x100; the GHZ demo hurt was walk position, not
+projectile phase; no cannonball object $20 appears in any
+capture cycle, firing condition still UNVERIFIED), Buzz
+Bomber fly 4px/f for 128px then stop/fire missile with
+30f hang, Chopper immediate leap gravity $18, ground-enemy
+edge/wall probe, enemy bounce vy=-(yvel+$38) floored
+-$400, spring subtype bit$02=red bit$10=horizontal,
+MZ/SYZ platform objects $12/$2F/$30/$31/$54 (vertical
+sine/static standable), lava ball $14, spike log $44,
+Sonic 1 loop chunk swapping (layout high-bit cells GHZ
+$35, SLZ $2A/$34; stateful crossover swap by traversal
+direction), prison capsule gated on boss defeat, SS demo
+input now drives the SS player.
+Demo sync reach (port vs capture RAM, first >24px
+divergence): GHZ close tracking to capture ~2050 /
+x~3100, furthest x3248 then pit death; capture ends
+x7346. Remaining cause: jump-phase drift at bridge/
+Chopper x2359-2470 (capture lag frames + air wall-hit
+gsp retention + demo jump-press semantics), then
+Motobug hurt x3162. MZ tracks to capture 4383 / x893
+(port x883, y +37 falling; Buzz/platform landing phase),
+port demo ends x1122 rings7; capture ends x3358. SYZ
+tracks to capture 7277 / x574, then Buzz missile kills
+port Sonic (rings 0) where capture spring-launches;
+capture ends x2906. SS demo drives the player; SS
+rendering still flat-colour approximation, frame match
+2.28% vs attract-dense frame 10200 (art/rotation/
+palette binding UNVERIFIED).
+
+### Playthrough (dev autopilot, guest untouched, no cheats)
+Autopilot + RLE record/replay in `src/main.rs` (dev only;
+replay deterministic, RLE unit test pinned). All 19
+levels attempted 7200f each. Completed: GHZ2 only
+(frame 4120, mode 6). Furthest x / blocker: GHZ1 7119
+(deaths 3, signpost area), GHZ3 2791 (game over),
+MZ1 3944, MZ2 1655, MZ3 2039, SYZ1 1975 (game over),
+SYZ2 2301, SYZ3 4087, LZ1 1426 (game over), LZ2 1527,
+LZ3 2308 (game over), SLZ1 808 (game over, rings 80),
+SLZ2 3352, SLZ3 2807, SBZ1 2999, SBZ2 1176 (game
+over), SBZ3 3063, FZ 3824. Boss arena warp drives
+(disclosed, not act completion): GHZ3 boss best
+hits_left 3 (not beaten), MZ3/SYZ3 8, LZ3 7, SBZ3 boss
+not engaged; SLZ3/FZ have no capsule placement found.
+Giant-ring SS entry and ending not reached. Honest
+status: acts are NOT proven completable except GHZ2;
+autopilot skill and several object/route behaviours
+remain limiting, no faking.
+
+### Frame times (3600f x3, hold-right, full audio)
+MZ1 mean 1.78 p50 1.77 p99 2.5-3.0 worst 17.5/9.1/4.6
+(one non-repeating host spike over 10ms). LZ1 mean 1.77
+p99 1.9-2.6 worst 7.5. SBZ1 mean 1.78 p99 1.9 worst
+4.7. GHZ3 mean 1.77 p99 2.1-2.5 worst 21.8 one
+non-repeating spike. MZ3 mean 1.74 p99 2.1-2.7 worst
+10.7 one spike. Heavy bench mean 1.78 p99 2.0-2.5
+worst 4.8. Zero reproducible frames over 10ms; solid
+60fps (mean ~1.8ms vs 16.667ms budget).
+
+### Final verification
+Build zero warnings. Tests: 146 lib + 1 dev (RLE) pass.
+Hostcheck 0 errors. Greps: 0 derives (comments only),
+unsafe comments only, std::mem/sync in guest only.
+Determinism twice: no-ROM ef6ef2d9, scene 0e557d51,
+SS demo frame 69226da7 audio 4c05f80e, autopilot drive
+replay identical best_x/deaths/hash. Match % unchanged
+from accuracy record (Sega/Presents/Card 100, GHZ
+93.02/90.25/86.21/84.20/94.87/93.83, Title 78.55);
+SS 2.28%. LOCAL ONLY: no git/commits/pushes/catalog.
+
+### Remaining UNVERIFIED
+Demo sync past the divergences above; Crabmeat firing
+condition; SS art/rotation/palette and SS physics
+constants; Title BG wrap/wag; GHZ flower/waterfall
+band; ring formations; LZ route and other water
+heights; boss patterns/art and boss completion;
+18/19 acts not proven completable by autopilot;
+giant-ring SS entry; ending; fades/shine; DAC/SEGA
+chant. Completeness statement: NOT complete. Physics
+and GHZ rendering are capture-proven in the areas
+above; playthrough, bosses, SS and demo sync are
+partial with the evidence stated. No completeness
+claim on hashes.
+
+## Phase: demo sync chase + SS/title + hardware acceleration (2026-12-22)
+
+Local only, no git. Jeffrey: "Keep going make it 100% and
+run at a solid 60fps" + "use hardware acceleration if we can".
+
+### Demo sync (port vs capture RAM, first >24px, max x)
+- GHZ: pf815/cap1769 (was pf788), port maxx 3061.50 pf1144,
+  capture maxx 7385.96. Blocker: Crabmeat early kill pf790
+  (Sonic wall stop x2359.60 vs capture 2357.43, Crab x2383
+  vs 2384; React hitbox dx24). Capture kill pf831.
+- MZ: pf586/cap4485 (was pf468), port maxx 1667.12 pf1128,
+  capture maxx 3957.16. Caterkiller head+segments implemented
+  (head x1032 exact pf540, kill pf548); next blocker landing
+  pf582-586 (capture lands x1103 y597, port falls y622).
+- SYZ: pf530/cap7375 (was pf431), port maxx 1521.82 pf1989,
+  capture maxx 2840.14. Blocker: horizontal spring x536
+  trigger phase (capture gsp4096 pf530, port rolling x572).
+- SS demo: delay 23f + timer 1800; internal SS player not
+  exposed in trace, sync UNVERIFIED.
+Fixes: jump before slope/accel, air Y pre-gravity, ceiling
+penetration limit, exact React bounce/hitboxes, Buzz stop/
+missile hang, Crabmeat stop/ground snap, MZ platform phase/
+height 49, column object streaming, ring formations (full
+Ring_PosData table), PlatformStand gsp/height/snap, standing
+span = half-width, Caterkiller segments/scatter.
+Root residual: capture lag frames (360-526 repeats/demo)
+shift discrete events by ~1 physics step; offsets 12-17px
+at spring/platform/wall events. NOT full-length sync.
+
+### Special stage / title / GHZ pixel
+- SS implemented per analysis-ss/REPORT.md: pitch 24 +
+  origin (736,688), PLC0+PLC20, block table, sprite blocks,
+  Sonic centre (160,112), BG birds/clouds. Port ss200 vs
+  attract frame10200: 40.96% (was 2.28% invalid / 6.25%
+  actual). Alignment/BG scroll/palette cycle residual open.
+- Title: scrolling cam, Sonic rise/wag, fixed8 water band,
+  animated-art (counter-1). Title569 vs capture660: 85.96%
+  (was 78.55%). PRESS START art UNVERIFIED.
+- GHZ199 vs capture937: 96.54% (was 93.02%).
+- Sega/Presents/title card were 100.00% settled; fades/shine
+  now implemented (generic ~21f fade, shine steps, chant
+  PCM $79688 27000B 16270Hz at Sega timer74).
+
+### Water / audio UNVERIFIED closed or narrowed
+- Water targets capture-proven LZ1 184 LZ2 808 LZ3 2304
+  SBZ3 552, oscillation target+0..15 period256 implemented
+  (phase provisional). PSG envelope terminator holds
+  previous offset. SEGA chant implemented. DAC drum
+  sample/rate still UNVERIFIED (Z80 driver DPCM not decoded).
+  Crabmeat firing condition, shadow/highlight vs MAME,
+  animal art, SFX mappings, object anim attribution,
+  Buzz rightward stop, death-in-demo: still open.
+
+### Hardware acceleration (Jeffrey 2026-12-21 21:47 EST)
+Evidence (vendor GamePKG docs/PORT_SERVICES.md, read-only):
+- draw_image present: host Vulkan backend, nearest/linear
+  sampling, hardware-scaled 320x224 -> render_scale 1-4
+  (op67 launch settings, already wired in lib.rs). This is
+  the accelerated present path; guest stays software VDP.
+- Indexed GPU ops 100-128: vertex/fragment only, signed
+  verified Slang shaders, compute/storage refused, no raw
+  device handles. Rejected for Sonic: requires signed
+  shader pipeline in recipe, risks pixel identity for a
+  320x224 software VDP already at p50 1.75ms; no benefit.
+- SIMD helpers: simd_u32x4/f32x4 injected, SSE2/AVX2/NEON
+  host-selected, scalar fallback, fixed-order reductions.
+  Applied: chant PCM mixing via simd_u32x4_add (wrapping
+  i32 lanes). Hashes unchanged before/after: boot600
+  frame 00a8ef26 audio 9d1e24d5; demo0-600 frame 9ca0187d
+  audio 33426022. VDP scanline composite is palette-table
+  lookup, no vectorizable arithmetic without risking
+  pixel identity; fb.clear already wide stores.
+- Frame times GHZ1 3600f x3 (concurrent CPU load): p50
+  1.746/1.739/1.751ms, mean inflated by host contention,
+  spikes non-repeating at moving indices. Solid 60fps
+  headroom (~11% of 16.667ms at p50). Zero reproducible
+  frames over 10ms in prior unloaded runs.
+
+### Verification this phase
+Build zero warnings. Tests 148 lib + 1 dev pass.
+Hostcheck 0 errors. Greps clean (derive/unsafe/banned-std
+comments only, dev binary excepted). Rom-check 19/19 etc.
+Determinism hashes above; no-ROM a8759987, scene d1716042
+(changed by fade/title work, recorded).
+Completeness: NOT complete. Demo sync, SS pixel, title
+residual, playthrough/bosses/ending (see playthrough
+record), and UNVERIFIED items above remain open. No
+completeness claim on hashes alone.
+
+## Phase: guest fixes + title 100% + SS rewrite + UNVERIFIED closeout (2026-12-22, local only)
+
+- Guest fixes: signpost/giant-ring ordering (exit_pending window,
+  SS sequencing cycles skipping won stages, return to next act);
+  SBZ3 final-spring transition to Final Zone (proven in-act by
+  autopilot: SBZ3 completed 430f -> FZ); FZ boss defeat ->
+  act-clear -> ending (proven in-act: boss_min_hits 0, ending 1);
+  SLZ seesaw behaviour (tilt/ball/launch, unit test; physics
+  provisional, no capture).
+- Title: palette-cycle phase ((timer+4)/6)%4 + negative BG window
+  cells read bx+512: port568 vs capture660 = 100.0000% (0 diff).
+  PRESS START closed: no such text/art on Sonic 1 title (capture
+  image + sprite buffer; object $0F slot2 invisible toggle).
+  GHZ port199 vs capture937 = 96.8262% (best 97.03% vs 941/942).
+- Demo lag model (analysis-demo/LAG-MODEL.md): capture repeats are
+  snapshot-phase artefact, steps conserved, no overrun model.
+  Fixes: slope-jump impulse adds to velocity, horizontal springs
+  red-strength, oscillator table $FFFE60 + MZ platform consumer,
+  Buzz Sonic-relative stop (ROM $97DE), Crabmeat fire state
+  machine (ROM $94F0, no proximity gate), rising-kill vy=240,
+  pre-move yvel react. Divergence first |d|>24: GHZ pf755
+  (maxx 4442/7386), MZ pf496 (maxx 2441/3957), SYZ pf422
+  (maxx 1522/2840). Not full-length sync.
+- Special stage rewritten per analysis-ss/CONSTANTS-BG.md:
+  exact physics (2x2 sensor, inertia, gravity $2A, events) +
+  BG plane-base cycling/deformation. SS demo GOAL 1365, exit
+  1463, 44 rings (capture-exact); pixel best 93.57%
+  attract-dense, 88.22% ss-level-select (was 49.48%).
+- UNVERIFIED closeout (UNVERIFIED-CLOSEOUT.md): Crabmeat firing,
+  DAC samples/rates (8135/23244/7275 Hz, runtime DPCM decode),
+  animal art PLC2+PLC(21+zone) + per-type params, SFX mappings
+  (bubble $AD, button $CD, teleport $BC, pause silent), Buzz
+  rightward stop, death-in-demo -> Sega, shadow/highlight
+  unreachable (reg12=$81), anim attribution +$82/$85/$86 and
+  animate() mask/flips. Remaining: anim-script driving unwired,
+  S/H tables uncalibrated synthetic-only, DAC $84-86 unused.
+- Playthrough autopilot v4 (7200f/act, acts-v4.txt): SBZ3 and
+  FZ/ending completed in-act; other 17 acts not completed
+  (best_x table in acts-v4.txt; GHZ2 circular-platform and
+  several regressions vs v3 reported honestly). Giant-ring
+  entry implemented but not proven in-act (warp test blocked
+  by warp launch artefact); bosses in-act only FZ.
+- Verification: build zero warnings; 155 lib + 1 bin tests;
+  hostcheck 0 errors; rom-check DAC 3/3, animal 12/12+11/11,
+  PLC 189/189; greps clean (derive/unsafe/banned-std comments
+  or dev binary only); determinism hashes identical x2;
+  GHZ1 frametimes mean ~1.80ms p50 1.785 p99 ~2.3 worst
+  4.38ms, zero frames over 10ms x3 runs; heavy mean 1.87ms
+  p50 1.86, two non-repeating host spikes 14.6/27.6ms.
+- Completeness: NOT complete. Demo sync not full-length,
+  17/19 acts not autopilot-completed, giant-ring/emerald
+  in-act unproven, GHZ pixel 96.83%, SS 93.57%, anim driving
+  unwired. Hardware acceleration posture unchanged (host
+  Vulkan present; SIMD chant mixing hash-identical).
+
+## Phase: TASK A demo sync + anim-script driving (2026-12-22, local only)
+
+- Step-aligned comparison (analysis-demo/step_align.py, lag model:
+  compare port pf to capture pf-1/pf/pf+1, min error; rerun.sh
+  regenerates traces). Baseline same-index first |d|>24 was
+  GHZ pf755 maxx4442/7386, MZ pf496 2441/3957, SYZ pf422
+  1522/2840. Final step-aligned first err>24 / sustained /
+  port maxx vs capture maxx: GHZ pf1864 / pf1864 /
+  6267.92/7385.96, MZ pf728 / pf728 / 2926.98/3957.16,
+  SYZ pf638 / pf638 / 1975.99/2840.14. NOT full-length sync
+  (demo length pf1994); blockers below. Early small drift
+  remains (GHZ pf312 dgsp+8, MZ pf312 dgsp+18, SYZ pf312
+  dx+2.81/dy+3.44; slope accel/rounding, provisional).
+- Guest fixes, capture/ROM-evidenced: standing_on requires
+  post-player-update yvel>=0 (MZ pf491 double jump);
+  React_BadnikHit on post-gravity vy (rising +$100, falling
+  above -vy, falling below -$100; GHZ pf750/831, SYZ
+  pf407); Buzz move-then-proximity-check (SYZ x504, MZ
+  x896); Crabmeat react half-extents 15x16; MZ platform
+  $2F frame0 width64 + sloped solid_top_y (feet 616->602);
+  SYZ moving block $56 subtype0 solid width48; solid side
+  collision (SideHit, push width+11, side width cap32;
+  GHZ rock pf1003, MZ pillar pf707 x1397, GHZ spring
+  pf1232 x3601); vertical spring no bounce while rising
+  into its side; spring bit $02=yellow 2560, clear=red
+  4096 (GHZ pf1289, SYZ pf530/797); spring launch clears
+  jumping/rolling (no variable-jump cut); wall/ceiling
+  quadrant angle0 -> quadrant centre $40/$80/$C0 (SYZ
+  pf545-546 wall run); GHZ platform $18 oscillator:
+  subtype1 horizontal / 2 vertical / 3 static, bit2
+  anti-phase, offset (osc6>>8)-64 (pf1480 x4576/4768,
+  pf1630 y545/295); vertical sensor beyond-block surface
+  only within 14px (GHZ pf1649 slope block 32px above
+  feet); ground wall sensor y-8, ceiling sensors inset
+  1px (MZ pf657 jump beside wall); loop-chunk crossover
+  at chunk centre + wall/ceiling variant (GHZ loop chunk
+  $B5 x5376, entry variant A, pf1649-1710); GHZ tunnel
+  chunk $1F forces roll at speed (pf1837 x6148 held Right
+  only, height 19->14).
+- Blockers (specific, evidenced): GHZ pf1862-1864 rolling
+  downhill angle $2C->$40, port ceiling-snaps angle $80
+  y683.64 then gsp-56 vs capture vy2176 gsp2176 (loop/
+  slope quadrant sensor at tunnel exit slope); MZ
+  pf696-707 slope landing angle/gsp conversion (capture
+  lands angle $FC gsp600, jumps vx667, wall-hits pillar
+  x1397 vx24 gsp0; port lands angle04 gsp547, jump vx289,
+  ~9px behind, side-hit never triggers), root earlier
+  pf655-695 air accel/wall shaft (capture gsp12, port 0);
+  SYZ pf637 falling vy463 at x823,y167, port ground-snaps
+  up to y140.72 angle0 gsp0 (vertical sensor contact
+  preference picks surface above), root offset from
+  pf444-467 braking/landing and pf561 wall-run dy-10.53.
+  Diagnoses provisional until captures settle each sensor
+  rule; no overrun/drop model added.
+- Anim-script driving wired: per-id script cache from
+  attribution anim offset (incl. $82/$85->$19A02 scripts7,
+  $86->$1AA40 scripts3), objects::animate mask $1F +
+  status flip xor, status bits mirror behaviour facing.
+  Capture-proven anim selection only: monitor anim=
+  subtype (9 broken), spring anim0 vertical/anim1
+  horizontal (idle base frame0/3, animate on cooldown),
+  crab anim3 walk/anim0 stop, buzz anim0 fly/anim1
+  stop-fire/anim2 post-fire, motobug anim2, chopper
+  anim1 airborne/anim2 wait, newtron anim0 hidden/anim1
+  visible, roller anim2 rolling/anim0 still, $82/$85/$86
+  current anim. Other ids keep behaviour frame counters
+  (anim selection unproven; blind driving would break
+  state/subtype frames, e.g. ring global frame cycle,
+  platform subtype frames). Capture anim/frame/status
+  distributions checked across GHZ/MZ/SYZ demos.
+- Pixel: GHZ port199 (demo0) vs capture937 =
+  97.7804% (was 96.8262%, +0.9542; monitor icon cycle).
+  Title port568 vs capture660 = 100.0000% (unchanged).
+  SS: anim driving does not touch special-stage objects;
+  SS demo exit frame 1463 unchanged (mode transition,
+  baseline GOAL1365/exit1463); SS pixel pair for the
+  93.57% baseline was not reproduced this phase, so no
+  SS pixel movement claimed.
+- Verification: build zero warnings; tests 155 lib + 1
+  bin pass; hostcheck 0 errors; greps derive/unsafe/
+  banned-std comments only in guest, no ROM in source;
+  rom-check 19/19 levels, PLC 189/189, music 19/19 sfx
+  49/49, attribution mappings 126/126, DAC 3/3, animal
+  12/12+11/11, $82/$85/$86 anim scripts 7/7/3; ROM MD5
+  1bc674be034e43c96b86487ac69d9293; determinism x2
+  demo0-600 frame 9ca0187d audio d2779392, boot600 frame
+  740e966b audio ec379659. No git/commits/pushes/catalog;
+  local only.
+- Completeness: NOT complete. Level demos not full-length
+  (blockers above), anim driving partial (proven-selection
+  ids only), SS pixel not re-measured, playthrough/
+  frametimes not in this phase. No completeness claim on
+  hashes alone.
+
+## Phase: TASK B playthrough proof + residuals (2026-12-22, local only)
+
+- Dev harness only: clone-based planner (manual Clone impls
+  cfg dev-tools, no derives; dev_fast tick skips audio/VDP
+  render, gameplay identical; planner module cfg-gated so
+  default build is clean). Beam/pool search, then rollout
+  lookahead planner2 (macro actions incl. heuristic
+  autopilot, nav-distance field over standable cells with
+  platform/spring/elevator/teleporter edges, lamppost +
+  manual waypoint subgoals, seeded restarts, death/stall
+  backtrack, 240s wall cap). Pad bits only, no cheats.
+  Every completion replay-verified full mode
+  (dev_fast=false) via --replay; records pinned in
+  sonic-verification/playthrough-v5/complete-*.rle +
+  replay-complete.sh/.txt (RLE pad bits, no ROM data).
+- Playthrough: 6/19 acts completed in-act and
+  replay-verified, all deaths 0: GHZ2 3563f rings19,
+  GHZ3 2943f boss hits 8->0 rings5, SYZ1 13027f rings47,
+  SYZ2 6094f rings35, SBZ3 463f -> Final Zone,
+  FZ 3244f boss 8->0; ending re-verified (FZ record
+  continue-after 9000f, ending 1). Bosses in-act: GHZ3
+  and FZ only (2/7); MZ3/SYZ3/LZ3/SLZ3 bosses not
+  reached in-act (boss_min_hits 8 = object exists, not
+  engagement). 13 acts incomplete, best_x vs v4:
+  GHZ1 6902 (v4 6887, goal 9568; channel x~6700-6900,
+  demo crosses at gsp 3300-4479), MZ1 4354 (3574),
+  MZ2 2039 (1271), MZ3 2479 (2039), SYZ3 6092 (3477),
+  LZ1 3698 (3063), LZ2 3032 (1415), LZ3 2559 (2309),
+  SLZ1 4299 (759), SLZ2 6665 (3331), SLZ3 2807 (2807),
+  SBZ1 2999 (2999), SBZ2 2167 (1271). No best_x
+  regressions vs v4; completions GHZ2/GHZ3/SYZ1/SYZ2
+  are new vs v4 (SBZ3/FZ already v4). Planner variance
+  is high (config/waypoint/seed sensitive); stall points
+  are planner local optima and/or guest slope/object
+  behaviour, not proven guest bugs except below.
+- Giant ring: NOT proven in-act >=50 rings (best SYZ1
+  completion 47 rings; giant-mode planner attempts
+  failed/diverted). Harness warp-launch artefact fixed
+  (warp pending until first gameplay frame, airborne
+  spawn, zero velocity): disclosed warp test GHZ2
+  warp (7600,900) + granted 50 rings + autopilot
+  --giant-ring: SS entered f406, exited f1212,
+  emeralds 000000 (attempt, not won), returned GHZ3.
+  Warp test is not act completion.
+- Guest fixes, capture-evidenced: title-card slide-out
+  static 60 gameplay frames then 32px/f (ghz-hr-dense
+  image 937-1004; was gradual); lives HUD digit tile
+  0x7DF only (0x7DE is SONIC "C" PLC art; digit >9
+  clears); MAX_GSP 0x1000 -> 0x2000 provisional
+  (capture attract GHZ RAM gsp 4479 at f2916 x7170);
+  SS Sonic roll anim period 4 -> 5 frames (capture SS
+  anim timeline 46@9861,47@9866,... at rest; speed
+  scaling provisional); SLZ seesaw rewritten from
+  level-select capture ls-slz3-seesaw f3418-3492
+  (plank 2624,1680, ball rest +40,-8, trigger f3423,
+  ball launch vx-276 vy-1960 gravity 56/f move vel/128,
+  Sonic launch f3427 vx-512 vy-1024, ball lands -40,-8
+  ~f3490 plank frame2; unit test updated). SLZ2
+  scripted capture ls-slz2-seesaw never reached a
+  seesaw (stuck x~600); SLZ3 schedule Down x11 worked.
+- Pixel: GHZ port199 vs capture937 97.7804% ->
+  100.0000% (0 diff, card+lives fixes). Title port568
+  vs boot-dense660 100.0000% (0 diff, unchanged).
+  SS exact pair reproduced: port600 vs attract-dense
+  10440 = 93.5686% baseline; port120 vs 9960 =
+  99.2718% (522px, diff bbox Sonic sprite only, spin
+  anim phase). After period-5 fix: port120 unchanged
+  99.2718%, port600 93.1780%; residual explained as
+  SS Sonic spin phase/speed scaling + later SS
+  physics/demo drift (diff spreads after ~port750),
+  not maze/BG alignment. SS demo rings44, exit ~1463
+  unchanged.
+- Demo divergence rerun (step_align, traces
+  regenerated): unchanged from Task A exactly: GHZ
+  first err>24 pf1864 maxx 6267.92/7385.96, MZ pf728
+  2926.98/3957.16, SYZ pf638 1975.99/2840.14. No
+  regression from Task B guest fixes; not full-length.
+- Verification: build zero warnings default and
+  --features dev-tools; tests 155 lib + 1 bin pass
+  both; hostcheck 0 errors; rom-check 19/19 levels,
+  PLC 189/189, music 19/19 sfx 49/49, attribution
+  126/126, DAC 3/3, animal 12/12+11/11; ROM MD5
+  1bc674be034e43c96b86487ac69d9293; greps derive/
+  unsafe/banned-std comments only in guest, planner/
+  derive only in dev bin; determinism x2 demo0-600
+  frame 69450e7a audio d2779392 (frame changed by
+  card/lives fixes), boot600 frame 740e966b audio
+  ec379659; frametime spot GHZ1 1800f mean ~2.09ms
+  p50 ~2.08 p99 ~2.5-3.1, worst 3.446ms clean run
+  (one 18.608ms host spike in another run). No
+  git/commits/pushes/catalog; local only.
+- Completeness: NOT complete. 13/19 acts not
+  completed in-act, 5/7 bosses not defeated in-act,
+  giant-ring entry/emerald not proven in-act, SS
+  pixel 93.18-99.27% by pair, level demos not
+  full-length sync. No completeness claim.
+
+## Final verification (coordinator rerun, 2026-12-22, local only)
+- Build zero warnings; tests 155 lib + 1 bin pass.
+- Hostcheck 0 errors vs GamePKG 0.1.38.
+- GHZ1 frametimes 3600f x9 runs: mean 2.06-2.14ms,
+  p50 ~2.06ms, p99 2.39-3.27ms, identical final hash
+  66af75db every run. Over-10ms frames only as
+  non-repeating host spikes at moving indices
+  (12.5/13.4/15.3/38.5ms); clean runs worst
+  4.30-9.79ms. Zero reproducible frames over 10ms;
+  solid 60fps (mean ~12.5% of 16.667ms budget).
+  Hardware acceleration posture unchanged: host
+  Vulkan draw_image present (scale 1-4), SIMD chant
+  mixing hash-identical, GPU shader ops rejected.
+- Completeness: NOT complete (see Task A/B records).
+
+## Phase: TASK 1 level-demo full-length sync (2026-12-22, local only)
+
+- Baseline reproduced exactly (step_align): GHZ first
+  err>24 pf1864 maxx 6267.92/7385.96, MZ pf728
+  2926.98/3957.16, SYZ pf638 1975.99/2840.14. Early
+  pf312 "drift" is a snapshot-repeat artefact (capture
+  repeats pf311 state, port one step ahead, capture
+  double-steps pf313 to match port); not physics drift.
+- Guest fixes, capture/ROM-evidenced:
+  1. AngleMap $FF flat sentinel not flip-transformed
+     (level.rs entry_angle): Y-flipped full block gave
+     angle $80, capture GHZ pf1862 cliff face $40
+     (quadrant centre). GHZ pf1864 -> pf1935.
+  2. Dynamic bottom boundaries (sonic.rs): target/
+     current with 2px/frame ease (capture RAM
+     $F726/$F72E). GHZ1 target 768->1024 at camx6016
+     (pf1843), MZ1 464->544 camx1792, 544->832
+     camx3328; SYZ1 none in range. Without it pit
+     death killed GHZ channel run at y1066 pf1933
+     (capture alive to y1201, camy1022). Boss-arena
+     events now set targets too. Other zones/acts
+     not yet evidenced.
+  3. Ground xvel cap +-4096 (player.rs): capture GHZ
+     pf1942+ vx4096 flat gsp4360, angle $10 gsp4452.
+  4. Faithful FindFloor/FindCeiling (level.rs
+     vertical_dist): own block first, empty column
+     defers in sensor direction, full column defers
+     behind if shape reaches shared edge. Replaces
+     3-row scan/highest-contact preference.
+  5. Air landing candidates dist in [-14,0] per
+     sensor (player.rs): SYZ pf637 right sensor
+     dist-22 side-embedded in wall, capture keeps
+     falling vy517+; port landed/snapped up wall.
+     SYZ pf638 -> pf799.
+  6. PlatformStand top_y 8.8 fixed + word-move snap
+     (integer part only, fraction preserved; SideHit
+     same): capture MZ pf582-593 fraction .21
+     standing, SYZ pf423 y928.97. Moving block $56
+     height 15->16 (capture h16, top947).
+  7. Ground wall push reflected in xvel, not zeroed
+     (capture MZ pf650 vx957 push-1 stored vx701,
+     gsp0).
+  8. Ceiling-slope landing while rising into wall-
+     quadrant angle (capture SYZ pf827 vy-2408 ->
+     ground angle $50 gsp-2408, runs up curve).
+  9. Bumper $47 touch box (|dx|<=20, dy -32..12;
+     capture SYZ pf862 passes dx-14 dy+28 no bounce)
+     and normalized bounce speed ~1664 (pf869
+     dx-11 dy-23 -> vx-721 vy-1526).
+- Final divergence (step_align, pf1994 length):
+  GHZ first err>24 pf1974, sustained pf1976, port
+  maxx 7415.64 vs capture 7385.96; end port
+  (7415.64,823.39) vx0 vy-2516 gsp4455 rings39 vs
+  capture (7385.96,812.23) vx1260 vy-2688 gsp4360
+  rings39. Tracks within ~1px to pf1967; root
+  dgsp+50 accumulated in pf1870-1880 curve
+  (angle-transition/slope-factor timing), launch
+  angle $D4 vs capture $CC pf1968, air vx2088 vs
+  1260. NOT full-length sync.
+  MZ first err>24 pf728, sustained pf728, maxx
+  3195.97/3957.16; end port (3026.62,716.09) rings2
+  vs capture (3348.45,1004.69) rings14. Root chain
+  unchanged in kind: pf582 platform landing dgsp+12
+  (capture gsp938 = ground accel, port air accel
+  950; standing-flag timing), dx+2.3/dy-1.25 into
+  pf650 wall (port x1335.25 vs capture 1333.88),
+  shaft air-accel blocked (port vx0 vs capture
+  24/48), jump cut one frame late pf665, slope
+  landing pf696 angle $04 gsp547 vs capture pf697
+  $FC gsp600, jump vx289 vs 667, misses pillar
+  wall x1397. NOT full-length.
+  SYZ first err>24 pf799 (spring one frame late,
+  dy+29.77 at pf799; tracks again pf828-868 within
+  ~11px), sustained pf879, maxx 1975.99/2840.14;
+  end port (1975.58,450.96) rings2 vs capture
+  (2834.14,862.90) rings23. Roots: pf429 ledge
+  one frame late, pf446-467 braking/spring offsets,
+  wall-run dy+3.1, pf783 wall dx+1.61/gsp904 vs
+  capture gsp224, spring pf798/799 timing, bumper
+  bounce pf869/870 timing/velocity, pf880 capture
+  vx1512 (second bumper) missed. NOT full-length.
+- Verification: build zero warnings; tests 155 lib +
+  1 bin pass; hostcheck 0 errors; rom-check 19/19
+  levels, PLC 189/189, music 19/19, sfx 49/49,
+  attribution 126/126, DAC 3/3, animal 12/12+11/11;
+  SS demo GOAL1365, 44 rings, exit1463 exact;
+  title port568 vs capture660 100.0000%, GHZ
+  port199 vs capture937 100.0000%; greps derive/
+  unsafe/banned-std comments only in guest, no ROM
+  in source; determinism x2 boot600 frame 740e966b
+  audio ec379659, demo0-600 frame 69450e7a audio
+  d2779392 (unchanged). No git/commits/pushes/
+  catalog; local only. Playthrough planner and SS
+  residuals untouched except regression checks.
+- Completeness: NOT complete. No demo syncs full
+  length pf1994; GHZ close (err>24 only from
+  pf1974, maxx overshoot +29.68), MZ/SYZ blockers
+  above with exact frame/state/rule unknowns:
+  MZ standing-flag/accel timing at platform
+  landing + shaft wall embedding; SYZ spring/
+  bumper timing and wall gsp conversion; GHZ curve
+  slope-factor/angle-transition timing. No
+  completeness claim on hashes alone.
+
+## Phase: playthrough proof v6 (2026-12-22, Task 2, local only)
+- v5 completion records replayed on current guest: ALL 6
+  regressed, none completed (demo-sync physics diverged
+  them early). Log playthrough-v6/replay-v5-on-current.txt.
+  Every act below was re-planned on the current guest.
+- Planner (dev harness only, pad bits, no cheats): new
+  planner3 best-first + planner4 beam generations (macro
+  actions incl autopilot variants, nav field, waypoint/
+  lamppost subgoals, novelty/grounded/progress reserves,
+  death/fall pruning, prefix seeding from best records,
+  giant-ring/emerald modes). Dev-fast clone stripping of
+  output-only state; FrameBuffer/VDP Vec-backed so clones
+  stay small; records always replay-verified full mode.
+- Guest fixes (reported separately): (1) boss activation
+  gate - bosses waited at arena (SLZ boss was defeatable
+  at x2807, LZ boss timed out pre-arena); unit test
+  boss_waits_for_arena. (2) SBZ2 teleporter $72 actually
+  teleports to next-numbered placement (was SFX only,
+  route dead-ended x1944); unit test
+  teleporter_destination_is_next_numbered; SBZ2 then
+  completed in-act, validating pairing. SBZ3/FZ planner
+  goals corrected to spring row/arena (dev only).
+- Complete in-act 12/19, deaths 0, full-mode replay
+  (playthrough-v6/complete-*.rle + replay-complete.sh/.txt):
+  GHZ1 2479f r27, GHZ2 1796f r29, GHZ3 6686f boss8->0 r21,
+  MZ1 3196f r35, MZ3 2991f boss8->0 r26, SYZ1 2315f r21,
+  SYZ2 via giant ring (below), SYZ3 10140f boss8->0 r74,
+  SLZ2 3775f r25, SBZ2 7827f r21, SBZ3 7239f ->FZ,
+  FZ boss8->0 f907 + ending mode10 (continue-after).
+- Bosses in-act 4/7 (GHZ3/MZ3/SYZ3/FZ; was 2/7).
+  LZ3/SLZ3 bosses not reached in-act.
+- Giant ring PROVEN: SYZ2 enter SS f2524 rings_before 99,
+  emerald won (000001), exit f6218, return SYZ3. Separate
+  record entered SS at 71 rings.
+- Incomplete 7 (best_x vs v5): MZ2 2039=2039 lava-fall
+  wall x2039 (objects $71/$52 unimplemented), LZ1 5959
+  (3698) goal6736, LZ2 3887 (3032) goal4432, LZ3 2540
+  (2559) fall y2325, SLZ1 8468 (4299) past signpost below
+  y1842, SLZ3 2807=2807 spring $41@2808,976 wall,
+  SBZ1 7441 (2999) goal8800. Planner limit vs guest:
+  MZ2/SLZ3/LZ3 exact stalls across all configs incl
+  prefix-seeded search = likely missing object/route
+  behaviour; others beam diversity limits. No warps
+  counted; warp use was diagnostic only.
+- Completion records not pinned as unit tests: they only
+  reproduce with the player-supplied ROM, which must not
+  be baked into source; RLE roundtrip test exists, boss/
+  teleporter helpers unit-tested, records + replay script
+  pinned under sonic-verification/playthrough-v6/.
+- Verification: build zero warnings default+dev-tools;
+  tests 157 lib + 1 bin pass (both feature sets);
+  hostcheck 0 errors; rom-check 19/19 levels, PLC 189/189,
+  music 19/19, sfx 49/49, attribution 126/126, DAC 3/3;
+  demo divergence unchanged GHZ pf1974 maxx7415.64/
+  7385.96, MZ pf728 3195.97/3957.16, SYZ pf799
+  1975.99/2840.14; SS demo GOAL1365 rings44 exit1463
+  exact; title port568/capture660 100.0000%, GHZ
+  port199/capture937 100.0000%; determinism x2 boot600
+  740e966b/ec379659, demo0-600 69450e7a/d2779392
+  unchanged; greps clean in guest (comments only), no
+  ROM/assets in source. No git/commits/pushes/catalog.
+- Completeness: NOT complete. 12/19 acts, 4/7 bosses,
+  demos not full-length. Next: MZ2 $71/$52 + SLZ3/LZ3
+  route objects, LZ/SBZ1/SLZ1 planner diversity.
+
+## Phase: TASK 3+4 SS residuals + anim ids + final verification (2026-12-22, local only)
+
+- SS Sonic spin: capture anim timeline (attract RAM
+  9861-11279, object $09 frame46-50) gives segment duration
+  vs |inertia|: 5f at rest, 4f moving, 3f above ~256, 2f
+  above ~512, 1f above ~768. Stateful timer with duration
+  max(1,(1280-|inertia|)>>8), init frame46, reproduces the
+  capture frame sequence exactly on 90.7% of RAM frames
+  (97.6% within the +-1 snapshot-lag window; fixed period 5
+  matched 23.0%), incl. frame46 at RAM9958 / frame50 at
+  RAM10438. Implemented in special.rs (ss_roll_duration,
+  sonic_roll_idx, unit test); ss-level-select every-60
+  frames (47,49,46 at gsp0) consistent with dur5.
+- SS maze transform: cell screen position is floored, not
+  +128-rounded. Capture sprite-buffer centres match floor
+  exactly 36/36 (RAM10438) and 38/38 (RAM9900); rounding
+  matched 8/36 and 9/38 and shifted most maze sprites 1px
+  (the bulk of the old port600 diff). SS Sonic flip_x now
+  from facing_left (capture render byte $85/status07 at
+  RAM10438 vs $84 at 9958; ball shading was mirrored).
+- SS pixel result: port120 vs attract9960 99.2718% (522px,
+  Sonic bbox) -> 100.0000% (0px); port600 vs 10440
+  93.1780% (4890px) -> 100.0000% (0px); port720 vs 10560
+  also 100.0000%. No SS residual at the pinned pairs.
+- SS late frames: fixed-offset pairs degrade from port780
+  (63.94%) because capture lag repeats accumulate (image
+  lag grows 2 -> 3+ frames; port720 state = RAM10557
+  exactly, port900 = RAM10740, port1200 = RAM11040 in
+  pos/vel/angle). Lag-aligned pairs: port779 vs 10620
+  100.0000%, port837 vs 10680 99.9470% (38px), port897 vs
+  10740 99.2243% (556px), port1197 vs 11040 97.3577%,
+  port1377 vs 11220 97.3033%. Late diff is capture
+  snapshot alignment plus a small BG/anim phase residual,
+  not physics/demo drift. SS demo unchanged: GOAL at
+  frame1365, 44 rings, exit (mode title) frame1463.
+- Anim-script driving, additional capture-proven ids
+  (attract RAM distributions + script frame/timing match,
+  sonic-verification/task34/anim-distributions.txt):
+  missile $23 anim0 hang frames0/1 speed7 / anim1 fly
+  frames2/3 speed1 (transitions dur8/dur2); bumper $47
+  anim0 idle frame0 / anim1 hit frames1,2,1,2 speed3 =
+  16f cooldown; lava ball $14 and fireball $35 anim0
+  script bytes 0,32,1,33 speed5 (transitions dur12).
+  Previously wired: monitor, spring, crab, buzz, motobug,
+  chopper, newtron, roller, $82/$85/$86. Still
+  frame-counter with reason: ring $25 (global cycle,
+  script does not describe capture), ring loss $37
+  (selection/timing unproven), shield $38 (script matches
+  capture but port never spawns the object; shield render
+  is placeholder stars, needs spawn/render binding),
+  explosion/animals/points (no valid anim offset, frame
+  is state/value), platforms/blocks/spikes/spike-log
+  (frame is subtype/orientation/state), scenery and
+  other constant-anim or script-mismatch ids, bosses/
+  capsule/signpost/lamppost (no capture selection
+  evidence). Regression: title/GHZ pixel 100.0000%,
+  demo step_align divergence unchanged exactly (below).
+- Final verification (coordinator rerun, logs
+  sonic-verification/task34/verify.log + replay-v6.log):
+  build zero warnings default and dev-tools (forced
+  recompile, 0 warnings); tests 158 lib + 1 bin pass both
+  feature sets (was 157+1; new SS roll test); hostcheck
+  0 errors; rom-check 19/19 levels, PLC 189/189, music
+  19/19, SFX 49/49, attribution 126/126, DAC 3/3, animal
+  12/12+11/11, $82/$85/$86 anim scripts 7/7/3; ROM MD5
+  1bc674be034e43c96b86487ac69d9293; greps derive/unsafe/
+  banned-std comments only in guest, no ROM/assets in
+  source tree; determinism x2 boot600 frame 740e966b
+  audio ec379659, demo0-600 frame 69450e7a audio
+  d2779392, SS demo3 frame120 dc2d8ab2 frame600 f0c1153b
+  audio 6c8577da; playthrough-v6 replay-complete.sh all
+  12 full-mode records reproduce (GHZ1/2/3, MZ1/3,
+  SYZ1/3, SLZ2, SBZ2 completed deaths0; SYZ2 giant-ring
+  SS enter f2524 rings99 emerald 000001 exit f6218 to
+  SYZ3; SBZ3 -> Final Zone; FZ boss 8->0 ending mode10);
+  demo step_align finals unchanged GHZ pf1974 maxx
+  7415.64/7385.96, MZ pf728 3195.97/3957.16, SYZ pf799
+  1975.99/2840.14 (pf1994); SS demo GOAL1365/44/1463;
+  pixel Sega settled port180-240 vs cap240 100.0000%,
+  Presents port311 vs cap400 100.0000%, title port568 vs
+  cap660 100.0000%, GHZ port199 vs cap937 100.0000%,
+  SS port120/600 100.0000% (above).
+- Frame times 3600f x3 hold-right full audio: GHZ1 mean
+  1.886-1.908 p50 ~1.885 p99 2.20-2.86 worst 4.43, zero
+  over 10ms; MZ1 mean 1.939-1.962 p50 1.923-1.926 p99
+  2.69-2.98, worst 4.44 clean run, over-10ms spikes
+  10.46@1144 and 34.66@772 at moving indices, identical
+  final hash 813c3850; LZ1 mean 1.919-1.950 p50 ~1.920
+  p99 2.27-2.84 worst 5.90, zero over 10ms; SBZ1 mean
+  1.980-2.006 p50 1.976-1.986 p99 2.28-3.22 worst 5.26,
+  zero over 10ms; heavy mean 2.052-2.086 p50 2.007-2.030
+  p99 3.08-3.31, worst 5.74 clean run, spikes 17.31@1875
+  and 27.72@1299 moving indices, identical hash a015057f.
+  Zero reproducible frames over 10ms; solid 60fps (mean
+  ~1.9-2.1ms, ~12% of the 16.667ms budget).
+- Hardware acceleration posture unchanged, with evidence:
+  host Vulkan draw_image present, render scale 1-4 from
+  launch settings/config (lib.rs), is the accelerated
+  path; SIMD chant PCM mixing via GamePKG simd_u32x4_add
+  (sonic.rs) hash-identical; indexed GPU shader ops
+  rejected (signed shader pipeline, pixel-identity risk,
+  no benefit for a 320x224 software VDP at p50 ~1.9ms).
+  Output pixel/audio-identical (hashes above).
+- Completeness: NOT complete, and not claimed on hashes
+  alone (Blast Corps lesson). Proven by reference
+  evidence: Sega/Presents/title/GHZ/SS pinned frames
+  100.0000% pixel-exact; SS demo capture-exact
+  GOAL1365/44/exit1463 and SS pixel exact at 120/600/720
+  (lag-aligned late pairs 97.3-100%); 12/19 acts completed
+  in-act replay-verified full mode incl. giant-ring
+  emerald (SYZ2, 99 rings) and ending (FZ); bosses 4/7
+  in-act (GHZ3/MZ3/SYZ3/FZ); frame times above.
+  Remaining: level demos not full-length (GHZ pf1974,
+  MZ pf728, SYZ pf799 of pf1994, blockers in Task 1
+  record); 7 acts incomplete (MZ2 2039 $71/$52 no
+  behaviour, LZ1 5959, LZ2 3887, LZ3 2540, SLZ1 8468,
+  SLZ3 2807, SBZ1 7441) and LZ3/SLZ3 bosses unproven
+  in-act; SS late-frame BG/anim phase residual at
+  lag-aligned pairs (up to ~2.7% at port1197/1377);
+  anim-script driving partial (ids above, shield $38
+  spawn/render unbound); GitHub/dedicated-repo/catalog
+  deferred by Jeffrey's local-only direction; s1disasm
+  checkout still blocked/untouched, GitHub-web-pages-only.
+  No git/commits/pushes/catalog in this phase.
+
+## Phase record: missing objects + shield (2026-12-22, local only)
+
+Artifacts: sonic-verification/objects-v7/ (placements-objptr.txt,
+capture-scan.txt, mz2*.log, lz3.log, verify.log,
+demo-step-align.log, replay-complete.log, replan logs/records).
+No git/commits/pushes/catalog; s1disasm untouched.
+
+- $71 invisible solid block (ROM code $1141A): half-width
+  ((subtype&$F0)+$10)>>1, half-height ((subtype&$0F)+1)<<3.
+  Capture MZ demo sub$31 32x16, sub$11 16x16, frame 0,
+  mappings $114B6 gfx $8680. Implemented static solid
+  (stand + full-width side hit) in objects.rs; unit test
+  dimensions/standing.
+- $52 moving block (ROM $FDF8): subtype high nibble size/
+  frame (mappings $1004A half-widths 16/32/32/64/48;
+  capture MZ sub$41 width48 frame4, LZ sub$04 width16
+  frame0), low nibble movement: 0 static, 1 horizontal
+  oscillator x=origin-96-/+osc3, 2/4/9 wait-for-standing
+  then 3/5/10, 3 move right 2px/f while stood on then
+  static, 5 move right then oscillator, 6 fall, 7
+  button-wait (static, trigger flag unbound), 8 vertical
+  oscillator y=origin-128-/+osc7, 10 slide right while
+  stood on (provisional). Top y-8, carry dx/dy. Unit tests
+  oscillator positions and wait/move transitions.
+  Zone map/gfx variants (LZ $100A0/$43BC, SBZ gfx) not yet
+  bound; rendering uses attribution default.
+- MZ2 verdict: guest gap fixed, planner limit remains.
+  Warp diagnostic (disclosed, not completion) from lamppost
+  1920,668 holding right with jumps traverses the
+  $71/$52 pairs and reaches x3419 deaths0; planner4 from
+  start/prefix still best_x 2039 in 150s configs (beam
+  converges on lower route at the lava-fall wall).
+- $57 rotating spoke platforms (ROM $10782, capture
+  ls-lz2): parent outer platform frame1 radius
+  subtype-low*16, children frame0 at radii stepping 16
+  to frame2 centre, angle -=2/frame (capture delta -120
+  units/60f), subtype high nibble initial angle, flip
+  reverses. Implemented parent+children, top-only
+  standing/carry (side collision blocked SYZ/SBZ replay
+  routes; SBZ3 replay restored after top-only change).
+  Unit test spawn radii/angle sync. LZ map/gfx variant
+  ($1095E/$0310) not yet bound.
+- LZ3 verdict: guest gap ($57) implemented; route not yet
+  planner-proven. Spoke centres 2400/2560/2720,768 over
+  spike floor 768; warp diagnostics die on spikes at
+  x2336-2341 without correct jump timing, planner4
+  best_x 2520 fall y2313. $61 LZ block implemented as
+  static solid (button sliding unbound); $63 conveyor/
+  water-current behaviour still provisional/undecoded.
+- SLZ3 spring $41 x2808,976 subtype$10 flip_x: spring
+  direction is correct (launches left, by ROM subtype/
+  flip handling and SYZ analogy); wall x2816-2832
+  y784-1016 cannot be jumped from floor y992. Warp
+  diagnostic holding right loops spring->slope->wall
+  best_x 2791. Bypass is upper/lower route, not through
+  spring/wall. Related fixes: $5D fan now horizontal wind
+  (ROM $114FC range fan-80..+160 facing, y fan-96..+16;
+  push magnitude provisional), $5A circling platforms now
+  four quadrant phases radius64 direction by subtype bit2
+  (ROM $10D5A, radius provisional), $53 collapsing floor
+  solid width32 top y-8, falls after 30f stood on.
+  $5B staircase still unimplemented. SLZ3 arena not yet
+  reached; verdict planner/route + provisional fan/
+  circling parameters, not a spring bug.
+- Shield $38: spawn-ensure when player.shield active
+  (monitor subtype4), follows Sonic centre (ROM $141A0
+  routine2), anim0 script $1434C speed1 frames
+  1,0,2,0,3,0 wired in drive_object_anims, renders via
+  attribution mappings $143B2/gfx $0541 (placeholder stars
+  now invincibility only), deletes when shield flag
+  clears on hurt. Capture MZ demo slot6 centred, frame
+  cycle duration2. Unit test follow/despawn. Routine4
+  orbit/invincibility variant not decoded.
+- Regression: build zero warnings default + dev-tools;
+  tests 163 lib + 1 bin pass both feature sets (was
+  158+1; +5 object tests); hostcheck 0 errors; rom-check
+  19/19 levels, PLC 189/189, music 19/19, SFX 49/49,
+  DAC 3/3, attribution 126/126; demo step_align
+  unchanged GHZ pf1974, MZ pf728, SYZ pf799; SS demo
+  GOAL1365/44 rings/exit1463; pixel title/GHZ/SS120/
+  SS600 100.0000%; determinism x2 boot600 frame
+  740e966b audio ec379659, demo0-600 frame 69450e7a
+  audio d2779392 (hashes unmoved); greps derive/unsafe/
+  banned-std comments only, no ROM/assets in source.
+  Frame times in verify.log: means ~1.86-2.06ms, MZ1
+  over-10ms host spikes at moving indices, identical
+  hashes (non-reproducible).
+- Playthrough replay honesty: v6 complete records no
+  longer all reproduce under the new object behaviours.
+  Still complete: GHZ1/2/3, MZ1/3, SYZ2 giant-ring,
+  SBZ3->FZ, FZ. SYZ1 replanned complete from 1800f
+  prefix (objects-v7/syz1-replan.rle, 4760f). Not
+  reproduced/replanned yet: SYZ3 (best_x 11231, boss
+  unproven in replay), SLZ2 (stuck 5879), SBZ2 (death
+  6015,753; replan prefix stuck 3753,512). These records
+  exploited previously-missing/inert objects; do not
+  claim 12/19 replay-verified until replanned.
+- Remaining gaps: MZ2/LZ3/SLZ3 planner completion,
+  $52 low7/low10 exact behaviour, $52/$57 zone art
+  variants, $61 button sliding, $63, $5B staircase,
+  fan push magnitude/timer, circling radius/phase exact,
+  shield routine4, SYZ3/SLZ2/SBZ2 replan, level demos
+  full-length. NOT complete.
+
+## Demo sync v7 record (2026-12-22, local only)
+Artifacts: ~/workspace/sonic-verification/demo-v7/
+(match.py/dedup.py exact-velocity alignment, per-fix
+step_align logs, final-step-align.txt, pixel dumps).
+No git/commit/push/catalog. s1disasm untouched.
+
+Guest fixes, each capture-evidenced:
+- Width radius 7 at height14 (capture width byte always
+  9@h19, 7@h14, all demos); synced at height changes.
+- Wall/push sensor offset 11, hit only when embedded
+  d<0 (GHZ pf791 face2368 stop2357.43; MZ pf651
+  face1344 stop1333.88 vx701=957-256; SYZ pf783
+  face1056 stop1045.53; MZ shaft pf659-661 dist0 vx
+  accumulates 24/48/72, no zeroing).
+- React half-height height-2 (SYZ spring pf797 dy25=
+  8+19-2; GHZ spring pf1289 dy20=8+14-2).
+- Leaving solid-object span -> airborne same frame
+  (SYZ pf429 x561.35 vx1071 airborne, pf431 vy112).
+- Air drag arithmetic shift xvel>>5 (SYZ pf480-481
+  vx-272->-263).
+- Roll entry only Down without Left/Right (SYZ pf528
+  Down+Left gsp-685 no roll, pf533 Down-only rolls);
+  control lock does not block roll entry; ground
+  friction applies during control lock (SYZ pf531-533
+  gsp4096->4084 after horizontal spring).
+- Spring push-out word-move: horizontal spring_x+-11
+  (SYZ pf530 x547.68, spring536), vertical
+  spring_y-+20 (GHZ pf1289 y612.59 spring632, SYZ
+  pf797 y564.59 spring584); vertical spring gsp=xvel
+  (GHZ gsp308=vx, SYZ gsp0=vx).
+- Bumper: speed1792 normalized, centre 2px below
+  origin, gsp retained, trigger |dx|<=17 (SYZ pf869
+  vx-721 vy-1638 gsp-1904; pf880 vx1512 vy-952;
+  no bounce dx-18).
+
+Demo results (step_align pf1994, before -> after):
+- GHZ err>24 pf1974 -> pf1974, maxx 7415.64 ->
+  7413.07 / capture 7385.96. NOT full-length.
+  Intermediate (pre-drag-shift) no err>24, maxx
+  7386.38, end dgsp+31; drag shift is capture-proven
+  in SYZ and re-exposed channel angle timing.
+  Blocker: channel angle transition 1 step late
+  pf1855/56 (port g1708 ang16, capture ang2c),
+  dgsp accumulates, launch pf1969-74 port angE0
+  vx2082 vs capture angC8 vx1260. Floor-sensor +-9
+  experiment: no improvement, reverted.
+- MZ err>24 pf728 -> pf728, maxx 3195.97 -> 1512.70
+  / 3957.16 (post-divergence route now hurt pf760;
+  baseline maxx was post-divergence luck). NOT
+  full-length. Blocker chain: pf582 swinging-platform
+  landing port vx950 vs capture938 (air accel+24 vs
+  +12; other platform landings SYZ pf422/MZ pf475
+  prove port order, so rule unknown), dx/dy offset
+  into pf650 wall, shaft wall vx zeroing pf661/665
+  vs capture pf662, slope landing pf696 angle04 vs
+  capture FC, jump pf704 vx295 vs667, platform side
+  hit pf708 missed.
+- SYZ err>24 pf799 sustained879 -> pf896 sustained896,
+  maxx 1975.99 -> 1973.99 / 2840.14. NOT full-length.
+  Exact/near-exact through spring pf529-533, wall/
+  spring pf785-799 (gsp0), bumper pf869. Blocker:
+  ceiling-run gsp-1890 vs capture-1904, second bumper
+  pf881 port vx1228 vy-1305 vs capture pf880
+  vx1512 vy-952 (dy offset -4.8 at bounce), err>24
+  pf896 dy-24.82.
+
+Regression: build zero warnings default + dev-tools;
+tests 163 lib + 1 bin pass both feature sets;
+hostcheck 0 errors; rom-check 19/19 levels, PLC
+189/189, music 19/19, SFX 49/49, DAC 3/3; SS demo
+GOAL1365 rings44 exit1463 exact; pixel title
+port568/cap660, GHZ port199/cap937, SS port120/
+attract9960 all 100.0000% (0 diff px); determinism
+x2 boot600 frame740e966b audio ec379659, demo0-600
+frame69450e7a (unmoved) audio 2de12b61 (moved from
+d2779392, frame/rings identical; SFX timing from
+react/spring changes, not re-pinned as proof);
+frame-time GHZ1 3600f x2 mean1.89-1.91ms p99
+2.76-2.86 worst9.03 clean run, one 18.20ms host
+spike at moving index, identical hash 66af75db,
+zero reproducible >10ms; greps derive/unsafe/
+banned-std comments only in guest.
+Completeness: NOT complete. Level demos not
+full-length; blockers above exact.
+
+
+## GitHub push record (2026-12-22)
+
+Jeffrey directed the port be pushed to the dedicated
+repository `centrexity/GamePKG_Port_GEN_SonicTheHedgehog`
+as SirDorksAlot, superseding the earlier local-only
+direction above for this repository. The reserved
+package ID `com.gamepkg.sonic-the-hedgehog` was adopted
+in `manifest.toml` and this plan (previously
+`com.sirdorksalot.sonic1` locally). Catalog registration
+in GamePKG_Ports is a separate step and has not been
+done. No signed package or release exists. Completeness
+remains NOT complete per the records above.

@@ -1,0 +1,1462 @@
+// smps.rs -- SMPS (Sample Music Playback System) sequencer, Sonic 1
+// 68k-driver format, original Rust reimplementation from documented format
+// behaviour. This is a sequencer for the documented byte format, not a
+// translation of the original driver assembly and not CPU emulation.
+//
+// Documented format relied on (verified via web references, 2026-12-21;
+// Sonic Retro / Sega Retro SMPS pages and SMPS research summaries):
+//   * Music header: voice-table pointer (signed big-endian word, relative
+//     to song start), FM+DAC channel count, PSG channel count, tempo
+//     divider (dividing timing), main tempo. Then FM channel entries
+//     (4 bytes: data pointer word relative to song start, transpose,
+//     volume), then PSG entries (6 bytes: pointer, transpose, volume,
+//     voice/envelope, detune/unused). With 6 FM+DAC channels the first
+//     entry is the DAC track and the rest are FM1-5; 7 means DAC + FM1-6.
+//   * Channel stream: 0x01-0x7F duration, 0x80 rest, 0x81-0xDF notes
+//     (0x81 = C0, chromatic, 12 per octave), 0xE0-0xF9 coordination flags.
+//     A note/rest may be followed by a duration byte; otherwise the saved
+//     duration is reused. A lone duration byte holds the current state.
+//   * Coordination flags implemented: E0 pan/AMS/FMS, E1 detune, E2 comm
+//     byte, E3 return, E4 pan-animation (skipped), E5 tempo divider,
+//     E6 volume change, E7 hold/tie next note, E8 note fill, E9 transpose,
+//     EA set tempo, EB tempo divider, EC volume change, ED modulation off,
+//     EE stop track, EF set FM voice / PSG envelope, F0 modulation setup
+//     (wait, speed, delta, steps), F1 modulation on, F2 stop track,
+//     F3 PSG noise mode, F4 fade out, F5 PSG envelope, F6 jump, F7 loop
+//     (index, count, offset), F8 call, F9 return. Jump/call/loop offsets
+//     are signed words relative to the byte after the flag + parameters.
+//   * FM voices are 25 bytes: feedback/algorithm, then four operator-slot
+//     bytes each for DT/MUL, TL, RS/AR, AM/D1R, D2R, SL/RR, in hardware
+//     register-slot order (op1, op3, op2, op4). Channel volume is added
+//     to carrier TLs only.
+//   * SFX header (corrected from real REV00 streams, binding
+//     2026-12-21): voice-table pointer word (relative to SFX start),
+//     tempo divider byte, channel count byte, then 6-byte entries
+//     (0x80, channel id, data pointer, transpose, volume) where
+//     channel id is the YM voice-control value (0,1,2,4,5,6) for FM
+//     or the PSG latch prefix (0x80,0xA0,0xC0,0xE0=noise) for PSG.
+//     All 49 ROM SFX have entry byte 0 = 0x80.
+//
+// Honest caveats:
+//   * // UNVERIFIED: exact semantics of E2/E4/EC/ED/EE/F1/F4 in the Sonic 1
+//     driver specifically; they are implemented as documented for the
+//     SMPS family / as no-ops where noted. Unknown flags (incl. FA-FF,
+//     which Sonic 1 does not use) stop the track rather than panicking.
+//   * // UNVERIFIED: main-tempo model. Implemented as "one sequencer tick
+//     every `tempo` frames, durations multiplied by the tempo divider",
+//     which matches Sonic 1's small tempo values (smaller = faster).
+//   * // UNVERIFIED: order of the last two PSG header bytes (voice vs
+//     detune) and the SFX header pad byte.
+//   * PSG volume envelopes and SFX FM voices lived in the original driver,
+//     not in song data. Supply them via set_psg_envelope /
+//     set_sfx_voice_bank; without them PSG notes use flat volume and SFX
+//     FM falls back to the music voice table, then a default sine voice.
+//   * DAC sample data likewise came from ROM. Supply decoded unsigned
+//     8-bit PCM via set_dac_sample (keyed by the DAC note byte, e.g.
+//     0x81; id-0x80 is also accepted). Playback is fed to the YM DAC
+//     register by render_dac()/render(); call render() for sample-accurate
+//     feeding, or render_dac() in small chunks interleaved with
+//     Ym2612::render_into. Per-sample DAC rates come from
+//     the Z80 driver rate bytes via set_dac_rate (ROM-proven
+//     8135/23244/7275 Hz for $81/$82/$83, closeout s.2);
+//     11025 Hz is only the no-ROM synthetic default.
+//   * stop_music()/stop_all() take no chip references (per API), so the
+//     actual key-off/silence writes happen on the next update_frame call.
+//     Call update_frame once after stopping to silence the chips.
+
+use crate::psg::Psg;
+use crate::ym2612::Ym2612;
+
+const KIND_FM: u8 = 0;
+const KIND_PSG: u8 = 1;
+const KIND_DAC: u8 = 2;
+
+// Default FM voice (algorithm 7, one audible sine carrier) used when no
+// voice table entry is available.
+const DEFAULT_VOICE: [u8; 25] = [
+    0x07, // feedback 0, algorithm 7
+    0x01, 0x01, 0x01, 0x01, // DT/MUL x1
+    0x7F, 0x7F, 0x7F, 0x00, // TL (op4 carrier loud)
+    0x1F, 0x1F, 0x1F, 0x1F, // RS/AR fast attack
+    0x00, 0x00, 0x00, 0x00, // AM/D1R
+    0x00, 0x00, 0x00, 0x00, // D2R
+    0x08, 0x08, 0x08, 0x08, // SL 0, RR 8
+];
+
+struct Track {
+    data: Vec<u8>,
+    voice_offset: usize,
+    is_sfx: bool,
+    kind: u8,
+    hw: u8, // FM channel 0-5, PSG channel 0-2, DAC = 5
+    pos: usize,
+    transpose: i32,
+    volume: i32, // FM: added to carrier TL; PSG: attenuation
+    divider: u32,
+    duration_left: u32,
+    saved_duration: u32,
+    note_fill: u32,
+    fill_left: i32, // ticks until note cut, -1 = none
+    hold_next: bool,
+    playing: bool,
+    pan: u8,
+    voice_index: u8,
+    detune: i32,
+    mod_wait: u32,
+    mod_speed: u32,
+    mod_delta: i32,
+    mod_steps: u32,
+    mod_counter: u32,
+    mod_val: i32,
+    mod_dir: i32,
+    mod_steps_left: u32,
+    mod_active: bool,
+    loop_counters: [u8; 8],
+    stack: Vec<usize>,
+    current_note: i32, // note byte, -1 = rest/none
+    env_index: u8,
+    env_pos: usize,
+    noise_mode: bool,
+}
+
+impl Track {
+    fn dummy() -> Track {
+        Track {
+            data: Vec::new(), voice_offset: 0, is_sfx: false, kind: KIND_FM,
+            hw: 0, pos: 0, transpose: 0, volume: 0, divider: 1,
+            duration_left: 0, saved_duration: 1, note_fill: 0, fill_left: -1,
+            hold_next: false, playing: false, pan: 0xC0, voice_index: 0,
+            detune: 0, mod_wait: 0, mod_speed: 1, mod_delta: 0, mod_steps: 0,
+            mod_counter: 0, mod_val: 0, mod_dir: 1, mod_steps_left: 0,
+            mod_active: false, loop_counters: [0; 8], stack: Vec::new(),
+            current_note: -1, env_index: 0, env_pos: 0, noise_mode: false,
+        }
+    }
+}
+
+pub struct Smps {
+    music_tracks: Vec<Track>,
+    sfx_tracks: Vec<Track>,
+    music_playing: bool,
+    sfx_playing: bool,
+    sfx_priority: u8,
+    tempo: u8,
+    tempo_counter: u8,
+    pending_silence_music: bool,
+    pending_silence_sfx: bool,
+    last_overridden: Vec<(u8, u8)>, // (kind, hw) overridden last frame
+    music_voice_table: Vec<u8>,
+    sfx_voice_bank: Vec<u8>,
+    psg_envelopes: Vec<(u8, Vec<u8>)>,
+    dac_samples: Vec<(u8, Vec<u8>, u32)>, // id, PCM, rate Hz
+    dac_data: Vec<u8>,
+    dac_pos: f64,
+    dac_rate: u32,
+    dac_active: bool,
+    fading: bool,
+    fade_level: i32,
+    fade_counter: u32,
+    comm: u8,
+}
+
+fn read_be_i16(data: &[u8], pos: usize) -> Option<i32> {
+    if pos + 1 < data.len() {
+        Some((((data[pos] as u16) << 8) | (data[pos + 1] as u16)) as i16 as i32)
+    } else {
+        None
+    }
+}
+
+fn resolve(data_len: usize, base: usize, offset: i32) -> Option<usize> {
+    let target = (base as i64) + (offset as i64);
+    if target >= 0 && (target as usize) < data_len {
+        Some(target as usize)
+    } else {
+        None
+    }
+}
+
+impl Smps {
+    pub fn new() -> Smps {
+        Smps {
+            music_tracks: Vec::new(),
+            sfx_tracks: Vec::new(),
+            music_playing: false,
+            sfx_playing: false,
+            sfx_priority: 0,
+            tempo: 1,
+            tempo_counter: 0,
+            pending_silence_music: false,
+            pending_silence_sfx: false,
+            last_overridden: Vec::new(),
+            music_voice_table: Vec::new(),
+            sfx_voice_bank: Vec::new(),
+            psg_envelopes: Vec::new(),
+            dac_samples: Vec::new(),
+            dac_data: Vec::new(),
+            dac_pos: 0.0,
+            dac_rate: 11025,
+            dac_active: false,
+            fading: false,
+            fade_level: 0,
+            fade_counter: 0,
+            comm: 0,
+        }
+    }
+
+    /// Supply decoded unsigned 8-bit PCM for a DAC note id (e.g. 0x81).
+    pub fn set_dac_sample(&mut self, id: u8, data: Vec<u8>) {
+        for entry in self.dac_samples.iter_mut() {
+            if entry.0 == id {
+                entry.1 = data;
+                return;
+            }
+        }
+        self.dac_samples.push((id, data, 11025));
+    }
+
+    /// Set playback rate (Hz) for a DAC sample id.
+    pub fn set_dac_rate(&mut self, id: u8, rate_hz: u32) {
+        for entry in self.dac_samples.iter_mut() {
+            if entry.0 == id {
+                entry.2 = rate_hz.max(1);
+                return;
+            }
+        }
+        self.dac_samples.push((id, Vec::new(), rate_hz.max(1)));
+    }
+
+    /// Supply the SFX FM voice bank (25-byte voices) that lived in the
+    /// original driver. Without it, SFX voices fall back to music voices.
+    pub fn set_sfx_voice_bank(&mut self, data: Vec<u8>) {
+        self.sfx_voice_bank = data;
+    }
+
+    /// Supply a PSG volume envelope: attenuation offsets added per tick,
+    /// 0x80 = hold/end, 0x81 = loop to start. (Driver-resident data in
+    /// the original; format here is this port's own convention.)
+    pub fn set_psg_envelope(&mut self, id: u8, data: Vec<u8>) {
+        for entry in self.psg_envelopes.iter_mut() {
+            if entry.0 == id {
+                entry.1 = data;
+                return;
+            }
+        }
+        self.psg_envelopes.push((id, data));
+    }
+
+    pub fn play_music(&mut self, data: &[u8]) -> Result<(), &'static str> {
+        if data.len() < 6 {
+            return Err("music header truncated");
+        }
+        let voice_off = read_be_i16(data, 0).ok_or("music header truncated")?;
+        let voice_offset = resolve(data.len(), 0, voice_off).unwrap_or(data.len());
+        let fm_count = data[2] as usize;
+        let psg_count = data[3] as usize;
+        let divider = (data[4] as u32).max(1);
+        let tempo = data[5].max(1);
+        if fm_count > 7 || psg_count > 3 {
+            return Err("music channel count out of range");
+        }
+        let header_len = 6 + fm_count * 4 + psg_count * 6;
+        if header_len > data.len() {
+            return Err("music channel headers truncated");
+        }
+
+        let mut tracks: Vec<Track> = Vec::new();
+        let has_dac = fm_count >= 6;
+        for i in 0..fm_count {
+            let entry = 6 + i * 4;
+            let ptr = read_be_i16(data, entry).ok_or("fm header truncated")?;
+            let pos = resolve(data.len(), 0, ptr).ok_or("fm data pointer out of range")?;
+            let mut t = Track::dummy();
+            t.data = data.to_vec();
+            t.voice_offset = voice_offset;
+            t.pos = pos;
+            t.divider = divider;
+            t.duration_left = 0;
+            if has_dac && i == 0 {
+                t.kind = KIND_DAC;
+                t.hw = 5;
+            } else {
+                t.kind = KIND_FM;
+                t.hw = if has_dac { (i - 1) as u8 } else { i as u8 };
+                t.transpose = data[entry + 2] as i8 as i32;
+                t.volume = data[entry + 3] as i32;
+            }
+            t.playing = true;
+            tracks.push(t);
+        }
+        for i in 0..psg_count {
+            let entry = 6 + fm_count * 4 + i * 6;
+            let ptr = read_be_i16(data, entry).ok_or("psg header truncated")?;
+            let pos = resolve(data.len(), 0, ptr).ok_or("psg data pointer out of range")?;
+            let mut t = Track::dummy();
+            t.data = data.to_vec();
+            t.voice_offset = voice_offset;
+            t.kind = KIND_PSG;
+            t.hw = i as u8;
+            t.pos = pos;
+            t.divider = divider;
+            t.transpose = data[entry + 2] as i8 as i32;
+            t.volume = data[entry + 3] as i32;
+            t.env_index = data[entry + 4];
+            t.voice_index = data[entry + 4];
+            // entry+5: detune/unused (UNVERIFIED order); stored as detune.
+            t.detune = data[entry + 5] as i8 as i32;
+            t.playing = true;
+            tracks.push(t);
+        }
+
+        if self.music_playing {
+            self.pending_silence_music = true;
+        }
+        self.music_voice_table = if voice_offset < data.len() {
+            data[voice_offset..].to_vec()
+        } else {
+            Vec::new()
+        };
+        self.music_tracks = tracks;
+        self.music_playing = true;
+        self.tempo = tempo;
+        self.tempo_counter = 0;
+        self.fading = false;
+        self.fade_level = 0;
+        Ok(())
+    }
+
+    pub fn play_sfx(&mut self, data: &[u8], priority: u8) -> Result<(), &'static str> {
+        if data.len() < 4 {
+            return Err("sfx header truncated");
+        }
+        // Priority: a playing SFX is only preempted by >= priority.
+        if self.sfx_playing && priority < self.sfx_priority {
+            return Ok(());
+        }
+        let voice_off = read_be_i16(data, 0).ok_or("sfx header truncated")?;
+        let voice_offset = resolve(data.len(), 0, voice_off).unwrap_or(data.len());
+        let divider = (data[2] as u32).max(1);
+        let count = data[3] as usize;
+        if count == 0 || count > 6 {
+            return Err("sfx channel count out of range");
+        }
+        if 4 + count * 6 > data.len() {
+            return Err("sfx channel headers truncated");
+        }
+        let mut tracks: Vec<Track> = Vec::new();
+        for i in 0..count {
+            let entry = 4 + i * 6;
+            // entry+0 is 0x80 in every ROM SFX; entry+1 is the channel.
+            let chan_id = data[entry + 1];
+            let ptr = read_be_i16(data, entry + 2).ok_or("sfx header truncated")?;
+            let pos = resolve(data.len(), 0, ptr).ok_or("sfx data pointer out of range")?;
+            let mut t = Track::dummy();
+            t.data = data.to_vec();
+            t.voice_offset = voice_offset;
+            t.is_sfx = true;
+            t.pos = pos;
+            t.divider = divider;
+            t.transpose = data[entry + 4] as i8 as i32;
+            t.volume = data[entry + 5] as i32;
+            match chan_id {
+                0 | 1 | 2 => { t.kind = KIND_FM; t.hw = chan_id; }
+                4 | 5 | 6 => { t.kind = KIND_FM; t.hw = chan_id - 1; }
+                0x80 => { t.kind = KIND_PSG; t.hw = 0; }
+                0xA0 => { t.kind = KIND_PSG; t.hw = 1; }
+                0xC0 => { t.kind = KIND_PSG; t.hw = 2; }
+                0xE0 => { t.kind = KIND_PSG; t.hw = 2; t.noise_mode = true; }
+                _ => return Err("sfx channel id out of range"),
+            }
+            t.playing = true;
+            tracks.push(t);
+        }
+        if self.sfx_playing {
+            self.pending_silence_sfx = true;
+        }
+        self.sfx_tracks = tracks;
+        self.sfx_playing = true;
+        self.sfx_priority = priority;
+        Ok(())
+    }
+
+    pub fn stop_music(&mut self) {
+        self.music_playing = false;
+        self.pending_silence_music = true;
+        self.fading = false;
+    }
+
+    pub fn stop_all(&mut self) {
+        self.stop_music();
+        self.sfx_playing = false;
+        self.pending_silence_sfx = true;
+    }
+
+    /// Set main tempo: one sequencer tick every `tempo` frames, so a
+    /// smaller value is faster. Speed-shoes handling in the game passes a
+    /// reduced tempo here and restores the song tempo afterwards. 0 is
+    /// treated as 1. A song's EA flag can also change tempo mid-stream.
+    pub fn set_tempo(&mut self, tempo: u8) {
+        self.tempo = tempo.max(1);
+        self.tempo_counter = 0;
+    }
+
+    pub fn music_playing(&self) -> bool {
+        self.music_playing
+    }
+
+    fn silence_channel(&mut self, kind: u8, hw: u8, ym: &mut Ym2612, psg: &mut Psg) {
+        match kind {
+            KIND_FM => {
+                let sel = [0u8, 1, 2, 4, 5, 6][(hw as usize).min(5)];
+                ym.write(0, 0x28, sel); // key off all operators
+            }
+            KIND_PSG => {
+                psg.write(0x90 | (hw.min(2) << 5) | 0x0F);
+                if hw == 2 {
+                    psg.write(0xFF); // noise attenuation off
+                }
+            }
+            _ => {
+                self.dac_active = false;
+                ym.write(0, 0x2A, 128);
+            }
+        }
+    }
+
+    fn overridden_set(&self) -> Vec<(u8, u8)> {
+        let mut set = Vec::new();
+        if self.sfx_playing {
+            for t in self.sfx_tracks.iter() {
+                if t.playing {
+                    set.push((t.kind, t.hw));
+                }
+            }
+        }
+        set
+    }
+
+    /// Advance the sequencer one 60 Hz frame, issuing register writes.
+    pub fn update_frame(&mut self, ym: &mut Ym2612, psg: &mut Psg) {
+        if self.pending_silence_music {
+            self.pending_silence_music = false;
+            let chans: Vec<(u8, u8)> =
+                self.music_tracks.iter().map(|t| (t.kind, t.hw)).collect();
+            for (kind, hw) in chans {
+                self.silence_channel(kind, hw, ym, psg);
+            }
+            if !self.music_playing {
+                self.music_tracks.clear();
+                self.last_overridden.clear();
+            }
+        }
+        if self.pending_silence_sfx {
+            self.pending_silence_sfx = false;
+            let chans: Vec<(u8, u8)> =
+                self.sfx_tracks.iter().map(|t| (t.kind, t.hw)).collect();
+            for (kind, hw) in chans {
+                self.silence_channel(kind, hw, ym, psg);
+            }
+            if !self.sfx_playing {
+                self.sfx_tracks.clear();
+            }
+        }
+
+        // Fade-out progression (F4 flag).
+        if self.fading && self.music_playing {
+            self.fade_counter += 1;
+            if self.fade_counter >= 4 {
+                self.fade_counter = 0;
+                self.fade_level += 1;
+                if self.fade_level >= 64 {
+                    self.stop_music();
+                    return;
+                }
+                self.apply_fade(ym, psg);
+            }
+        }
+
+        let overridden = self.overridden_set();
+
+        // Music ticks every `tempo` frames; SFX ticks every frame.
+        self.tempo_counter = self.tempo_counter.saturating_add(1);
+        let music_tick = self.tempo_counter >= self.tempo;
+        if music_tick {
+            self.tempo_counter = 0;
+            if self.music_playing {
+                for i in 0..self.music_tracks.len() {
+                    let mut t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+                    let suppressed = overridden.contains(&(t.kind, t.hw));
+                    self.tick_track(&mut t, ym, psg, suppressed);
+                    self.music_tracks[i] = t;
+                }
+                if self.music_tracks.iter().all(|t| !t.playing) && !self.music_tracks.is_empty() {
+                    self.music_playing = false;
+                }
+            }
+        }
+
+        if self.sfx_playing {
+            for i in 0..self.sfx_tracks.len() {
+                let mut t = std::mem::replace(&mut self.sfx_tracks[i], Track::dummy());
+                self.tick_track(&mut t, ym, psg, false);
+                self.sfx_tracks[i] = t;
+            }
+            if self.sfx_tracks.iter().all(|t| !t.playing) {
+                self.sfx_playing = false;
+                self.sfx_priority = 0;
+            }
+        }
+
+        // Restore music channels that were overridden last frame but no
+        // longer are (SFX ended or moved): reload voice/pan/frequency and
+        // re-key the current note.
+        let now_overridden = self.overridden_set();
+        let released: Vec<(u8, u8)> = self
+            .last_overridden
+            .iter()
+            .filter(|c| !now_overridden.contains(c))
+            .cloned()
+            .collect();
+        if self.music_playing && !released.is_empty() {
+            for i in 0..self.music_tracks.len() {
+                let mut t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+                if released.contains(&(t.kind, t.hw)) && t.playing {
+                    self.silence_channel(t.kind, t.hw, ym, psg);
+                    if t.current_note >= 0x81 {
+                        let note = t.current_note as u8;
+                        self.start_note(&mut t, ym, psg, note, false);
+                    }
+                }
+                self.music_tracks[i] = t;
+            }
+        }
+        self.last_overridden = now_overridden;
+    }
+
+    fn apply_fade(&mut self, ym: &mut Ym2612, psg: &mut Psg) {
+        let overridden = self.overridden_set();
+        for i in 0..self.music_tracks.len() {
+            let t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+            if t.playing && !overridden.contains(&(t.kind, t.hw)) {
+                match t.kind {
+                    KIND_FM => self.load_voice(&t, ym),
+                    KIND_PSG => self.write_psg_volume(&t, psg),
+                    _ => {}
+                }
+            }
+            self.music_tracks[i] = t;
+        }
+    }
+
+    fn voice_bytes(&self, t: &Track) -> [u8; 25] {
+        let idx = (t.voice_index as usize) * 25;
+        // Real SFX carry their own voice table at the header voice
+        // offset; an explicitly supplied bank still wins.
+        let table: &[u8] = if t.is_sfx && !self.sfx_voice_bank.is_empty() {
+            &self.sfx_voice_bank
+        } else {
+            &t.data[t.voice_offset.min(t.data.len())..]
+        };
+        if idx + 25 <= table.len() {
+            let mut v = [0u8; 25];
+            v.copy_from_slice(&table[idx..idx + 25]);
+            v
+        } else {
+            DEFAULT_VOICE
+        }
+    }
+
+    fn load_voice(&self, t: &Track, ym: &mut Ym2612) {
+        if t.kind != KIND_FM {
+            return;
+        }
+        let voice = self.voice_bytes(t);
+        let port = if t.hw < 3 { 0 } else { 1 };
+        let ch = t.hw % 3;
+        ym.write(port, 0xB0 + ch, voice[0]);
+        // Carrier slots (slot order op1,op3,op2,op4) per algorithm.
+        let alg = voice[0] & 0x07;
+        let carrier_ops: &[usize] = match alg {
+            0 | 1 | 2 | 3 => &[3],
+            4 => &[1, 3],
+            5 | 6 => &[1, 2, 3],
+            _ => &[0, 1, 2, 3],
+        };
+        let slot_of_op = [0usize, 2, 1, 3];
+        let vol = t.volume + if t.is_sfx { 0 } else { self.fade_level };
+        for group in 0..6usize {
+            let reg_base = 0x30 + (group as u8) * 0x10;
+            for slot in 0..4usize {
+                let mut value = voice[1 + group * 4 + slot];
+                if group == 1 {
+                    // TL group: add channel volume to carriers only.
+                    let is_carrier =
+                        carrier_ops.iter().any(|op| slot_of_op[*op] == slot);
+                    if is_carrier {
+                        let tl = ((value & 0x7F) as i32 + vol).clamp(0, 127);
+                        value = tl as u8;
+                    } else {
+                        value &= 0x7F;
+                    }
+                }
+                ym.write(port, reg_base + (slot as u8) * 4 + ch, value);
+            }
+        }
+        ym.write(port, 0xB4 + ch, t.pan);
+    }
+
+    fn note_freq(note: u8, transpose: i32) -> f64 {
+        // 0x81 = C0 (MIDI 12), chromatic.
+        let midi = 12.0 + ((note as i32 - 0x81) + transpose) as f64;
+        440.0 * (2.0f64).powf((midi - 69.0) / 12.0)
+    }
+
+    fn write_fm_freq(&self, t: &Track, ym: &mut Ym2612, note: u8) {
+        let freq = Self::note_freq(note, t.transpose);
+        // Choose block so fnum lands in [1024, 2048) where possible:
+        // freq = fnum * 2^(block-1) * 7670454/144/2^20.
+        let scale = 7_670_454.0 / 144.0 / 1_048_576.0;
+        let mut block: i32 = 0;
+        let mut fnum = freq / (0.5 * scale);
+        while fnum >= 2048.0 && block < 7 {
+            fnum /= 2.0;
+            block += 1;
+        }
+        while fnum < 1024.0 && block > 0 {
+            fnum *= 2.0;
+            block -= 1;
+        }
+        let fnum_i = ((fnum.round() as i32) + t.detune + t.mod_val).clamp(0, 2047);
+        let port = if t.hw < 3 { 0 } else { 1 };
+        let ch = t.hw % 3;
+        ym.write(port, 0xA4 + ch, ((block as u8) << 3) | (((fnum_i >> 8) as u8) & 0x07));
+        ym.write(port, 0xA0 + ch, (fnum_i & 0xFF) as u8);
+    }
+
+    fn write_psg_freq(&self, t: &Track, psg: &mut Psg, note: u8) {
+        if t.noise_mode {
+            return; // noise pitch comes from the noise register / tone 3
+        }
+        let freq = Self::note_freq(note, t.transpose);
+        let period = (3_579_545.0 / (32.0 * freq)).round() as i32;
+        let period = (period - t.detune - t.mod_val).clamp(1, 1023) as u16;
+        psg.write(0x80 | (t.hw.min(2) << 5) | ((period & 0x0F) as u8));
+        psg.write(((period >> 4) & 0x3F) as u8);
+    }
+
+    fn psg_env_offset(&self, t: &Track) -> i32 {
+        for (id, env) in self.psg_envelopes.iter() {
+            if *id == t.env_index && !env.is_empty() {
+                // Terminator 0x80 holds the previous offset
+                // (does not jump back to base); 0x81 loops.
+                let mut i = t.env_pos.min(env.len() - 1);
+                loop {
+                    let v = env[i];
+                    if v < 0x80 {
+                        return v as i32;
+                    }
+                    if i == 0 {
+                        return 0;
+                    }
+                    i -= 1;
+                }
+            }
+        }
+        0
+    }
+
+    fn write_psg_volume(&self, t: &Track, psg: &mut Psg) {
+        let fade = if t.is_sfx { 0 } else { self.fade_level / 4 };
+        let att = (t.volume + self.psg_env_offset(t) + fade).clamp(0, 15) as u8;
+        if t.noise_mode {
+            psg.write(0xF0 | att);
+        } else {
+            psg.write(0x90 | (t.hw.min(2) << 5) | att);
+        }
+    }
+
+    fn start_note(&mut self, t: &mut Track, ym: &mut Ym2612, psg: &mut Psg, note: u8, hold: bool) {
+        match t.kind {
+            KIND_FM => {
+                if !hold {
+                    self.load_voice(t, ym);
+                    let sel = [0u8, 1, 2, 4, 5, 6][(t.hw as usize).min(5)];
+                    ym.write(0, 0x28, sel); // key off before retrigger
+                }
+                self.write_fm_freq(t, ym, note);
+                if !hold {
+                    let sel = [0u8, 1, 2, 4, 5, 6][(t.hw as usize).min(5)];
+                    ym.write(0, 0x28, 0xF0 | sel); // key on all operators
+                }
+            }
+            KIND_PSG => {
+                if !hold {
+                    t.env_pos = 0;
+                }
+                self.write_psg_freq(t, psg, note);
+                self.write_psg_volume(t, psg);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_dac(&mut self, id: u8, ym: &mut Ym2612) {
+        let mut found: Option<(Vec<u8>, u32)> = None;
+        for (sid, data, rate) in self.dac_samples.iter() {
+            if *sid == id || *sid == id.wrapping_sub(0x80) {
+                if !data.is_empty() {
+                    found = Some((data.clone(), *rate));
+                }
+                break;
+            }
+        }
+        match found {
+            Some((data, rate)) => {
+                self.dac_data = data;
+                self.dac_pos = 0.0;
+                self.dac_rate = rate.max(1);
+                self.dac_active = true;
+                ym.write(1, 0xB6, 0xC0); // DAC pan both
+                ym.write(0, 0x2B, 0x80); // DAC enable
+                ym.write(0, 0x2A, self.dac_data[0]);
+            }
+            None => {
+                self.dac_active = false;
+            }
+        }
+    }
+
+    /// Feed DAC playback into the YM DAC register for `frames` output
+    /// frames at `sample_rate`. Writes the sample current at the end of
+    /// the chunk, so call in small chunks (or use render()) interleaved
+    /// with Ym2612::render_into for accurate playback.
+    pub fn render_dac(&mut self, ym: &mut Ym2612, frames: usize, sample_rate: u32) {
+        if !self.dac_active || sample_rate == 0 {
+            return;
+        }
+        self.dac_pos += (frames as f64) * (self.dac_rate as f64) / (sample_rate as f64);
+        if self.dac_pos >= self.dac_data.len() as f64 {
+            self.dac_active = false;
+            ym.write(0, 0x2A, 128);
+        } else {
+            ym.write(0, 0x2A, self.dac_data[self.dac_pos as usize]);
+        }
+    }
+
+    /// Convenience sample-accurate render: feeds DAC per sample and mixes
+    /// YM + PSG additively into the interleaved stereo buffer.
+    pub fn render(&mut self, ym: &mut Ym2612, psg: &mut Psg, buf: &mut [i32], sample_rate: u32) {
+        if !self.dac_active {
+            // Fast path: no DAC sample feeding needed, render
+            // both chips in one pass each. Identical output
+            // to the per-sample loop.
+            ym.render_into(buf, sample_rate);
+            psg.render_into(buf, sample_rate);
+            return;
+        }
+        let frames = buf.len() / 2;
+        for i in 0..frames {
+            self.render_dac(ym, 1, sample_rate);
+            ym.render_into(&mut buf[i * 2..i * 2 + 2], sample_rate);
+            psg.render_into(&mut buf[i * 2..i * 2 + 2], sample_rate);
+        }
+    }
+
+    fn stop_track(&mut self, t: &mut Track, ym: &mut Ym2612, psg: &mut Psg, suppressed: bool) {
+        t.playing = false;
+        t.current_note = -1;
+        if !suppressed {
+            self.silence_channel(t.kind, t.hw, ym, psg);
+        }
+    }
+
+    fn tick_track(&mut self, t: &mut Track, ym: &mut Ym2612, psg: &mut Psg, suppressed: bool) {
+        if !t.playing {
+            return;
+        }
+        // Note-fill (staccato) cut.
+        if t.fill_left > 0 {
+            t.fill_left -= 1;
+            if t.fill_left == 0 && !suppressed {
+                self.silence_channel(t.kind, t.hw, ym, psg);
+            }
+        }
+        // Modulation (vibrato) update.
+        if t.mod_active && t.current_note >= 0x81 {
+            if t.mod_wait > 0 {
+                t.mod_wait -= 1;
+            } else {
+                t.mod_counter += 1;
+                if t.mod_counter >= t.mod_speed.max(1) {
+                    t.mod_counter = 0;
+                    t.mod_val += t.mod_delta * t.mod_dir;
+                    if t.mod_steps > 0 {
+                        if t.mod_steps_left > 0 {
+                            t.mod_steps_left -= 1;
+                        }
+                        if t.mod_steps_left == 0 {
+                            t.mod_dir = -t.mod_dir;
+                            t.mod_steps_left = t.mod_steps * 2;
+                        }
+                    }
+                    if !suppressed {
+                        let note = t.current_note as u8;
+                        match t.kind {
+                            KIND_FM => self.write_fm_freq(t, ym, note),
+                            KIND_PSG => self.write_psg_freq(t, psg, note),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // PSG envelope advance.
+        if t.kind == KIND_PSG && t.current_note >= 0x81 && !suppressed {
+            let mut advance = false;
+            for (id, env) in self.psg_envelopes.iter() {
+                if *id == t.env_index && t.env_pos < env.len() {
+                    match env[t.env_pos] {
+                        0x80 => {}
+                        0x81 => { t.env_pos = 0; }
+                        _ => { advance = true; }
+                    }
+                }
+            }
+            if advance {
+                t.env_pos += 1;
+                self.write_psg_volume(t, psg);
+            }
+        }
+
+        if t.duration_left > 0 {
+            t.duration_left -= 1;
+            if t.duration_left > 0 {
+                return;
+            }
+        }
+
+        // Process stream until a note/rest/duration sets the next duration.
+        for _ in 0..1000 {
+            if t.pos >= t.data.len() {
+                self.stop_track(t, ym, psg, suppressed);
+                return;
+            }
+            let byte = t.data[t.pos];
+            t.pos += 1;
+            match byte {
+                0x00 => {
+                    t.duration_left = t.divider.max(1);
+                    return;
+                }
+                0x01..=0x7F => {
+                    // Lone duration: hold current state.
+                    t.saved_duration = byte as u32;
+                    t.duration_left = (byte as u32) * t.divider.max(1);
+                    return;
+                }
+                0x80..=0xDF => {
+                    // Note or rest, optionally followed by a duration byte.
+                    let mut dur = t.saved_duration;
+                    if t.pos < t.data.len() {
+                        let next = t.data[t.pos];
+                        if next >= 0x01 && next <= 0x7F {
+                            dur = next as u32;
+                            t.saved_duration = dur;
+                            t.pos += 1;
+                        }
+                    }
+                    let ticks = dur.max(1) * t.divider.max(1);
+                    t.duration_left = ticks;
+                    t.fill_left = if t.note_fill > 0 && t.note_fill < ticks {
+                        t.note_fill as i32
+                    } else {
+                        -1
+                    };
+                    if byte == 0x80 {
+                        t.current_note = -1;
+                        if !suppressed {
+                            self.silence_channel(t.kind, t.hw, ym, psg);
+                        }
+                        return;
+                    }
+                    t.current_note = byte as i32;
+                    // Reset modulation phase for the new note (setup kept).
+                    t.mod_val = 0;
+                    t.mod_counter = 0;
+                    t.mod_dir = 1;
+                    t.mod_steps_left = t.mod_steps;
+                    if t.kind == KIND_DAC {
+                        if !suppressed {
+                            self.start_dac(byte, ym);
+                        }
+                    } else if !suppressed {
+                        let hold = t.hold_next;
+                        self.start_note(t, ym, psg, byte, hold);
+                    }
+                    t.hold_next = false;
+                    return;
+                }
+                _ => {
+                    // Coordination flag 0xE0-0xFF.
+                    if !self.coord_flag(t, byte, ym, psg, suppressed) {
+                        return; // track stopped
+                    }
+                }
+            }
+        }
+        // Flag loop with no note (malformed): stop rather than spin.
+        self.stop_track(t, ym, psg, suppressed);
+    }
+
+    // Returns false if the track stopped.
+    fn coord_flag(&mut self, t: &mut Track, flag: u8, ym: &mut Ym2612, psg: &mut Psg, suppressed: bool) -> bool {
+        // Parameter readers (bounds-checked).
+        let param = |t: &mut Track| -> Option<u8> {
+            if t.pos < t.data.len() {
+                let v = t.data[t.pos];
+                t.pos += 1;
+                Some(v)
+            } else {
+                None
+            }
+        };
+        match flag {
+            0xE0 => {
+                // Pan / AMS / FMS.
+                match param(t) {
+                    Some(v) => {
+                        t.pan = v;
+                        if t.kind == KIND_FM && !suppressed {
+                            let port = if t.hw < 3 { 0 } else { 1 };
+                            ym.write(port, 0xB4 + (t.hw % 3), v);
+                        }
+                    }
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                }
+            }
+            0xE1 => match param(t) {
+                Some(v) => t.detune = v as i8 as i32,
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xE2 => match param(t) {
+                // Communication byte (game-visible in the original).
+                Some(v) => self.comm = v,
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xE3 | 0xF9 => {
+                // Return from call. (E3 in Sonic 1; F9 in later drivers --
+                // both accepted. UNVERIFIED which Sonic 1 uses.)
+                match t.stack.pop() {
+                    Some(pos) => t.pos = pos,
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                }
+            }
+            0xE4 => {
+                // Pan animation in some SMPS variants: 1 param if zero,
+                // else 5. Skipped here. UNVERIFIED for Sonic 1.
+                match param(t) {
+                    Some(0) => {}
+                    Some(_) => {
+                        for _ in 0..4 {
+                            if param(t).is_none() {
+                                self.stop_track(t, ym, psg, suppressed);
+                                return false;
+                            }
+                        }
+                    }
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                }
+            }
+            0xE5 | 0xEB => match param(t) {
+                Some(v) => t.divider = (v as u32).max(1),
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xE6 | 0xEC => match param(t) {
+                // Volume change: signed delta added to attenuation.
+                // UNVERIFIED: sign convention in Sonic 1.
+                Some(v) => {
+                    t.volume = (t.volume + (v as i8 as i32)).clamp(-32, 127);
+                    if !suppressed {
+                        match t.kind {
+                            KIND_FM => self.load_voice(t, ym),
+                            KIND_PSG => self.write_psg_volume(t, psg),
+                            _ => {}
+                        }
+                    }
+                }
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xE7 => {
+                t.hold_next = true; // tie: next note does not attack
+            }
+            0xE8 => match param(t) {
+                Some(v) => t.note_fill = v as u32,
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xE9 => match param(t) {
+                Some(v) => t.transpose += v as i8 as i32,
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xEA => match param(t) {
+                Some(v) => {
+                    if !t.is_sfx {
+                        self.tempo = v.max(1);
+                    }
+                }
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xED => {
+                t.mod_active = false; // modulation off (UNVERIFIED)
+            }
+            0xEE | 0xF2 => {
+                self.stop_track(t, ym, psg, suppressed);
+                return false;
+            }
+            0xEF => match param(t) {
+                Some(v) => {
+                    t.voice_index = v;
+                    t.env_index = v;
+                    if t.kind == KIND_FM && !suppressed {
+                        self.load_voice(t, ym);
+                    }
+                }
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xF0 => {
+                // Modulation setup: wait, speed, delta, steps.
+                let mut p = [0u8; 4];
+                for i in 0..4 {
+                    match param(t) {
+                        Some(v) => p[i] = v,
+                        None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                    }
+                }
+                t.mod_wait = p[0] as u32;
+                t.mod_speed = (p[1] as u32).max(1);
+                t.mod_delta = p[2] as i8 as i32;
+                t.mod_steps = p[3] as u32;
+                t.mod_steps_left = t.mod_steps;
+                t.mod_val = 0;
+                t.mod_counter = 0;
+                t.mod_dir = 1;
+                t.mod_active = true;
+            }
+            0xF1 => {
+                t.mod_active = true; // modulation on (UNVERIFIED)
+            }
+            0xF3 => match param(t) {
+                // PSG noise mode: low 3 bits = white/rate select.
+                Some(v) => {
+                    if t.kind == KIND_PSG {
+                        t.noise_mode = true;
+                        t.hw = 2;
+                        if !suppressed {
+                            psg.write(0xE0 | (v & 0x07));
+                            self.write_psg_volume(t, psg);
+                        }
+                    }
+                }
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xF4 => {
+                // Fade out (UNVERIFIED flag assignment for Sonic 1).
+                if !t.is_sfx {
+                    self.fading = true;
+                    self.fade_counter = 0;
+                }
+            }
+            0xF5 => match param(t) {
+                Some(v) => {
+                    t.env_index = v;
+                    t.env_pos = 0;
+                }
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xF6 | 0xF8 => {
+                // Jump / call: signed word relative to after the flag.
+                let off = match read_be_i16(&t.data, t.pos) {
+                    Some(v) => v,
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                };
+                t.pos += 2;
+                let target = match resolve(t.data.len(), t.pos, off) {
+                    Some(v) => v,
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                };
+                if flag == 0xF8 {
+                    if t.stack.len() >= 16 {
+                        self.stop_track(t, ym, psg, suppressed);
+                        return false;
+                    }
+                    t.stack.push(t.pos);
+                }
+                t.pos = target;
+            }
+            0xF7 => {
+                // Loop: counter index, repeat count, signed offset word.
+                let idx = match param(t) {
+                    Some(v) => (v as usize) & 7,
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                };
+                let count = match param(t) {
+                    Some(v) => v,
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                };
+                let off = match read_be_i16(&t.data, t.pos) {
+                    Some(v) => v,
+                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                };
+                t.pos += 2;
+                if t.loop_counters[idx] == 0 {
+                    t.loop_counters[idx] = count.max(1);
+                }
+                t.loop_counters[idx] -= 1;
+                if t.loop_counters[idx] > 0 {
+                    match resolve(t.data.len(), t.pos, off) {
+                        Some(target) => t.pos = target,
+                        None => { self.stop_track(t, ym, psg, suppressed); return false; }
+                    }
+                }
+            }
+            _ => {
+                // Unknown flag (incl. FA-FF): stop this track, never panic.
+                self.stop_track(t, ym, psg, suppressed);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Hand-built synthetic song in the documented Sonic 1 SMPS format:
+    //   header: voice ptr, FM count 1, PSG count 1, divider 1, tempo 1
+    //   FM entry (4 bytes), PSG entry (6 bytes)
+    //   FM stream: EF 00 (voice 0), A4 note 30 ticks, A5 note 30, F6 loop
+    //   PSG stream: A4 30, A5 30, F6 loop
+    //   voice table: one 25-byte voice (algorithm 7, op4 sine carrier)
+    // Note bytes: 0x81 = C0, so A4 = 0x81+57 = 0xBA, A5 = 0xC6.
+    fn synthetic_song() -> Vec<u8> {
+        let header_len = 6 + 4 + 6;
+        let fm_data: [u8; 8] = [0xEF, 0x00, 0xBA, 30, 0xC6, 30, 0xF6, 0x00];
+        // F6 needs a 2-byte offset; build streams as Vec instead.
+        let mut fm: Vec<u8> = vec![0xEF, 0x00, 0xBA, 30, 0xC6, 30, 0xF6, 0, 0];
+        let fm_start = header_len;
+        let after_f6 = fm_start + fm.len();
+        let off = (fm_start as i32 - after_f6 as i32) as i16;
+        fm[7] = (off >> 8) as u8;
+        fm[8] = (off & 0xFF) as u8;
+        let _ = fm_data;
+
+        let psg_start = fm_start + fm.len();
+        let mut psg_stream: Vec<u8> = vec![0xBA, 30, 0xC6, 30, 0xF6, 0, 0];
+        let after = psg_start + psg_stream.len();
+        let off2 = (psg_start as i32 - after as i32) as i16;
+        psg_stream[5] = (off2 >> 8) as u8;
+        psg_stream[6] = (off2 & 0xFF) as u8;
+
+        let voice_start = psg_start + psg_stream.len();
+        let mut song: Vec<u8> = Vec::new();
+        song.extend_from_slice(&(voice_start as u16).to_be_bytes()); // voice ptr
+        song.push(1); // FM+DAC count
+        song.push(1); // PSG count
+        song.push(1); // tempo divider
+        song.push(1); // main tempo (tick every frame)
+        // FM entry: ptr, transpose 0, volume 0
+        song.extend_from_slice(&(fm_start as u16).to_be_bytes());
+        song.push(0);
+        song.push(0);
+        // PSG entry: ptr, transpose 0, volume 2, envelope 0, detune 0
+        song.extend_from_slice(&(psg_start as u16).to_be_bytes());
+        song.push(0);
+        song.push(2);
+        song.push(0);
+        song.push(0);
+        song.extend_from_slice(&fm);
+        song.extend_from_slice(&psg_stream);
+        song.extend_from_slice(&DEFAULT_VOICE);
+        song
+    }
+
+    fn run_frames(smps: &mut Smps, ym: &mut Ym2612, psg: &mut Psg, frames: usize) -> Vec<i32> {
+        // 800 samples per 60 Hz frame at 48 kHz.
+        let mut out = Vec::new();
+        for _ in 0..frames {
+            smps.update_frame(ym, psg);
+            let mut buf = vec![0i32; 800 * 2];
+            smps.render(ym, psg, &mut buf, 48000);
+            out.extend_from_slice(&buf);
+        }
+        out
+    }
+
+    fn peak(buf: &[i32]) -> i32 {
+        buf.iter().map(|v| v.abs()).max().unwrap_or(0)
+    }
+
+    fn zero_crossing_freq(buf: &[i32], sample_rate: u32) -> f64 {
+        // Hysteresis thresholds avoid extra crossings from the PSG square
+        // wave riding on the FM sine.
+        let mut crossings = 0usize;
+        let mut armed = false;
+        let frames = buf.len() / 2;
+        for i in 0..frames {
+            let v = buf[i * 2];
+            if v < -1000 {
+                armed = true;
+            } else if armed && v > 1000 {
+                crossings += 1;
+                armed = false;
+            }
+        }
+        (crossings as f64) * (sample_rate as f64) / (frames as f64)
+    }
+
+    #[test]
+    fn synthetic_song_plays_notes_and_loops() {
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&synthetic_song()).unwrap();
+        assert!(smps.music_playing());
+
+        // Frames 0-29: A4 (440 Hz). Measure frames 5-25.
+        let first = run_frames(&mut smps, &mut ym, &mut psg, 30);
+        let seg = &first[5 * 800 * 2..25 * 800 * 2];
+        assert!(peak(seg) > 1000, "song silent, peak {}", peak(seg));
+        let f1 = zero_crossing_freq(seg, 48000);
+        assert!((f1 - 440.0).abs() / 440.0 < 0.05, "first note freq {}", f1);
+
+        // Frames 30-59: A5 (880 Hz).
+        let second = run_frames(&mut smps, &mut ym, &mut psg, 30);
+        let seg2 = &second[5 * 800 * 2..25 * 800 * 2];
+        let f2 = zero_crossing_freq(seg2, 48000);
+        assert!((f2 - 880.0).abs() / 880.0 < 0.05, "second note freq {}", f2);
+
+        // Loop jump: still playing and non-silent well past the loop point.
+        let later = run_frames(&mut smps, &mut ym, &mut psg, 90);
+        assert!(smps.music_playing());
+        assert!(peak(&later[later.len() - 800 * 2 * 10..]) > 1000, "loop went silent");
+    }
+
+    #[test]
+    fn stop_music_silences_after_release() {
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&synthetic_song()).unwrap();
+        let _ = run_frames(&mut smps, &mut ym, &mut psg, 20);
+        smps.stop_music();
+        assert!(!smps.music_playing());
+        // update_frame applies the pending silence; render 2 s of release.
+        let tail = run_frames(&mut smps, &mut ym, &mut psg, 120);
+        let last = &tail[tail.len() - 800 * 2 * 10..];
+        assert!(peak(last) < 100, "not silent after stop+release: {}", peak(last));
+    }
+
+    #[test]
+    fn sfx_overrides_and_music_resumes() {
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&synthetic_song()).unwrap();
+        let _ = run_frames(&mut smps, &mut ym, &mut psg, 10);
+
+        // SFX (real header format): voice ptr, divider 1, one
+        // channel (FM1 id 0), entry 6 bytes, stream: EF 00,
+        // A5 for 10 ticks, F2 stop. Voice table after stream:
+        // reuse the synthetic song voice via a zero voice offset
+        // pointing at the stream is wrong, so append a voice.
+        let stream_start = 4 + 6;
+        let voice_start = stream_start + 5;
+        let mut sfx: Vec<u8> = Vec::new();
+        sfx.extend_from_slice(&(voice_start as u16).to_be_bytes());
+        sfx.push(1); // divider
+        sfx.push(1); // channel count
+        sfx.push(0x80);
+        sfx.push(0); // channel id FM1
+        sfx.extend_from_slice(&(stream_start as u16).to_be_bytes());
+        sfx.push(0); // transpose
+        sfx.push(0); // volume
+        sfx.extend_from_slice(&[0xEF, 0x00, 0xC6, 10, 0xF2]);
+        sfx.extend_from_slice(&DEFAULT_VOICE);
+        smps.play_sfx(&sfx, 10).unwrap();
+
+        let during = run_frames(&mut smps, &mut ym, &mut psg, 8);
+        assert!(peak(&during) > 1000, "sfx silent");
+        // SFX ends after 10 ticks; music channel is restored and resumes.
+        let after = run_frames(&mut smps, &mut ym, &mut psg, 60);
+        assert!(smps.music_playing());
+        assert!(peak(&after[after.len() - 800 * 2 * 20..]) > 1000,
+            "music did not resume after sfx");
+    }
+
+    #[test]
+    fn dac_track_plays_supplied_sample() {
+        // Header FM+DAC count 6: DAC entry + 5 FM entries (all stop).
+        let header_len = 6 + 6 * 4;
+        let dac_start = header_len;
+        let stop_start = dac_start + 4; // DAC stream: 0x81, 60, F2, pad
+        let mut song: Vec<u8> = Vec::new();
+        song.extend_from_slice(&(stop_start as u16).to_be_bytes()); // voice ptr (unused)
+        song.push(6);
+        song.push(0);
+        song.push(1);
+        song.push(1);
+        song.extend_from_slice(&(dac_start as u16).to_be_bytes());
+        song.push(0);
+        song.push(0);
+        for _ in 0..5 {
+            song.extend_from_slice(&(stop_start as u16).to_be_bytes());
+            song.push(0);
+            song.push(1);
+        }
+        song.extend_from_slice(&[0x81, 60, 0xF2, 0x00]); // DAC stream
+        song.push(0xF2); // FM stop stream
+
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.set_dac_sample(0x81, vec![255u8; 22050]);
+        smps.play_music(&song).unwrap();
+        let out = run_frames(&mut smps, &mut ym, &mut psg, 10);
+        assert!(peak(&out) > 4000, "dac sample not audible: {}", peak(&out));
+    }
+
+    #[test]
+    fn garbage_data_does_not_panic() {
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        assert!(smps.play_music(&[]).is_err());
+        assert!(smps.play_music(&[0xFF, 0xFF, 0xFF]).is_err());
+        assert!(smps.play_sfx(&[], 1).is_err());
+        // Deterministic pseudo-random garbage of many shapes.
+        let mut state: u32 = 0x12345678;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        for len in [6usize, 16, 64, 256, 1024] {
+            for _ in 0..20 {
+                let data: Vec<u8> = (0..len).map(|_| next()).collect();
+                let _ = smps.play_music(&data);
+                let _ = smps.play_sfx(&data, 5);
+                for _ in 0..30 {
+                    smps.update_frame(&mut ym, &mut psg);
+                    let mut buf = vec![0i32; 160];
+                    smps.render(&mut ym, &mut psg, &mut buf, 48000);
+                }
+                smps.stop_all();
+                smps.update_frame(&mut ym, &mut psg);
+            }
+        }
+    }
+
+    #[test]
+    fn tempo_and_priority() {
+        let mut smps = Smps::new();
+        smps.set_tempo(0); // treated as 1, must not divide by zero
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&synthetic_song()).unwrap();
+        smps.set_tempo(2);
+        let out = run_frames(&mut smps, &mut ym, &mut psg, 30);
+        assert!(peak(&out) > 1000);
+        // Lower-priority SFX does not preempt a playing higher one.
+        // Real SFX header format (see sfx_overrides test).
+        let stream_start = 4 + 6;
+        let voice_start = stream_start + 5;
+        let mut sfx: Vec<u8> = Vec::new();
+        sfx.extend_from_slice(&(voice_start as u16).to_be_bytes());
+        sfx.push(1);
+        sfx.push(1);
+        sfx.push(0x80);
+        sfx.push(0);
+        sfx.extend_from_slice(&(stream_start as u16).to_be_bytes());
+        sfx.extend_from_slice(&[0, 0, 0xEF, 0x00, 0xC6, 60, 0xF2]);
+        sfx.extend_from_slice(&DEFAULT_VOICE);
+        smps.play_sfx(&sfx, 20).unwrap();
+        smps.play_sfx(&sfx, 1).unwrap(); // ignored, no error
+        let out2 = run_frames(&mut smps, &mut ym, &mut psg, 10);
+        assert!(peak(&out2) > 1000);
+    }
+}
+
+// --- dev-tools Clone impls (Task B planner) ---
+// Manual impls (no derive in the guest), cfg-gated:
+// the shipped guest build never enables dev-tools,
+// so these do not exist in the package. They let the
+// dev harness clone engine state for lookahead search.
+#[cfg(feature = "dev-tools")]
+impl Clone for Track {
+    fn clone(&self) -> Track {
+        Track {
+            data: self.data.clone(),
+            voice_offset: self.voice_offset.clone(),
+            is_sfx: self.is_sfx.clone(),
+            kind: self.kind.clone(),
+            hw: self.hw.clone(),
+            pos: self.pos.clone(),
+            transpose: self.transpose.clone(),
+            volume: self.volume.clone(),
+            divider: self.divider.clone(),
+            duration_left: self.duration_left.clone(),
+            saved_duration: self.saved_duration.clone(),
+            note_fill: self.note_fill.clone(),
+            fill_left: self.fill_left.clone(),
+            hold_next: self.hold_next.clone(),
+            playing: self.playing.clone(),
+            pan: self.pan.clone(),
+            voice_index: self.voice_index.clone(),
+            detune: self.detune.clone(),
+            mod_wait: self.mod_wait.clone(),
+            mod_speed: self.mod_speed.clone(),
+            mod_delta: self.mod_delta.clone(),
+            mod_steps: self.mod_steps.clone(),
+            mod_counter: self.mod_counter.clone(),
+            mod_val: self.mod_val.clone(),
+            mod_dir: self.mod_dir.clone(),
+            mod_steps_left: self.mod_steps_left.clone(),
+            mod_active: self.mod_active.clone(),
+            loop_counters: self.loop_counters.clone(),
+            stack: self.stack.clone(),
+            current_note: self.current_note.clone(),
+            env_index: self.env_index.clone(),
+            env_pos: self.env_pos.clone(),
+            noise_mode: self.noise_mode.clone(),
+        }
+    }
+}
+#[cfg(feature = "dev-tools")]
+impl Clone for Smps {
+    fn clone(&self) -> Smps {
+        Smps {
+            music_tracks: self.music_tracks.clone(),
+            sfx_tracks: self.sfx_tracks.clone(),
+            music_playing: self.music_playing.clone(),
+            sfx_playing: self.sfx_playing.clone(),
+            sfx_priority: self.sfx_priority.clone(),
+            tempo: self.tempo.clone(),
+            tempo_counter: self.tempo_counter.clone(),
+            pending_silence_music: self.pending_silence_music.clone(),
+            pending_silence_sfx: self.pending_silence_sfx.clone(),
+            last_overridden: self.last_overridden.clone(),
+            music_voice_table: self.music_voice_table.clone(),
+            sfx_voice_bank: self.sfx_voice_bank.clone(),
+            psg_envelopes: self.psg_envelopes.clone(),
+            dac_samples: self.dac_samples.clone(),
+            dac_data: self.dac_data.clone(),
+            dac_pos: self.dac_pos.clone(),
+            dac_rate: self.dac_rate.clone(),
+            dac_active: self.dac_active.clone(),
+            fading: self.fading.clone(),
+            fade_level: self.fade_level.clone(),
+            fade_counter: self.fade_counter.clone(),
+            comm: self.comm.clone(),
+        }
+    }
+}

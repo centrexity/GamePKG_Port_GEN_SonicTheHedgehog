@@ -1,5 +1,13 @@
-# Recipe staging directory
+# GEN - Sonic the Hedgehog — package recipe
 
-Reserved for future GamePKG package work. This is intentionally not a valid package recipe: no manifest, source, game artwork, or release URL is present.
+GamePKG native-services recipe for the Sonic the Hedgehog
+(Genesis, 1991) port: `manifest.toml` (package ID
+`com.gamepkg.sonic-the-hedgehog`, ROM entry
+`sonic1_usa_europe`) and `source/`, the dependency-free Rust
+guest plus the `sonic-dev` development harness.
 
-Only add a signed catalog entry after a legitimate, dependency-free, service-mediated native package has been built and verified.
+Development status: not complete, no signed package, no
+catalog entry. See the repository root `README.md` and
+`PLAN.md` for the verified state and remaining blockers.
+No original game data is included; the player supplies
+their own REV00 ROM, read at runtime through the ROM grant.

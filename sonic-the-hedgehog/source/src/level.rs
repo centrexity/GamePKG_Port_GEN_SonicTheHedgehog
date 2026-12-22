@@ -1,0 +1,1354 @@
+// Level engine for a Sonic the Hedgehog 1 (Genesis) native Rust port.
+//
+// Original reimplementation of the documented data formats and behaviour
+// (Sonic Retro wiki / community disassembly documentation). No game data or
+// assets are embedded here; the only level constructed in code is the
+// synthetic demo at the bottom, built from invented blocks.
+//
+// Format summary (verified against Sonic Retro forum / wiki documentation
+// and the Sonic Physics Guide summaries):
+//
+// * A level is a grid of 256x256 px "chunks". Each chunk is a 16x16 grid of
+//   16x16 px "blocks". Each block is a 2x2 grid of 8x8 px VDP tile words.
+// * A chunk entry is a big-endian u16:
+//       bit 15    : unused in Sonic 1 (see chunk_entry_priority note)
+//       bit 14    : left/right/bottom ("LRB") solidity
+//       bit 13    : top solidity
+//       bit 12    : vertical flip (Y)
+//       bit 11    : horizontal flip (X)
+//       bit 10    : unused
+//       bits 9..0 : block index (0..=0x3FF)
+//   Solidity states are therefore: 00 none, 01 top only, 10 LRB only,
+//   11 all solid. Flips mirror both the rendered tiles and the collision
+//   heightmap.
+// * A block mapping is 4 big-endian u16 VDP tile words (8 bytes), in
+//   top-left, top-right, bottom-left, bottom-right order.
+//   UNVERIFIED: quadrant order is the standard VDP/block convention; it was
+//   not re-confirmed against a ROM dump for this file.
+// * Collision is NOT stored in the block mapping. Each zone has a separate
+//   table mapping block index -> collision index. Binding correction
+//   (2026-12-21, from the supplied REV00 ROM): index 0 is the empty
+//   shape and index 0xFF is a full block, not "no collision"; solid
+//   chunk entries overwhelmingly reference 0xFF or a nonzero shape.
+//   parse_blocks therefore leaves collision_index = 0xFF; the caller fills
+//   it from the zone table. A collision entry is 16 signed height bytes
+//   (one per pixel column) plus one angle byte (256 = full circle,
+//   0x00 flat floor, 0x40 right wall, 0x80 ceiling, 0xC0 left wall).
+//   Positive height h: solid occupies the bottom h rows of the column.
+//   Negative height -h: solid occupies the top h rows (ceiling shapes).
+// * Sonic 1 has ONE collision path. Unlike Sonic 2/3K there are no
+//   primary/secondary solidity bit pairs (those are bits 12/13 and 14/15
+//   in the later games); loops in Sonic 1 work by swapping which chunk is
+//   solid via a loop flag on the layout chunk id (high bit set) plus a
+//   per-zone table of loop chunk ids. The `layer` parameters below are
+//   accepted for API compatibility with a dual-path engine and currently
+//   select the same (only) Sonic 1 solidity bits. Loop chunk swapping is
+//   the caller's job: chunk_at returns the raw layout byte so the caller
+//   can see the high-bit loop flag; entry_at masks it off.
+// * Layout data: two header bytes (width-1, height-1, in chunks), then
+//   width*height foreground chunk-id bytes row-major, then the same for
+//   the background. Chunk id 0 = empty; id N (1..=0x7F) = chunks[N-1];
+//   the high bit is the loop flag described above.
+//   UNVERIFIED: the minus-one header and FG-then-BG packing are documented
+//   for the Sonic 1 layout engine as inherited by the Sonic 2 prototype;
+//   stock Sonic 1 stores foreground and background layouts as separate
+//   uncompressed files, so a caller loading real data may need to splice
+//   two files into this shape. parse_layout also accepts FG-only data
+//   (background zero-filled) for that reason.
+//
+// Sensor model: floor_dist / ceil_dist / wall_dist_* mirror the original
+// ground/ceiling/push sensors. They examine the block containing the point
+// plus one block in the search direction (and one behind, so an embedded
+// sensor reports a negative distance), i.e. a search window of roughly
+// -32..=+32 px. 0x7FFF means "no surface in window". Floor sensors require
+// the top-solid bit; ceiling and wall sensors require the LRB bit, which
+// is what makes top-solid platforms one-way.
+
+pub const CHUNK_PX: i32 = 256;
+pub const BLOCK_PX: i32 = 16;
+pub const NO_SURFACE: i32 = 0x7FFF;
+pub const NO_COLLISION: u8 = 0xFF;
+
+// ---------------------------------------------------------------- blocks
+
+/// One 16x16 block: four 8x8 tile words (VDP tilemap entry format) plus
+/// the collision index assigned from the zone collision table.
+pub struct Block {
+    pub tiles: [u16; 4],
+    pub collision_index: u8,
+}
+
+impl Clone for Block {
+    fn clone(&self) -> Block {
+        Block { tiles: self.tiles, collision_index: self.collision_index }
+    }
+}
+
+/// Parse block mappings: 8 bytes per block, four big-endian u16 tile words.
+/// collision_index is left as NO_COLLISION (0xFF); fill it from the zone
+/// collision table afterwards.
+pub fn parse_blocks(data: &[u8]) -> Result<Vec<Block>, &'static str> {
+    if data.len() % 8 != 0 {
+        return Err("block data length is not a multiple of 8");
+    }
+    let mut blocks = Vec::with_capacity(data.len() / 8);
+    let mut i = 0;
+    while i < data.len() {
+        let mut tiles = [0u16; 4];
+        for t in 0..4 {
+            tiles[t] = ((data[i + t * 2] as u16) << 8) | data[i + t * 2 + 1] as u16;
+        }
+        blocks.push(Block { tiles, collision_index: NO_COLLISION });
+        i += 8;
+    }
+    Ok(blocks)
+}
+
+// ---------------------------------------------------------------- chunks
+
+/// A 256x256 chunk: a 16x16 grid of block entries, row-major.
+pub struct Chunk {
+    pub entries: [u16; 256],
+}
+
+impl Clone for Chunk {
+    fn clone(&self) -> Chunk {
+        Chunk { entries: self.entries }
+    }
+}
+
+/// Parse chunk mappings: 512 bytes per chunk, 256 big-endian u16 entries.
+pub fn parse_chunks(data: &[u8]) -> Result<Vec<Chunk>, &'static str> {
+    if data.len() % 512 != 0 {
+        return Err("chunk data length is not a multiple of 512");
+    }
+    let mut chunks = Vec::with_capacity(data.len() / 512);
+    let mut i = 0;
+    while i < data.len() {
+        let mut entries = [0u16; 256];
+        for e in 0..256 {
+            entries[e] = ((data[i + e * 2] as u16) << 8) | data[i + e * 2 + 1] as u16;
+        }
+        chunks.push(Chunk { entries });
+        i += 512;
+    }
+    Ok(chunks)
+}
+
+pub fn chunk_entry_block(entry: u16) -> u16 {
+    entry & 0x03FF
+}
+
+/// Top solidity (bit 13): floor sensors land on this block.
+pub fn chunk_entry_solid_top(entry: u16) -> bool {
+    entry & 0x2000 != 0
+}
+
+/// Left/right/bottom solidity (bit 14): wall and ceiling sensors hit it.
+pub fn chunk_entry_solid_sides(entry: u16) -> bool {
+    entry & 0x4000 != 0
+}
+
+pub fn chunk_entry_flip_x(entry: u16) -> bool {
+    entry & 0x0800 != 0
+}
+
+pub fn chunk_entry_flip_y(entry: u16) -> bool {
+    entry & 0x1000 != 0
+}
+
+/// Bit 15. In Sonic 1 chunk entries this bit is unused; sprite priority is
+/// a per-tile property (bit 15 of each VDP tile word in the block). It is
+/// exposed here, and tile_word_at ORs it into the tile priority bit, so a
+/// caller that stores priority in the entry (Sonic 2 style) still renders
+/// sensibly. UNVERIFIED for stock Sonic 1 data, where it should be zero.
+pub fn chunk_entry_priority(entry: u16) -> bool {
+    entry & 0x8000 != 0
+}
+
+/// Build a chunk entry from parts (helper for synthetic data / editors).
+pub fn make_chunk_entry(block: u16, solid_top: bool, solid_sides: bool, flip_x: bool, flip_y: bool) -> u16 {
+    let mut e = block & 0x03FF;
+    if flip_x { e |= 0x0800; }
+    if flip_y { e |= 0x1000; }
+    if solid_top { e |= 0x2000; }
+    if solid_sides { e |= 0x4000; }
+    e
+}
+
+// ------------------------------------------------------------- collision
+
+/// Collision heightmaps and angles, indexed by collision index.
+pub struct Collision {
+    pub heights: Vec<[i8; 16]>,
+    pub angles: Vec<u8>,
+}
+
+impl Clone for Collision {
+    fn clone(&self) -> Collision {
+        Collision { heights: self.heights.clone(), angles: self.angles.clone() }
+    }
+}
+
+/// Parse the collision arrays: heights_data is 16 signed bytes per entry,
+/// angles_data is one angle byte per entry (extra angle bytes, as in the
+/// original 256-entry angle table, are kept).
+pub fn parse_collision(heights_data: &[u8], angles_data: &[u8]) -> Result<Collision, &'static str> {
+    if heights_data.len() % 16 != 0 {
+        return Err("collision heights length is not a multiple of 16");
+    }
+    let count = heights_data.len() / 16;
+    if angles_data.len() < count {
+        return Err("collision angles shorter than heights");
+    }
+    let mut heights = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut h = [0i8; 16];
+        for c in 0..16 {
+            h[c] = heights_data[i * 16 + c] as i8;
+        }
+        heights.push(h);
+    }
+    Ok(Collision { heights, angles: angles_data.to_vec() })
+}
+
+// ---------------------------------------------------------------- layout
+
+/// Byte grid of chunk ids (0 = empty), width/height in chunks.
+pub struct Layout {
+    pub width: usize,
+    pub height: usize,
+    pub fg: Vec<u8>,
+    /// Background grid; real ROM layouts store FG and BG separately and
+    /// their dimensions usually differ (e.g. GHZ1 FG 48x5, BG 32x1).
+    /// chunk_at wraps BG coordinates within these dimensions, matching
+    /// the original repeating background.
+    pub bg_width: usize,
+    pub bg_height: usize,
+    pub bg: Vec<u8>,
+}
+
+impl Clone for Layout {
+    fn clone(&self) -> Layout {
+        Layout {
+            width: self.width,
+            height: self.height,
+            fg: self.fg.clone(),
+            bg_width: self.bg_width,
+            bg_height: self.bg_height,
+            bg: self.bg.clone(),
+        }
+    }
+}
+
+/// Parse a layout: [width-1, height-1, fg bytes..., bg bytes...].
+/// FG-only data is accepted with a zero-filled background; a partial
+/// background is an error.
+pub fn parse_layout(data: &[u8]) -> Result<Layout, &'static str> {
+    if data.len() < 2 {
+        return Err("layout data shorter than 2-byte header");
+    }
+    let width = data[0] as usize + 1;
+    let height = data[1] as usize + 1;
+    let cells = width * height;
+    if data.len() < 2 + cells {
+        return Err("layout foreground truncated");
+    }
+    let fg = data[2..2 + cells].to_vec();
+    let rest = data.len() - (2 + cells);
+    let bg = if rest == 0 {
+        vec![0u8; cells]
+    } else if rest >= cells {
+        data[2 + cells..2 + 2 * cells].to_vec()
+    } else {
+        return Err("layout background truncated");
+    };
+    Ok(Layout { width, height, fg, bg_width: width, bg_height: height, bg })
+}
+
+// ----------------------------------------------------------------- level
+
+pub struct Level {
+    pub blocks: Vec<Block>,
+    pub chunks: Vec<Chunk>,
+    pub collision: Collision,
+    pub layout: Layout,
+    /// Camera bounds in pixels. boundary_right/bottom are the maximum
+    /// camera x/y (level size minus the 320x224 screen), matching how the
+    /// original LevelSizeArray right/bottom values are used as camera
+    /// limits. Dynamic boundary changes (boss locks, rising bottom) are
+    /// the caller's job: overwrite these fields.
+    pub boundary_left: i32,
+    pub boundary_right: i32,
+    pub boundary_top: i32,
+    pub boundary_bottom: i32,
+    pub water_level: i32,
+    pub has_water: bool,
+    /// Loop-chunk variant state per FG cell (true = swapped
+    /// to chunk id+1 crossover variant). See loop_swap.
+    pub loop_swapped: Vec<bool>,
+}
+
+impl Level {
+    pub fn new(blocks: Vec<Block>, chunks: Vec<Chunk>, collision: Collision, layout: Layout) -> Level {
+        let cells = layout.fg.len();
+        let w = layout.width as i32 * CHUNK_PX;
+        let h = layout.height as i32 * CHUNK_PX;
+        Level {
+            blocks,
+            chunks,
+            collision,
+            layout,
+            boundary_left: 0,
+            boundary_right: if w > 320 { w - 320 } else { 0 },
+            boundary_top: 0,
+            boundary_bottom: if h > 224 { h - 224 } else { 0 },
+            water_level: 0,
+            has_water: false,
+            loop_swapped: vec![false; cells],
+        }
+    }
+
+    pub fn width_px(&self) -> i32 {
+        self.layout.width as i32 * CHUNK_PX
+    }
+
+    pub fn height_px(&self) -> i32 {
+        self.layout.height as i32 * CHUNK_PX
+    }
+
+    /// Raw layout chunk id at a pixel (0 = empty / out of bounds). The
+    /// high bit is the Sonic 1 loop flag and is preserved here.
+    pub fn chunk_at(&self, x_px: i32, y_px: i32, bg: bool) -> u8 {
+        if bg {
+            // BG layout wraps in both directions (title /
+            // GHZ water band scrolls to negative world x
+            // at the bottom-left; capture shows the
+            // sparkle pattern continuing, not blank).
+            if self.layout.bg_width == 0 || self.layout.bg_height == 0 {
+                return 0;
+            }
+            let cx = (x_px.div_euclid(CHUNK_PX).max(0) as usize)
+                % self.layout.bg_width;
+            let cy = (y_px.div_euclid(CHUNK_PX).max(0) as usize)
+                % self.layout.bg_height;
+            match self.layout.bg.get(cy * self.layout.bg_width + cx) {
+                Some(&id) => id,
+                None => 0,
+            }
+        } else {
+            if x_px < 0 || y_px < 0 {
+                return 0;
+            }
+            let cx = (x_px / CHUNK_PX) as usize;
+            let cy = (y_px / CHUNK_PX) as usize;
+            if cx >= self.layout.width || cy >= self.layout.height {
+                return 0;
+            }
+            match self.layout.fg.get(cy * self.layout.width + cx) {
+                Some(&id) => id,
+                None => 0,
+            }
+        }
+    }
+
+    /// Sonic 1 loop chunk swapping: FG layout cells with
+    /// the high bit set are loop chunks (ROM layouts: GHZ
+    /// id $35, SLZ $2A/$34); the alternate crossover
+    /// variant is chunk id+1. While the player is on the
+    /// bottom crossover the cell swaps to the variant
+    /// for the traversal direction, so the player can
+    /// run the full loop
+    /// instead of falling through the crossover. The
+    /// engine calls this each frame with the player
+    /// position/angle; rendering and collision both read
+    /// through entry_at_plane, matching the original's
+    /// layout-byte swap.
+    pub fn loop_swap(&mut self, px: i32, py: i32, angle: u8, gsp: i32) {
+        if px < 0 || py < 0 {
+            return;
+        }
+        let cx = (px / CHUNK_PX) as usize;
+        let cy = (py / CHUNK_PX) as usize;
+        if cx >= self.layout.width || cy >= self.layout.height {
+            return;
+        }
+        let idx = cy * self.layout.width + cx;
+        let cell = match self.layout.fg.get(idx) {
+            Some(&c) => c,
+            None => return,
+        };
+        if cell & 0x80 == 0 {
+            return;
+        }
+        if self.loop_swapped.len() != self.layout.fg.len() {
+            self.loop_swapped = vec![false; self.layout.fg.len()];
+        }
+        // Stateful crossover swap: only change variant at
+        // the bottom crossover (near-flat angle, chunk
+        // centre). Entering the GHZ loop chunk ($B5 at
+        // x5376) from the left on flat ground is variant
+        // A; variant B there is a wall at x5440 (capture
+        // pf1649 Sonic runs onto the slope, port stopped
+        // at x5431). Past the centre, rightward traversal
+        // is variant B; leftward mirrors.
+        if angle < 0x08 || angle > 0xF8 {
+            let past_centre = (px & 0xFF) >= 128;
+            self.loop_swapped[idx] = past_centre == (gsp > 0);
+        }
+        // On the loop wall/ceiling (angle $40-$90) the
+        // traversal variant is B rightward (capture GHZ
+        // pf1706-1710 left wall angle $60->$4C; variant A
+        // ceiling-snaps Sonic at y563 angle $80).
+        if (0x40..=0x90).contains(&angle) {
+            self.loop_swapped[idx] = gsp > 0;
+        }
+    }
+
+    fn entry_at_plane(&self, x_px: i32, y_px: i32, bg: bool) -> u16 {
+        let mut id = self.chunk_at(x_px, y_px, bg) & 0x7F;
+        if !bg && self.chunk_at(x_px, y_px, bg) & 0x80 != 0 {
+            let cx = (x_px / CHUNK_PX) as usize;
+            let cy = (y_px / CHUNK_PX) as usize;
+            let idx = cy * self.layout.width + cx;
+            if self.loop_swapped.get(idx).copied().unwrap_or(false) {
+                id += 1;
+            }
+        }
+        if id == 0 {
+            return 0;
+        }
+        let chunk = match self.chunks.get((id - 1) as usize) {
+            Some(c) => c,
+            None => return 0,
+        };
+        let bx = ((x_px & 0xFF) / BLOCK_PX) as usize;
+        let by = ((y_px & 0xFF) / BLOCK_PX) as usize;
+        chunk.entries[by * 16 + bx]
+    }
+
+    /// FG chunk entry at a pixel (0 if empty / out of bounds).
+    pub fn entry_at(&self, x_px: i32, y_px: i32) -> u16 {
+        self.entry_at_plane(x_px, y_px, false)
+    }
+
+    /// VDP tile word for the 8x8 cell containing the pixel, with the chunk
+    /// entry's flips applied (quadrant mirrored, tile flip bits toggled).
+    pub fn tile_word_at(&self, x_px: i32, y_px: i32, bg: bool) -> u16 {
+        let entry = self.entry_at_plane(x_px, y_px, bg);
+        let block = match self.blocks.get(chunk_entry_block(entry) as usize) {
+            Some(b) => b,
+            None => return 0,
+        };
+        let mut qx = ((x_px & 15) / 8) as usize;
+        let mut qy = ((y_px & 15) / 8) as usize;
+        if chunk_entry_flip_x(entry) { qx ^= 1; }
+        if chunk_entry_flip_y(entry) { qy ^= 1; }
+        let mut word = block.tiles[qy * 2 + qx];
+        if chunk_entry_flip_x(entry) { word ^= 0x0800; }
+        if chunk_entry_flip_y(entry) { word ^= 0x1000; }
+        if chunk_entry_priority(entry) { word |= 0x8000; }
+        word
+    }
+
+    /// Effective signed height of the collision column at pixel x within
+    /// the block containing (x, block_top), flips applied. None when the
+    /// block has no collision shape. Positive = solid from the bottom,
+    /// negative = solid from the top.
+    fn column_height(&self, entry: u16, x: i32) -> Option<i32> {
+        let block = self.blocks.get(chunk_entry_block(entry) as usize)?;
+        let ci = block.collision_index;
+        // Real ROM collision: index 0 is the empty shape and index 0xFF
+        // is a full 16x16 block (CollArray1 entry 255 is all 16s), NOT
+        // "no collision". The bounds lookup below decides: synthetic
+        // collision tables shorter than 256 entries still yield None
+        // for the NO_COLLISION default.
+        let heights = self.collision.heights.get(ci as usize)?;
+        let mut lx = (x & 15) as usize;
+        if chunk_entry_flip_x(entry) {
+            lx = 15 - lx;
+        }
+        let mut h = heights[lx] as i32;
+        if h > 16 { h = 16; }
+        if h < -16 { h = -16; }
+        if chunk_entry_flip_y(entry) {
+            h = -h;
+        }
+        if h == 0 {
+            None
+        } else {
+            Some(h)
+        }
+    }
+
+    /// Surface angle of the block in entry, transformed by flips.
+    /// Mirror formulas (angle byte, 256 = full circle, clockwise):
+    /// flip X negates the angle; flip Y maps a -> 0x80 - a; both flips
+    /// map a -> 0x80 + a. Flat floor 0x00 becomes ceiling 0x80 under a
+    /// Y flip, and a 45-degree up-slope 0xE0 becomes 0x20 under an X flip.
+    fn entry_angle(&self, entry: u16) -> u8 {
+        let block = match self.blocks.get(chunk_entry_block(entry) as usize) {
+            Some(b) => b,
+            None => return 0,
+        };
+        let ci = block.collision_index;
+        let a = match self.collision.angles.get(ci as usize) {
+            Some(&a) => a,
+            None => return 0,
+        };
+        // AngleMap $FF is the flat sentinel (empty and
+        // full-block shapes): capture angle is 0 on the
+        // GHZ1 flat even though the chunk entry is
+        // X-flipped (negating $FF would give 1). The
+        // sentinel is not flip-transformed either: a
+        // Y-flipped full block is a wall/ceiling whose
+        // angle is the sensor quadrant centre (player
+        // maps angle 0 to $40/$80/$C0 there; capture
+        // GHZ demo pf1862 cliff face angle $40, port
+        // gave $80 from 0x80-0).
+        if a == 0xFF {
+            return 0;
+        }
+        match (chunk_entry_flip_x(entry), chunk_entry_flip_y(entry)) {
+            (false, false) => a,
+            (true, false) => 0u8.wrapping_sub(a),
+            (false, true) => 0x80u8.wrapping_sub(a),
+            (true, true) => 0x80u8.wrapping_add(a),
+        }
+    }
+
+    /// Point occupancy: is this pixel inside solid collision shape?
+    /// This is direction-agnostic (a top-solid platform reports solid
+    /// from below too); use floor/ceil/wall queries for directional
+    /// solidity, which is where one-way behaviour lives.
+    pub fn solid_at(&self, x: i32, y: i32, layer: u8) -> bool {
+        let _ = layer; // Sonic 1: single collision path (see header).
+        let entry = self.entry_at(x, y);
+        if !chunk_entry_solid_top(entry) && !chunk_entry_solid_sides(entry) {
+            return false;
+        }
+        match self.column_height(entry, x) {
+            Some(h) => {
+                let ly = y & 15;
+                if h > 0 { ly >= 16 - h } else { ly < -h }
+            }
+            None => false,
+        }
+    }
+
+    /// Shared vertical sensor. down=true: floor sensor (top-solid bit,
+    /// distance down to the surface top). down=false: ceiling sensor
+    /// (LRB bit, distance up to the surface underside). Distance 0 means
+    /// the point is exactly on the surface; negative means embedded.
+    fn vertical_dist(&self, x: i32, y: i32, down: bool) -> (i32, u8) {
+        // Original FindFloor/FindCeiling shape: only the
+        // sensor's own block is examined first. An empty
+        // column (height 0 or no solid bit) defers to the
+        // next block in the sensor direction; a full
+        // column (|h| = 16) defers to the block behind
+        // the sensor when that shape reaches the shared
+        // edge. Scanning all three rows and preferring
+        // the highest contact falsely landed SYZ demo
+        // pf637 on a surface in the block above the feet
+        // while falling beside a wall (capture keeps
+        // falling, vy517+; port snapped up 16px/frame).
+        let top = y.div_euclid(BLOCK_PX) * BLOCK_PX;
+        let solid_bit = |e: u16| {
+            if down {
+                chunk_entry_solid_top(e)
+            } else {
+                chunk_entry_solid_sides(e)
+            }
+        };
+        let height_of = |e: u16| -> i32 {
+            if solid_bit(e) {
+                self.column_height(e, x).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        // Surface edge of a block: floor top edge
+        // (bottom-anchored shapes start at top+16-h,
+        // top-anchored at the block top); ceiling
+        // underside exclusive (top-anchored end at
+        // top-h, bottom-anchored at the block bottom).
+        let edge = |btop: i32, h: i32| -> i32 {
+            if down {
+                if h > 0 { btop + 16 - h } else { btop }
+            } else if h < 0 {
+                btop - h
+            } else {
+                btop + 16
+            }
+        };
+        // Original FindFloor convention: feet rest 1px
+        // above the surface (capture GHZ1 start y944,
+        // height19, surface964, dist0).
+        let dist_of = |e: i32| if down { e - y - 1 } else { y - e };
+        let entry = self.entry_at(x, top + 8);
+        let h = height_of(entry);
+        if h == 0 {
+            let atop = if down { top + 16 } else { top - 16 };
+            let ae = self.entry_at(x, atop + 8);
+            let ah = height_of(ae);
+            if ah != 0 {
+                return (dist_of(edge(atop, ah)), self.entry_angle(ae));
+            }
+            return (NO_SURFACE, 0);
+        }
+        if h.abs() == 16 {
+            let atop = if down { top - 16 } else { top + 16 };
+            let ae = self.entry_at(x, atop + 8);
+            let ah = height_of(ae);
+            // Behind-block shape must reach the shared
+            // edge: bottom-anchored for floor (ah > 0),
+            // top-anchored for ceiling (ah < 0).
+            if (down && ah > 0) || (!down && ah < 0) {
+                return (dist_of(edge(atop, ah)), self.entry_angle(ae));
+            }
+        }
+        (dist_of(edge(top, h)), self.entry_angle(entry))
+    }
+
+    /// (distance down to floor, angle); 0x7FFF = none within search.
+    pub fn floor_dist(&self, x: i32, y: i32, layer: u8) -> (i32, u8) {
+        let _ = layer;
+        self.vertical_dist(x, y, true)
+    }
+
+    /// (distance up to ceiling, angle); 0x7FFF = none within search.
+    pub fn ceil_dist(&self, x: i32, y: i32, layer: u8) -> (i32, u8) {
+        let _ = layer;
+        self.vertical_dist(x, y, false)
+    }
+
+    /// Horizontal push sensor. Scans the heightmap-derived occupancy at
+    /// this row for LRB-solid pixels (the original uses a pre-rotated
+    /// collision array for this; deriving it from the heightmap gives the
+    /// same occupancy). Distance 0 = point is on the wall face pixel,
+    /// negative = embedded that many pixels, 0x7FFF = none within 64 px.
+    fn wall_dist(&self, x: i32, y: i32, dir: i32) -> i32 {
+        let solid = |px: i32| -> bool {
+            let entry = self.entry_at(px, y);
+            if !chunk_entry_solid_sides(entry) {
+                return false;
+            }
+            match self.column_height(entry, px) {
+                Some(h) => {
+                    let ly = y & 15;
+                    if h > 0 { ly >= 16 - h } else { ly < -h }
+                }
+                None => false,
+            }
+        };
+        if solid(x) {
+            // Embedded: measure back to the face we entered from.
+            let mut d = 0;
+            while d < 32 && solid(x - dir * (d + 1)) {
+                d += 1;
+            }
+            return -d;
+        }
+        let mut d = 1;
+        while d <= 64 {
+            if solid(x + dir * d) {
+                return d;
+            }
+            d += 1;
+        }
+        NO_SURFACE
+    }
+
+    /// Surface angle of the block at (x, y) (wall sensors).
+    pub fn wall_angle(&self, x: i32, y: i32) -> u8 {
+        self.entry_angle(self.entry_at(x, y))
+    }
+
+    pub fn wall_dist_left(&self, x: i32, y: i32, layer: u8) -> i32 {
+        let _ = layer;
+        self.wall_dist(x, y, -1)
+    }
+
+    pub fn wall_dist_right(&self, x: i32, y: i32, layer: u8) -> i32 {
+        let _ = layer;
+        self.wall_dist(x, y, 1)
+    }
+}
+
+// ------------------------------------------------------- synthetic level
+
+/// A synthetic demo level (flat ground, slope, loop-ish curve, platforms,
+/// wall, pit, ceiling) built from constructed blocks/chunks/collision —
+/// for harness gameplay and tests without ROM data.
+///
+/// Geometry (pixels, level is 512x256, two chunks side by side):
+/// * flat ground top at y=208, except a pit at x=384..416
+/// * 45-degree slope up x=128..160 to a plateau at y=176, slope back down
+///   x=192..224
+/// * one-way (top-solid) platform at y=128, x=64..128
+/// * ceiling slab underside at y=80, x=64..128
+/// * quarter-pipe curve x=256..304 rising to a platform at y=144
+/// * all-solid wall x=448..464, y=160..208
+pub fn synthetic_demo_level() -> Level {
+    // Collision shapes.
+    let mut heights: Vec<[i8; 16]> = Vec::new();
+    let mut angles: Vec<u8> = Vec::new();
+    // 0: empty
+    heights.push([0; 16]); angles.push(0);
+    // 1: full block, flat
+    heights.push([16; 16]); angles.push(0x00);
+    // 2: 45-degree slope rising to the right (surface 15..0), angle -45deg
+    let mut h = [0i8; 16];
+    for i in 0..16 { h[i] = (i + 1) as i8; }
+    heights.push(h); angles.push(0xE0);
+    // 3: 45-degree slope falling to the right, angle +45deg
+    let mut h = [0i8; 16];
+    for i in 0..16 { h[i] = (16 - i) as i8; }
+    heights.push(h); angles.push(0x20);
+    // 4: gentle slope, one pixel per two columns, angle about -27deg
+    let mut h = [0i8; 16];
+    for i in 0..16 { h[i] = (i / 2 + 1) as i8; }
+    heights.push(h); angles.push(0xEC);
+    // 5: ceiling slab (solid from the top), angle 180deg
+    heights.push([-16; 16]); angles.push(0x80);
+    // 6: quarter-pipe curve, steepening to the right
+    heights.push([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16]);
+    angles.push(0xD8);
+    let collision = Collision { heights, angles };
+
+    // Blocks: invented tile words, distinct per block so rendering code
+    // can tell them apart. Block 0 is the empty block.
+    let mk = |base: u16, ci: u8| -> Block {
+        Block { tiles: [base, base + 1, base + 2, base + 3], collision_index: ci }
+    };
+    let blocks = vec![
+        Block { tiles: [0; 4], collision_index: NO_COLLISION }, // 0 empty
+        mk(0x0010, 1),            // 1 ground / full
+        mk(0x0020, 2),            // 2 slope up
+        mk(0x0030, 3),            // 3 slope down
+        mk(0x0040, 4),            // 4 gentle slope
+        mk(0x0050, 5),            // 5 ceiling
+        mk(0x0060, 6),            // 6 curve
+        mk(0x0070, 1),            // 7 platform (full shape, top-solid entry)
+        mk(0x0080, 1),            // 8 wall
+    ];
+
+    let all = |b: u16| make_chunk_entry(b, true, true, false, false);
+    let top = |b: u16| make_chunk_entry(b, true, false, false, false);
+
+    // Chunk 0 covers block columns 0..16, chunk 1 covers 16..32.
+    // place() takes global block coordinates.
+    let mut chunks = vec![Chunk { entries: [0; 256] }, Chunk { entries: [0; 256] }];
+    let place = |chunks: &mut Vec<Chunk>, bx: usize, by: usize, entry: u16| {
+        let c = bx / 16;
+        chunks[c].entries[by * 16 + (bx % 16)] = entry;
+    };
+
+    // Ground: rows 13..16, pit at block columns 24..26.
+    for bx in 0..32 {
+        if bx == 24 || bx == 25 {
+            continue;
+        }
+        for by in 13..16 {
+            place(&mut chunks, bx, by, all(1));
+        }
+    }
+    // Slope up (bx 8 row 12, bx 9 row 11), plateau bx 10..12 top row 11,
+    // slope down (bx 12 row 11, bx 13 row 12). Fill under plateau/slopes.
+    place(&mut chunks, 8, 12, all(2));
+    place(&mut chunks, 9, 11, all(2));
+    for bx in 10..12 {
+        place(&mut chunks, bx, 11, all(1));
+    }
+    place(&mut chunks, 12, 11, all(3));
+    place(&mut chunks, 13, 12, all(3));
+    for bx in 9..13 {
+        place(&mut chunks, bx, 12, all(1));
+    }
+    // One-way platform row 8 (y=128), bx 4..8; ceiling row 4 (y=64..80).
+    for bx in 4..8 {
+        place(&mut chunks, bx, 8, top(7));
+        place(&mut chunks, bx, 4, all(5));
+    }
+    // Quarter-pipe: curve bx 16 row 12, slope bx 17 row 11, wall of the
+    // pipe bx 18 rows 9..12, platform bx 19..21 row 9 (top-solid).
+    place(&mut chunks, 16, 12, all(6));
+    place(&mut chunks, 17, 11, all(2));
+    for by in 9..13 {
+        place(&mut chunks, 18, by, all(8));
+    }
+    for bx in 19..22 {
+        place(&mut chunks, bx, 9, top(7));
+    }
+    for bx in 17..19 {
+        place(&mut chunks, bx, 12, all(1));
+    }
+    // Wall bx 28 (x=448..464), rows 10..13.
+    for by in 10..13 {
+        place(&mut chunks, 28, by, all(8));
+    }
+
+    let layout = Layout {
+        width: 2,
+        height: 1,
+        fg: vec![1, 2],
+        bg_width: 2,
+        bg_height: 1,
+        bg: vec![0, 0],
+    };
+    Level::new(blocks, chunks, collision, layout)
+}
+
+// ---------------------------------------------------------------- camera
+
+/// Scroll camera for a 320x224 screen.
+///
+/// Horizontal: the player is kept inside a centre deadzone band; the
+/// camera only moves when the player crosses x=144 (left) or x=160
+/// (right) on screen, and then by at most 16 px/frame (the original cap,
+/// one block column per frame of level drawing).
+/// UNVERIFIED: the exact 144/160 borders are the commonly documented
+/// values; the 16 px/frame cap is documented.
+///
+/// Vertical: on the ground the camera targets the player 96 px below the
+/// screen top (the original Y bias, 224/2 - 16 = 0x60), moving at most
+/// 16 px/frame. Airborne, a +-32 px deadband around that target applies
+/// and movement is capped at 16 px/frame, so jumps do not yank the view.
+/// UNVERIFIED: airborne deadband/cap are approximations of the original
+/// ScrollVertical behaviour pending ROM reference.
+///
+/// look_offset shifts the vertical target: negative pans the camera up
+/// (look up, player lower on screen), positive pans down (look down).
+/// The caller eases it (original: look up/down bias moves 2 px/frame
+/// toward -104 / +64 after a delay). UNVERIFIED: exact look offsets.
+pub struct Camera {
+    pub x: i32,
+    pub y: i32,
+    pub look_offset: i32,
+}
+
+impl Camera {
+    pub fn new(x: i32, y: i32) -> Camera {
+        Camera { x, y, look_offset: 0 }
+    }
+
+    pub fn update(
+        &mut self,
+        player_x: i32,
+        player_y: i32,
+        player_gsp: i32,
+        airborne: bool,
+        bound_left: i32,
+        bound_right: i32,
+        bound_top: i32,
+        bound_bottom: i32,
+    ) {
+        let _ = player_gsp; // Original has no speed lookahead.
+        // Horizontal deadzone.
+        let screen_x = player_x - self.x;
+        let mut dx = 0;
+        if screen_x < 144 {
+            dx = screen_x - 144;
+        } else if screen_x > 160 {
+            dx = screen_x - 160;
+        }
+        if dx > 16 { dx = 16; }
+        if dx < -16 { dx = -16; }
+        self.x += dx;
+
+        // Vertical follow.
+        let target_y = player_y - 96 + self.look_offset;
+        let mut dy = target_y - self.y;
+        if airborne {
+            if dy > 32 {
+                dy -= 32;
+            } else if dy < -32 {
+                dy += 32;
+            } else {
+                dy = 0;
+            }
+        }
+        if dy > 16 { dy = 16; }
+        if dy < -16 { dy = -16; }
+        self.y += dy;
+
+        // Clamp to boundaries (camera-space limits).
+        if self.x < bound_left { self.x = bound_left; }
+        if self.x > bound_right { self.x = bound_right; }
+        if self.y < bound_top { self.y = bound_top; }
+        if self.y > bound_bottom { self.y = bound_bottom; }
+    }
+}
+
+// ------------------------------------------------------------ deformation
+
+/// Per-scanline horizontal scroll table: 224 (fg, bg) pairs.
+///
+/// fg is always cam_x. bg is a banded parallax approximation of each
+/// zone's deformation routine: horizontal bands of the screen scroll the
+/// background at different fractions of cam_x. This is an APPROXIMATION
+/// pending ROM reference captures; the original routines use per-zone
+/// tables, vertical-position-dependent band boundaries, and (for water
+/// zones) sine wobble. Deterministic integer math only.
+///
+/// Styles: 0 none (bg = cam_x/2), 1 Green Hill, 2 Marble, 3 Spring Yard,
+/// 4 Labyrinth, 5 Star Light, 6 Scrap Brain. Unknown styles act as 0.
+pub fn deformation_table(style: u8, cam_x: i32, cam_y: i32, frame: u64, out: &mut [(i32, i32); 224]) {
+    // (last line of band, numerator, denominator) per style.
+    // Other styles UNVERIFIED: band approximations.
+    // GHZ (style 1) is capture-exact (hscroll table RAM
+    // $CC00): lines 0-97 bg1 = 3/8 cam_x, 98-138 bg2 =
+    // 1/2 cam_x, 139-223 water band is a fixed-point
+    // accumulator: floor(cam_x/2 - (line-138) *
+    // floor((1024-cam_x)*256/208) / 256). Exact on 100%
+    // of water lines for even cam_x in dense captures
+    // (odd cam_x leaves a -1 residual on some lines).
+    if style == 1 {
+        let step = ((1024 - cam_x) << 8).div_euclid(208);
+        for line in 0..224 {
+            let bg = if line <= 97 {
+                cam_x * 3 / 8
+            } else if line <= 138 {
+                cam_x / 2
+            } else {
+                (cam_x * 128 - (line as i32 - 138) * step) >> 8
+            };
+            out[line] = (cam_x, bg);
+        }
+        return;
+    }
+    let bands: &[(usize, i32, i32)] = match style {
+        1 => &[(97, 3, 8), (223, 1, 2)],
+        2 => &[(63, 1, 4), (127, 1, 2), (191, 3, 4), (223, 1, 1)],
+        3 => &[(31, 1, 8), (79, 1, 4), (127, 3, 8), (175, 1, 2), (223, 3, 4)],
+        4 => &[(111, 1, 2), (223, 3, 4)],
+        5 => &[(63, 1, 16), (127, 1, 8), (191, 1, 4), (223, 1, 2)],
+        6 => &[(95, 1, 4), (159, 1, 2), (223, 3, 4)],
+        _ => &[(223, 1, 2)],
+    };
+    // Water wobble for Labyrinth / Green Hill lower bands: small sine
+    // offset from a 4-entry quarter table, period 64 frames.
+    // UNVERIFIED: amplitude/period are approximations.
+    let wobble = |line: usize| -> i32 {
+        if style != 4 {
+            return 0;
+        }
+        if line < 160 {
+            return 0;
+        }
+        let phase = ((frame / 4) as usize + line / 8) % 4;
+        [0, 1, 0, -1][phase]
+    };
+    let _ = cam_y; // Band boundaries are screen-fixed in this approximation.
+    for line in 0..224 {
+        let mut bg = cam_x / 2;
+        for &(last, num, den) in bands {
+            if line <= last {
+                bg = cam_x * num / den;
+                break;
+            }
+        }
+        out[line] = (cam_x, bg + wobble(line));
+    }
+}
+
+// ---------------------------------------------------------- palette cycle
+
+/// Palette cycling: rotate a range of palette entries every N frames
+/// (waterfalls, conveyor lights, etc. in the original cycle a few entries
+/// of one palette line on a frame timer).
+pub struct PaletteCycle {
+    start: usize,
+    len: usize,
+    period_frames: u16,
+    last_step: Option<u64>,
+}
+
+impl PaletteCycle {
+    pub fn new(start: usize, len: usize, period_frames: u16) -> PaletteCycle {
+        PaletteCycle { start, len, period_frames, last_step: None }
+    }
+
+    /// Call once per frame with the frame counter. Rotates the range left
+    /// by one entry each time frame/period advances. The first call only
+    /// establishes the baseline, so starting mid-count does not jump.
+    pub fn update(&mut self, palette: &mut [u16; 64], frame: u64) {
+        if self.period_frames == 0 || self.len < 2 || self.start >= 64 {
+            return;
+        }
+        let len = if self.start + self.len > 64 { 64 - self.start } else { self.len };
+        if len < 2 {
+            return;
+        }
+        let step = frame / self.period_frames as u64;
+        let last = match self.last_step {
+            None => {
+                self.last_step = Some(step);
+                return;
+            }
+            Some(l) => l,
+        };
+        if step <= last {
+            return;
+        }
+        self.last_step = Some(step);
+        let rotations = ((step - last) % len as u64) as usize;
+        for _ in 0..rotations {
+            let first = palette[self.start];
+            for i in 0..len - 1 {
+                palette[self.start + i] = palette[self.start + i + 1];
+            }
+            palette[self.start + len - 1] = first;
+        }
+    }
+}
+
+// ------------------------------------------------------------------- HUD
+
+/// Score as 6 digits, capped at 999999.
+pub fn format_score(score: u32) -> [u8; 6] {
+    let mut v = if score > 999_999 { 999_999 } else { score };
+    let mut digits = [0u8; 6];
+    for i in (0..6).rev() {
+        digits[i] = (v % 10) as u8;
+        v /= 10;
+    }
+    digits
+}
+
+/// Time as (minutes digit, [seconds tens, seconds ones]) at 60 fps,
+/// capped at 9:59.
+pub fn format_time(frames: u64) -> (u8, [u8; 2]) {
+    let total_seconds = frames / 60;
+    let capped = if total_seconds > 599 { 599 } else { total_seconds };
+    let minutes = (capped / 60) as u8;
+    let seconds = capped % 60;
+    (minutes, [(seconds / 10) as u8, (seconds % 10) as u8])
+}
+
+/// Ring count as 3 digits, capped at 999.
+pub fn format_rings(rings: u16) -> [u8; 3] {
+    let mut v = if rings > 999 { 999 } else { rings };
+    let mut digits = [0u8; 3];
+    for i in (0..3).rev() {
+        digits[i] = (v % 10) as u8;
+        v /= 10;
+    }
+    digits
+}
+
+// ----------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_blocks_round_trip_and_truncated() {
+        let data: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x80, 0x10, 0x08, 0x11, 0x10, 0x12, 0x18, 0x13,
+        ];
+        let blocks = parse_blocks(&data).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].tiles, [0x8010, 0x0811, 0x1012, 0x1813]);
+        assert_eq!(blocks[1].collision_index, NO_COLLISION);
+        assert!(parse_blocks(&data[..7]).is_err());
+        assert!(parse_blocks(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_chunks_round_trip_and_truncated() {
+        let mut data = vec![0u8; 512];
+        data[0] = 0x60;
+        data[1] = 0x05;
+        data[510] = 0x28;
+        data[511] = 0x02;
+        let chunks = parse_chunks(&data).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].entries[0], 0x6005);
+        assert_eq!(chunks[0].entries[255], 0x2802);
+        assert!(parse_chunks(&data[..511]).is_err());
+    }
+
+    #[test]
+    fn chunk_entry_bits() {
+        let e = make_chunk_entry(0x123, true, true, true, true);
+        assert_eq!(chunk_entry_block(e), 0x123);
+        assert!(chunk_entry_solid_top(e));
+        assert!(chunk_entry_solid_sides(e));
+        assert!(chunk_entry_flip_x(e));
+        assert!(chunk_entry_flip_y(e));
+        assert!(!chunk_entry_priority(e));
+        assert!(chunk_entry_priority(e | 0x8000));
+        let top_only = make_chunk_entry(5, true, false, false, false);
+        assert!(chunk_entry_solid_top(top_only));
+        assert!(!chunk_entry_solid_sides(top_only));
+    }
+
+    #[test]
+    fn parse_collision_round_trip_and_truncated() {
+        let mut heights = vec![0u8; 32];
+        heights[16] = 0x10;
+        heights[17] = 0xF0; // -16
+        let col = parse_collision(&heights, &[0x00, 0x80, 0x40]).unwrap();
+        assert_eq!(col.heights.len(), 2);
+        assert_eq!(col.heights[1][0], 16);
+        assert_eq!(col.heights[1][1], -16);
+        assert_eq!(col.angles.len(), 3);
+        assert!(parse_collision(&heights[..15], &[0]).is_err());
+        assert!(parse_collision(&heights, &[0]).is_err());
+    }
+
+    #[test]
+    fn parse_layout_round_trip_and_truncated() {
+        // 3x2 chunks, FG then BG.
+        let data: [u8; 14] = [2, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let layout = parse_layout(&data).unwrap();
+        assert_eq!(layout.width, 3);
+        assert_eq!(layout.height, 2);
+        assert_eq!(layout.fg, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(layout.bg, vec![7, 8, 9, 10, 11, 12]);
+        // FG-only accepted, BG zero-filled.
+        let fg_only = parse_layout(&data[..8]).unwrap();
+        assert_eq!(fg_only.bg, vec![0; 6]);
+        assert!(parse_layout(&data[..7]).is_err());
+        assert!(parse_layout(&data[..10]).is_err()); // partial BG
+        assert!(parse_layout(&[2]).is_err());
+    }
+
+    #[test]
+    fn tile_word_at_flips() {
+        let mut level = synthetic_demo_level();
+        // Ground block 1 tiles are 0x10,0x11,0x12,0x13.
+        assert_eq!(level.tile_word_at(0, 208, false), 0x0010);
+        assert_eq!(level.tile_word_at(8, 208, false), 0x0011);
+        assert_eq!(level.tile_word_at(0, 216, false), 0x0012);
+        // Flip the entry at block (0,13) both ways: quadrants mirror and
+        // flip bits toggle.
+        level.chunks[0].entries[13 * 16] =
+            make_chunk_entry(1, true, true, true, true);
+        assert_eq!(level.tile_word_at(0, 208, false), 0x0013 ^ 0x1800);
+        assert_eq!(level.tile_word_at(8, 216, false), 0x0010 ^ 0x1800);
+        // Empty / out of bounds.
+        assert_eq!(level.tile_word_at(32, 32, false), 0);
+        assert_eq!(level.tile_word_at(-8, 0, false), 0);
+        assert_eq!(level.chunk_at(300, 10, false), 2);
+        assert_eq!(level.width_px(), 512);
+        assert_eq!(level.height_px(), 256);
+    }
+
+    #[test]
+    fn solid_at_synthetic() {
+        let level = synthetic_demo_level();
+        assert!(level.solid_at(32, 212, 0)); // ground
+        assert!(!level.solid_at(32, 100, 0)); // air
+        assert!(level.solid_at(80, 132, 0)); // one-way platform body
+        assert!(!level.solid_at(400, 212, 0)); // pit
+        assert!(level.solid_at(456, 180, 0)); // wall
+        // One-way: from below, ceiling/wall sensors ignore the platform.
+        assert_eq!(level.ceil_dist(80, 140, 0).0, NO_SURFACE);
+        assert_eq!(level.wall_dist_right(48, 136, 0), NO_SURFACE);
+        // But its top is a floor.
+        assert_eq!(level.floor_dist(80, 120, 0), (7, 0));
+    }
+
+    #[test]
+    fn floor_dist_flat_slope_pit() {
+        let level = synthetic_demo_level();
+        // Distance convention: surface - y - 1 (feet rest
+        // one pixel above the surface row, capture-proven).
+        assert_eq!(level.floor_dist(32, 200, 0), (7, 0));
+        assert_eq!(level.floor_dist(32, 208, 0), (-1, 0));
+        assert_eq!(level.floor_dist(32, 210, 0), (-3, 0)); // embedded
+        // Slope up at x=128..144: column 4 has height 5, surface y=203.
+        let (d1, a1) = level.floor_dist(132, 190, 0);
+        assert_eq!((d1, a1), (12, 0xE0));
+        // Further right the surface is higher, distance smaller.
+        let (d2, _) = level.floor_dist(140, 190, 0);
+        assert!(d2 < d1);
+        // Pit: no floor within the sensor window.
+        assert_eq!(level.floor_dist(400, 200, 0).0, NO_SURFACE);
+    }
+
+    #[test]
+    fn ceil_and_wall_dists() {
+        let level = synthetic_demo_level();
+        // Ceiling slab y=64..80 at x=64..128: underside 80.
+        assert_eq!(level.ceil_dist(80, 92, 0), (12, 0x80));
+        assert_eq!(level.ceil_dist(80, 80, 0).0, 0);
+        // Wall x=448..464.
+        assert_eq!(level.wall_dist_right(440, 180, 0), 8);
+        assert_eq!(level.wall_dist_left(472, 180, 0), 9);
+        assert_eq!(level.wall_dist_right(448, 180, 0), 0); // on face pixel
+        assert_eq!(level.wall_dist_right(456, 180, 0), -8); // embedded
+        assert_eq!(level.wall_dist_right(32, 100, 0), NO_SURFACE);
+    }
+
+    #[test]
+    fn flip_x_mirrors_heightmap_and_angle() {
+        let mut level = synthetic_demo_level();
+        // Put a flipped slope-up block at block (2,12), x=32..48, y=192..208.
+        level.chunks[0].entries[12 * 16 + 2] =
+            make_chunk_entry(2, true, true, true, false);
+        // Unflipped column 0 height 1 (surface 207); flipped column 0
+        // reads height 16 (surface 192), angle 0xE0 negated to 0x20.
+        assert_eq!(level.floor_dist(32, 190, 0), (1, 0x20));
+        // Flipped column 15 reads height 1.
+        assert_eq!(level.floor_dist(47, 190, 0), (16, 0x20));
+        // Flip Y: slope becomes a ceiling shape, angle 0x80-0xE0 = 0xA0.
+        // Placed isolated at block (2,8) so no ground block interferes.
+        level.chunks[0].entries[8 * 16 + 2] =
+            make_chunk_entry(2, true, true, false, true);
+        let (dist, angle) = level.ceil_dist(47, 150, 0);
+        assert_eq!((dist, angle), (6, 0xA0));
+    }
+
+    #[test]
+    fn camera_deadzone_and_clamp() {
+        let mut cam = Camera::new(0, 0);
+        // Player inside deadzone (144..160), at target height: no scroll.
+        cam.update(152, 96, 0, false, 0, 1000, 0, 1000);
+        assert_eq!((cam.x, cam.y), (0, 0));
+        // Small move still inside band.
+        cam.update(158, 96, 0, false, 0, 1000, 0, 1000);
+        assert_eq!(cam.x, 0);
+        // Big move: follows but capped at 16 px/frame.
+        cam.update(400, 96, 0, false, 0, 1000, 0, 1000);
+        assert_eq!(cam.x, 16);
+        // Repeated updates converge to player at right border 160.
+        for _ in 0..40 {
+            cam.update(400, 96, 0, false, 0, 1000, 0, 1000);
+        }
+        assert_eq!(cam.x, 240);
+        // Clamps at boundaries.
+        let mut cam2 = Camera::new(0, 0);
+        for _ in 0..40 {
+            cam2.update(5000, 5000, 0, false, 0, 300, 0, 200);
+        }
+        assert_eq!((cam2.x, cam2.y), (300, 200));
+        let mut cam3 = Camera::new(100, 100);
+        for _ in 0..40 {
+            cam3.update(-500, -500, 0, false, 0, 300, 0, 200);
+        }
+        assert_eq!((cam3.x, cam3.y), (0, 0));
+    }
+
+    #[test]
+    fn camera_airborne_deadband_and_look_offset() {
+        let mut cam = Camera::new(0, 0);
+        // Airborne, player 20 px below target: inside deadband, no move.
+        cam.update(152, 116, 0, true, 0, 1000, 0, 1000);
+        assert_eq!(cam.y, 0);
+        // Grounded same position: follows (capped at 16).
+        cam.update(152, 116, 0, false, 0, 1000, 0, 1000);
+        assert_eq!(cam.y, 16);
+        // Look up: negative offset pans camera up.
+        let mut cam2 = Camera::new(0, 100);
+        cam2.look_offset = -64;
+        cam2.update(152, 196, 0, false, 0, 1000, 0, 1000);
+        assert_eq!(cam2.y, 84);
+    }
+
+    #[test]
+    fn deformation_table_deterministic() {
+        let mut a = [(0, 0); 224];
+        let mut b = [(0, 0); 224];
+        deformation_table(1, 640, 100, 12345, &mut a);
+        deformation_table(1, 640, 100, 12345, &mut b);
+        assert_eq!(a, b);
+        for line in 0..224 {
+            assert_eq!(a[line].0, 640); // fg = cam_x
+        }
+        assert_eq!(a[0].1, 240); // GHZ bg1 = 3/8 cam_x (capture RAM)
+        assert!(a[100].1 > a[0].1); // nearer bands scroll faster
+        let mut none = [(0, 0); 224];
+        deformation_table(0, 640, 0, 0, &mut none);
+        assert_eq!(none[0], (640, 320));
+        assert_eq!(none[223], (640, 320));
+        // All styles fill every line with fg = cam_x.
+        for style in 0..=7u8 {
+            let mut t = [(0, 0); 224];
+            deformation_table(style, 333, 50, 999, &mut t);
+            assert!(t.iter().all(|&(fg, _)| fg == 333));
+        }
+    }
+
+    #[test]
+    fn palette_cycle_rotates_after_period() {
+        let mut palette = [0u16; 64];
+        for i in 0..64 {
+            palette[i] = i as u16;
+        }
+        let mut cycle = PaletteCycle::new(4, 4, 10);
+        cycle.update(&mut palette, 0);
+        cycle.update(&mut palette, 9);
+        assert_eq!(&palette[4..8], &[4, 5, 6, 7]);
+        cycle.update(&mut palette, 10);
+        assert_eq!(&palette[4..8], &[5, 6, 7, 4]);
+        cycle.update(&mut palette, 35); // two more steps
+        assert_eq!(&palette[4..8], &[7, 4, 5, 6]);
+        // Degenerate cycles do nothing.
+        let mut bad = PaletteCycle::new(0, 1, 0);
+        bad.update(&mut palette, 1000);
+        assert_eq!(palette[0], 0);
+    }
+
+    #[test]
+    fn hud_formatting_and_caps() {
+        assert_eq!(format_score(0), [0, 0, 0, 0, 0, 0]);
+        assert_eq!(format_score(123450), [1, 2, 3, 4, 5, 0]);
+        assert_eq!(format_score(9_999_999), [9, 9, 9, 9, 9, 9]);
+        assert_eq!(format_time(0), (0, [0, 0]));
+        assert_eq!(format_time(60 * 83), (1, [2, 3])); // 1:23
+        assert_eq!(format_time(60 * 60 * 30), (9, [5, 9])); // cap 9:59
+        assert_eq!(format_rings(7), [0, 0, 7]);
+        assert_eq!(format_rings(250), [2, 5, 0]);
+        assert_eq!(format_rings(5000), [9, 9, 9]);
+    }
+}
+
+// --- dev-tools Clone impls (Task B planner) ---
+// Manual impls (no derive in the guest), cfg-gated:
+// the shipped guest build never enables dev-tools,
+// so these do not exist in the package. They let the
+// dev harness clone engine state for lookahead search.
+#[cfg(feature = "dev-tools")]
+impl Clone for Level {
+    fn clone(&self) -> Level {
+        Level {
+            blocks: self.blocks.clone(),
+            chunks: self.chunks.clone(),
+            collision: self.collision.clone(),
+            layout: self.layout.clone(),
+            boundary_left: self.boundary_left.clone(),
+            boundary_right: self.boundary_right.clone(),
+            boundary_top: self.boundary_top.clone(),
+            boundary_bottom: self.boundary_bottom.clone(),
+            water_level: self.water_level.clone(),
+            has_water: self.has_water.clone(),
+            loop_swapped: self.loop_swapped.clone(),
+        }
+    }
+}
+#[cfg(feature = "dev-tools")]
+impl Clone for Camera {
+    fn clone(&self) -> Camera {
+        Camera {
+            x: self.x.clone(),
+            y: self.y.clone(),
+            look_offset: self.look_offset.clone(),
+        }
+    }
+}
+#[cfg(feature = "dev-tools")]
+impl Clone for PaletteCycle {
+    fn clone(&self) -> PaletteCycle {
+        PaletteCycle {
+            start: self.start.clone(),
+            len: self.len.clone(),
+            period_frames: self.period_frames.clone(),
+            last_step: self.last_step.clone(),
+        }
+    }
+}

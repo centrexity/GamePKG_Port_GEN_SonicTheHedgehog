@@ -1,0 +1,13 @@
+Sonic the Hedgehog is a trademark of SEGA. The original game
+was developed by Sonic Team and published by SEGA (1991).
+This package contains no original game data, code, or assets;
+it is an original Rust reimplementation that reads the
+player's own ROM at runtime.
+
+Behavior reference: the sonicretro/s1disasm disassembly
+(community reverse engineering; no license stated upstream),
+used read-only as documentation of the original game's
+behavior. No disassembly code is included in this package.
+
+Port code: Apache-2.0 (see LICENSE), SirDorksAlot and
+GamePKG contributors.

@@ -1,0 +1,41 @@
+title = "GEN - Sonic the Hedgehog"
+description = "100% Rust statically compiled native port of Sonic the Hedgehog (Genesis, 1991) to GamePKG. Select your own Sonic the Hedgehog (USA, Europe) REV00 ROM; no original game data is included in this package."
+author = "SirDorksAlot"
+homepage = "https://github.com/centrexity/GamePKG_Port_GEN_SonicTheHedgehog"
+genres = ["Action", "Platformer"]
+format_version = 1
+id = "com.gamepkg.sonic-the-hedgehog"
+version = "0.1.0"
+update_url = "https://github.com/centrexity/GamePKG_Ports/releases/latest/download/sonic1.gamepkg"
+lockfile_sha256 = "8e0877c8febd3605844138882e356ae84febbef8372253c4d2fcadfb775af245"
+shader_profile = "slang"
+requires_rom = true
+
+native_services = true
+native_service_entry = "game_tick"
+
+[[roms]]
+id = "sonic1_usa_europe"
+title = "Sonic the Hedgehog (USA, Europe) REV00 Genesis ROM (.bin, .md, or .gen)"
+
+[launch_options]
+window_mode = "windowed"
+aspect_ratio = "4:3"
+render_scale = 2
+antialiasing = "off"
+texture_lod = "auto"
+sharpening_percent = 0
+widescreen_hud = false
+menu_hud_scale = 1
+
+[limits]
+recommended_storage_bytes = 8388608
+recommended_memory_bytes = 67108864
+hard_memory_bytes = 67108864
+hard_save_bytes = 1048576
+
+[permissions]
+input = true
+audio = true
+save = true
+network = false
