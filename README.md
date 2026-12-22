@@ -1,4 +1,14 @@
-# GamePKG_Port_GEN_SonicTheHedgehog
+# GEN - Sonic the Hedgehog
+
+**Development scaffold — no playable package or catalog entry.**
+
+[GamePKG host](https://github.com/centrexity/GamePKG) · [All ports](https://github.com/centrexity/GamePKG_Ports) · [Package source](sonic-the-hedgehog/)
+
+| Platform | Package ID |
+| --- | --- |
+| GEN | `com.gamepkg.sonic-the-hedgehog` |
+
+## Port overview
 
 Development scaffold for a Sega Genesis / Mega Drive port repository in the [GamePKG Ports](https://github.com/centrexity/GamePKG_Ports) project.
 
