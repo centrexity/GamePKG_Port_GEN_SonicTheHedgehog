@@ -657,11 +657,27 @@ impl Level {
     /// nibble mirrored for the ceiling). Distance 0 =
     /// on the surface, negative = embedded; angle 0 =
     /// sentinel (quadrant centre).
+    /// Dev probe: raw FindFloor block height/angle.
+    pub fn floor_block_debug(&self, x: i32, y: i32, up: bool) -> Option<(i32, u8)> {
+        self.floor_block(x, y, up)
+    }
+
     pub fn floor_sensor(&self, x: i32, y: i32, up: bool) -> (i32, u8) {
         let step = if up { -16 } else { 16 };
         let ly = y & 15;
         let adjacent = |ay: i32, fallback_ang: u8| -> (i32, u8) {
             match self.floor_block(x, ay, up) {
+                Some((h, ang)) if h == -16 => {
+                    // Full adjacent block: surface is at
+                    // the shared edge. Capture GHZ demo
+                    // pf1687 ceiling sensors at (5542,563):
+                    // right sensor block empty, adjacent
+                    // h=-16 angle $94, distance 0 (angle
+                    // $94, no snap); the generic formula
+                    // gave 16, so the left sensor (10,
+                    // angle $8C) won and snapped y-10.
+                    (-16, ang)
+                }
                 Some((h, ang)) if h != 0 => {
                     if h > 0 {
                         (15 - (ly + h), ang)

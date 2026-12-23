@@ -963,7 +963,6 @@ impl Sonic {
     // respawn table so they do not return.
     fn stream_objects(&mut self) {
         let cam_x = self.camera.x;
-        let cam_y = self.camera.y;
         let mut i: usize = 0;
         while i < self.placements.len() {
             let (id, x, y, subtype, remember, slot, done, flip_x, flip_y) = {
@@ -981,11 +980,17 @@ impl Sonic {
             // x768 spawns at cam256 (not cam193), MZ Buzz
             // x1024 at cam512, GHZ Motobug x832 at cam256,
             // SYZ Buzz x704 at cam129.
+            // No y window: ObjPosLoad is x-column only.
+            // Capture attract-dense ram-005321: objects at
+            // y1512 active with cam_y 532 (980px below the
+            // camera). The former cam_y-128..cam_y+384
+            // window kept the LZ2 $63 conveyor spawners
+            // (3432,1152 / 3488,896) from ever spawning
+            // when approached from below, so no conveyor
+            // platforms existed on the lower route.
             let cam_col = cam_x.div_euclid(128);
             let in_window = x >= (cam_col - 1) * 128
-                && x < (cam_col + 5) * 128
-                && y >= cam_y - 128
-                && y <= cam_y + 384;
+                && x < (cam_col + 5) * 128;
             if slot >= 0 {
                 let exists = match self.objects.get(slot as usize) {
                     Some(o) => o.alive,
@@ -1764,7 +1769,7 @@ impl Sonic {
                 if let Some(o) = self.objects.get(idx) {
                     if o.alive
                         && (o.x_px() - self.player.x_px()).abs()
-                            <= o.width as i32
+                            <= objects::standing_span(o)
                         && feet
                             >= objects::solid_top_y(o, self.player.x_px()) - 4
                         && feet
@@ -1808,18 +1813,29 @@ impl Sonic {
         // Capture MZ pf581 end: feet 613.21, swinging
         // platform top 618 by port slope (within top-5), pf582 vx938 =
         // 926+12 ground; port air step gave 950. Contrast
-        // SYZ pf422 (feet 942.97, block top 948, outside
-        // the window) and MZ pf475, where capture counts
-        // the air step and this check does not fire.
-        if self.player.airborne && self.player.yvel > 0 {
+        // SYZ pf422: $56 block top 947, feet 942.97 is
+        // the same integer top-5, but capture counts the
+        // air step (vx1131+24=1155, lands end of step,
+        // gsp1155); pre-landing there gave ground accel
+        // 1143 and dgsp-12 for the rest of the demo.
+        // So this pre-land is $2F-only, not $56, and
+        // only with a direction held: MZ pf757 held00
+        // feet488 top493 capture counts the air step
+        // and lands pf758 gsp408 (friction at landing,
+        // ground move pf759); pre-landing applied
+        // friction+move a step early. MZ pf582 held
+        // Right pre-lands with ground accel938.
+        if self.player.airborne
+            && self.player.yvel > 0
+            && (pad.left ^ pad.right)
+        {
             let feet = self.player.y_px() + self.player.height as i32;
             let mut land_top: Option<i32> = None;
             let mut idx = 0;
             while idx < 128 {
                 if let Some(o) = self.objects.get(idx) {
                     if o.alive
-                        && (o.id == objects::ID_MZ_PLATFORM
-                            || o.id == objects::ID_MOVING_BLOCK)
+                        && o.id == objects::ID_MZ_PLATFORM
                         && (o.x_px() - self.player.x_px()).abs()
                             <= o.width as i32
                     {
@@ -1910,25 +1926,36 @@ impl Sonic {
             Some(b) => b.state >= zones::BOSS_DEFEATED,
         };
         // Advance video-domain oscillators once per logic
-        // tick after the title card (capture: init (128,0)
-        // at gameplay start, speed+=accel; value+=speed,
-        // accel sign flips each half-period).
+        // tick after the title card. Capture RAM $FFFE60:
+        // init (128,0) at gameplay pf199 and pf200, first
+        // advance pf201 (130,2); advancing from pf199 put
+        // port platforms 2 advances ahead (MZ pf757
+        // platform y544 vs capture 542, osc1 port4288 =
+        // capture pf759). So hold init for 2 ticks.
         if !self.real_level || self.title_card_timer >= 198 {
             const ACCEL: [i32; 8] = [2, 2, 2, 2, 4, 8, 8, 4];
             const HALF: [i32; 8] = [126, 156, 180, 220, 126, 44, 128, 180];
             let mut i = 0;
             while i < 8 {
-                self.osc_timer[i] -= 1;
-                if self.osc_timer[i] <= 0 {
-                    self.osc_timer[i] = HALF[i];
+                if self.osc_age >= 2 {
+                    self.osc_timer[i] -= 1;
+                    if self.osc_timer[i] <= 0 {
+                        self.osc_timer[i] = HALF[i];
+                    }
+                    // Speed peaks at quarter period: accel
+                    // sign + for first/last quarter, - for
+                    // middle half (value returns to 128).
+                    let ph = (self.osc_age - 2) % (HALF[i] * 2);
+                    let sign = if ph < HALF[i] / 2
+                        || ph >= HALF[i] + HALF[i] / 2
+                    {
+                        1
+                    } else {
+                        -1
+                    };
+                    self.osc_speed[i] += ACCEL[i] * sign;
+                    self.osc_val[i] += self.osc_speed[i];
                 }
-                // Speed peaks at quarter period: accel sign
-                // + for first/last quarter, - for middle
-                // half (value returns to 128 each period).
-                let ph = self.osc_age % (HALF[i] * 2);
-                let sign = if ph < HALF[i] / 2 || ph >= HALF[i] + HALF[i] / 2 { 1 } else { -1 };
-                self.osc_speed[i] += ACCEL[i] * sign;
-                self.osc_val[i] += self.osc_speed[i];
                 ctx.osc[i] = self.osc_val[i] >> 8;
                 i += 1;
             }
@@ -1948,8 +1975,32 @@ impl Sonic {
             let mut idx = 0;
             while idx < 128 {
                 let mut snap = 0i32;
+                let mut push_probe: Option<(i16, i16, i16)> = None;
                 let probe = match self.objects.get(idx) {
                     Some(o) if o.alive => {
+                        if o.id == objects::ID_PUSH_BLOCK {
+                            // ROM $33 probes: floor below the
+                            // block bottom ($14E18) and walls
+                            // beyond its sides, for pushing,
+                            // gravity and sliding.
+                            let bottom = o.y_px() + o.height as i32;
+                            let (fd, _) = level.floor_dist(o.x_px(), bottom, 0);
+                            let wr = level.wall_dist_right(
+                                o.x_px() + o.width as i32 + 11,
+                                o.y_px(),
+                                0,
+                            );
+                            let wl = level.wall_dist_left(
+                                o.x_px() - o.width as i32 - 11,
+                                o.y_px(),
+                                0,
+                            );
+                            push_probe = Some((
+                                wr.clamp(-32, 512) as i16,
+                                wl.clamp(-32, 512) as i16,
+                                fd.clamp(-32, 512) as i16,
+                            ));
+                        }
                         let ground_enemy = o.id == objects::ID_CRABMEAT
                             || o.id == objects::ID_MOTOBUG
                             || o.id == objects::ID_CATERKILLER
@@ -1982,10 +2033,15 @@ impl Sonic {
                     }
                     _ => false,
                 };
-                if probe || snap != 0 {
+                if probe || snap != 0 || push_probe.is_some() {
                     if let Some(o) = self.objects.get_mut(idx) {
                         if probe {
                             o.extra[5] = 1;
+                        }
+                        if let Some((wr, wl, fd)) = push_probe {
+                            o.extra[4] = wr;
+                            o.extra[5] = wl;
+                            o.extra[6] = fd;
                         }
                         o.extra[7] = snap as i16;
                     }
@@ -2588,11 +2644,16 @@ impl Sonic {
                     } else if push_x != i32::MIN {
                         self.player.x = (push_x << 8) + (self.player.x & 0xFF);
                     }
+                    if !bumper && vy != 0 {
+                        // Height restore first: push_y is
+                        // the h19 centre (spring_y-20,
+                        // capture GHZ pf1289 y612.59);
+                        // pushing first then restoring
+                        // height gave y607.59.
+                        self.player.spring_vertical(vy);
+                    }
                     if push_y != i32::MIN {
                         self.player.y = (push_y << 8) + (self.player.y & 0xFF);
-                    }
-                    if !bumper && vy != 0 {
-                        self.player.spring_vertical(vy);
                     }
                     if !bumper && vx != 0 {
                         self.player.spring_horizontal(vx);
@@ -2714,6 +2775,11 @@ impl Sonic {
                     self.player.x = (push_x << 8) + (self.player.x & 0xFF);
                     self.player.xvel = 0;
                     self.player.gsp = 0;
+                }
+                ObjEvent::SidePush { push_x } => {
+                    // Push-out only; velocity kept
+                    // (GHZ demo pf1066 rock, see objects.rs).
+                    self.player.x = (push_x << 8) + (self.player.x & 0xFF);
                 }
                 ObjEvent::AirBubble => {
                     self.player.reset_air();

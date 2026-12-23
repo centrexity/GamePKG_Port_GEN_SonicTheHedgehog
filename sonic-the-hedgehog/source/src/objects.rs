@@ -305,6 +305,10 @@ pub struct ObjectManager {
 }
 
 impl ObjectManager {
+    pub fn buttons_mask(&self) -> u16 {
+        self.buttons
+    }
+
     pub fn new() -> ObjectManager {
         let mut slots: Vec<Option<Object>> = Vec::new();
         let mut i = 0;
@@ -410,6 +414,30 @@ fn init_defaults(obj: &mut Object) {
         ID_MONITOR | ID_ROCK => {
             obj.width = 16;
             obj.height = 16;
+        }
+        ID_BUTTON => {
+            // ROM $BD2E: y += 3, SolidObject d1=$1B
+            // (half-width 16+11), d2=d3=5, so the
+            // standing top is placement y-2 (MZ2 gate
+            // button 1551,856 -> top 854; capture
+            // v9-jump-btnr Sonic stands feet 854.5 and
+            // the $30 platform lowers 920 -> 1064).
+            // Previously default 8x8 at placement y
+            // (top 848, feet 863 walking the floor
+            // never triggered standing_on, and no
+            // solid interaction at all).
+            obj.width = 16;
+            obj.height = 5;
+            obj.y += 3 << 8;
+        }
+        ID_PUSH_BLOCK => {
+            // ROM $BED2: $16/$17 = 15/15, frame 3;
+            // $19 (solid half-width base) from table
+            // $BEE6: subtype low bit set -> 16, else 1.
+            // SolidObject d2=d3=17 (top y-17).
+            obj.width = if obj.subtype & 1 != 0 { 16 } else { 1 };
+            obj.height = 17;
+            obj.frame = 3;
         }
         ID_SPRING => {
             obj.width = 12;
@@ -645,7 +673,21 @@ fn init_defaults(obj: &mut Object) {
             obj.width = 8;
             obj.height = 8;
         }
-        ID_FAN | ID_WATERFALL | ID_CONVEYOR | ID_TELEPORTER => {
+        ID_CONVEYOR => {
+            // ROM $1233C: subtype >= $80 spawner, $7F
+            // belt segment (frame anim only, no solid),
+            // else waypoint platform frame 4 (top y-8,
+            // solid half-width 16).
+            obj.width = 16;
+            obj.height = if obj.subtype == 0x7F { 16 } else { 8 };
+            obj.frame = if obj.subtype == 0x7F { 0 } else { 4 };
+            obj.map_off = 0x1267C;
+            obj.gfx_word = if obj.subtype == 0x7F { 0x03F6 } else { 0x43F6 };
+            obj.extra[0] = ((obj.subtype & 0x0F) as i16) * 4;
+            obj.extra[1] = (obj.subtype >> 3) as i16;
+            obj.extra[7] = 0;
+        }
+        ID_FAN | ID_WATERFALL | ID_TELEPORTER => {
             obj.width = 16;
             obj.height = 16;
         }
@@ -889,7 +931,19 @@ fn init_defaults(obj: &mut Object) {
             obj.width = 27;
             obj.height = 7;
             obj.frame = 0;
-            obj.extra[1] = ((obj.subtype >> 4) & 0x07) as i16;
+            // Spawner subtypes are $80+group (SBZ1
+            // placements $80-$85 for ROM table $164A6
+            // groups 0-5); spawned children carry
+            // (group<<4)|target. Decoding the spawner
+            // as (subtype>>4)&7 made every group 0, so
+            // the SBZ1 group-4/5 chains at x7040/7296
+            // spawned at the group-0 origin (3604,880)
+            // and no platforms existed at the gate.
+            obj.extra[1] = if obj.subtype >= 0x80 {
+                (obj.subtype & 0x0F) as i16
+            } else {
+                ((obj.subtype >> 4) & 0x07) as i16
+            };
             obj.extra[0] = (obj.subtype & 0x0F) as i16;
             obj.map_off = if obj.subtype >= 0x80 { usize::MAX } else { 0x1593A };
             obj.gfx_word = 0x04DF;
@@ -1258,6 +1312,13 @@ pub enum ObjEvent {
     /// push_x (px), zero xvel/gsp (capture GHZ rock
     /// pf1003, MZ platform pillar pf707).
     SideHit { push_x: i32 },
+    /// Solid-object side push-out without zeroing
+    /// velocity: falling beside the object, moving
+    /// away from its centre but still overlapping
+    /// (capture GHZ demo pf1066: $3B rock@2976,766
+    /// pushes Sonic x2998.789 -> 3003.789, vx395
+    /// unchanged; port kept dx-5 for the rest).
+    SidePush { push_x: i32 },
     /// Clamp Sonic ground speed into [min, max]
     /// ($67 orbiting disc, ROM $155E2).
     GroundSpeedClamp { min: i32, max: i32 },
@@ -1452,15 +1513,41 @@ pub fn solid_top_y(obj: &Object, player_x: i32) -> i32 {
     top
 }
 
+/// Standing half-span (ROM SolidObject d1) for a solid
+/// object. For most ids the stored width already is d1
+/// (e.g. $66 wheel width 48 = d1 $30, $46/$6F width 27).
+/// The $6B large door's d1 is width+11: capture
+/// v11-sbz3-off1125 Sonic is still standing on the
+/// 2688,192 door (width 128, top 128) at x2818.9
+/// (dx131) and jumps from x2822.5 with vy-1664, while
+/// the width-only span dropped him at x2819.8 onto the
+/// slope below (angle $F0, stale vy-355, jump vy-2019)
+/// and produced the capture-disproven ceiling route.
+/// $30/$31/$32 likewise pass width+11 in ROM ($30
+/// d1=43, $32 d1=$1B=27, $31 at $B7A8): with the
+/// width-only span Sonic side-collides with the SBZ3
+/// button 2864,120 at x2837 (dx27) and never presses
+/// it, so the door never slides; d1=27 stands him on
+/// the button top and presses it. Enabling this span
+/// invalidates SYZ3/LZ1/LZ2/LZ3/SBZ2 records, which
+/// are replanned in phase v11.
+pub fn standing_span(obj: &Object) -> i32 {
+    // Inclusive max |dx|: ROM d1 is exclusive
+    // (|dx| < width+11), i.e. |dx| <= width+10.
+    match obj.id {
+        ID_MZ_PLATFORM2 | ID_MZ_BLOCK | ID_BUTTON | ID_SLIDING_BLOCK
+        | ID_PUSH_BLOCK => {
+            obj.width as i32 + 10
+        }
+        _ => obj.width as i32,
+    }
+}
+
 /// Player feet are on/near the object's top surface and falling/standing.
 fn standing_on(obj: &Object, ctx: &ObjCtx) -> bool {
     let top = solid_top_y(obj, ctx.player_x);
     let feet = ctx.player_y + player_half_height(ctx);
-    // Standing span is the object's half-width, not
-    // half-width+player radius (capture SYZ demo: Sonic
-    // leaves the 128px moving block at centre x570,
-    // block centre 512, and is airborne from pf431).
-    (obj.x_px() - ctx.player_x).abs() <= obj.width as i32
+    (obj.x_px() - ctx.player_x).abs() <= standing_span(obj)
         && feet >= top - 4
         && feet <= top + 10
         && ctx.player_yvel_now >= 0
@@ -1487,6 +1574,28 @@ fn side_hit(obj: &Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) -> bool {
 }
 
 fn side_hit_w(obj: &Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, width: i32) -> bool {
+    side_hit_w_incl(obj, ctx, events, width, false)
+}
+
+/// Inclusive variant for $33 pushing only: ctx.player_x
+/// is pixel-truncated, so a pusher displaced to exactly
+/// width+11 with a positive fraction is truly inside
+/// the ROM SolidObject overlap (|dx| < d1 in 8.8).
+/// Strict < made grounded pushing advance 1 px per
+/// ~9 frames (accel creep after each SideHit gsp
+/// reset) instead of 1 px/frame, stalling MZ2's pit
+/// block (736,1360) at x739 while a lava ball killed
+/// the pusher; ROM pushing displaces Sonic and the
+/// block 1 px/frame with inertia $40. Inclusive for
+/// all solids invalidated prior act records, so the
+/// general side hit stays strict.
+fn side_hit_w_incl(
+    obj: &Object,
+    ctx: &ObjCtx,
+    events: &mut Vec<ObjEvent>,
+    width: i32,
+    inclusive: bool,
+) -> bool {
     if ctx.player_dead {
         return false;
     }
@@ -1494,7 +1603,7 @@ fn side_hit_w(obj: &Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, width: i32
     let top = solid_top_y(obj, ctx.player_x);
     let feet = ctx.player_y + player_half_height(ctx);
     if dx != 0
-        && dx.abs() < width + 11
+        && (dx.abs() < width + 11 || (inclusive && dx.abs() == width + 11))
         && feet > top + 4
         && ctx.player_y < obj.y_px() + obj.height as i32
         && ((dx < 0 && ctx.player_xvel > 0) || (dx > 0 && ctx.player_xvel < 0))
@@ -1505,6 +1614,34 @@ fn side_hit_w(obj: &Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, width: i32
             obj.x_px() + width + 11
         };
         events.push(ObjEvent::SideHit { push_x });
+        return true;
+    }
+    false
+}
+
+/// Side push-out for a player overlapping the object's
+/// side but not moving into it (see SidePush). Same
+/// geometry window as side_hit_w_incl, no velocity
+/// direction requirement.
+fn side_push(obj: &Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) -> bool {
+    if ctx.player_dead {
+        return false;
+    }
+    let dx = ctx.player_x - obj.x_px();
+    let top = solid_top_y(obj, ctx.player_x);
+    let feet = ctx.player_y + player_half_height(ctx);
+    let width = (obj.width as i32).min(32);
+    if dx != 0
+        && dx.abs() < width + 11
+        && feet > top + 4
+        && ctx.player_y < obj.y_px() + obj.height as i32
+    {
+        let push_x = if dx < 0 {
+            obj.x_px() - width - 11
+        } else {
+            obj.x_px() + width + 11
+        };
+        events.push(ObjEvent::SidePush { push_x });
         return true;
     }
     false
@@ -1571,6 +1708,14 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
     if standing_on(obj, ctx) {
         obj.standing = true;
         emit_stand(obj, ctx, events);
+    } else if obj.id == ID_MZ_BLOCK46 || obj.id == ID_MZ_BRICK {
+        // $46/$51 stored width 27 is already the ROM
+        // SolidObject d1 ($1B, solid subroutine $F9D6),
+        // not a half-width to add Sonic's 11 to.
+        // Matched pin: MAME MZ2 player pins at x1365
+        // against $46@1392,848 (dx27); guest pinned at
+        // x1354 (dx38) before this fix.
+        side_hit_w(obj, ctx, events, obj.width as i32 - 11);
     } else {
         side_hit_w(obj, ctx, events, obj.width as i32);
     }
@@ -1895,7 +2040,22 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                 obj.extra[0] -= 1;
             }
             obj.frame = if obj.extra[0] > 8 { 1 } else { 0 };
-            if ctx.player_dead || obj.extra[0] > 0 || !overlaps(obj, ctx)
+            // Vertical spring also triggers when Sonic's
+            // feet reach the spring top, outside the
+            // react box: capture GHZ pf1288 Sonic
+            // (3618,610) jumping h14, spring (3628,632),
+            // dy22 > react 20, feet 624 = top 624, and
+            // it launches that step (vy-2560, y612.59).
+            // SYZ pf797 feet 578 vs top 576 likewise.
+            let feet_trigger = obj.subtype & 0x10 == 0
+                && ctx.player_yvel_now >= 0
+                && (obj.x_px() - ctx.player_x).abs() <= obj.width as i32 + 8
+                && ctx.player_y + player_half_height(ctx)
+                    >= obj.y_px() - obj.height as i32
+                && ctx.player_y + player_half_height(ctx)
+                    <= obj.y_px() - obj.height as i32 + 10;
+            if ctx.player_dead || obj.extra[0] > 0
+                || (!overlaps(obj, ctx) && !feet_trigger)
                 || (obj.subtype & 0x10 == 0 && ctx.player_yvel_now < 0)
             {
                 // Solid sides (capture GHZ pf1232: Sonic
@@ -2049,7 +2209,12 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                 obj.extra[0] -= 1;
             }
             obj.frame = if obj.extra[0] > 0 { 1 } else { 0 };
-            if !ctx.player_dead && obj.extra[0] == 0 && standing_on(obj, ctx) {
+            // ROM $BD7C SolidObject every frame; the
+            // button byte is set while Sonic stands
+            // on it ($25 standing flag at $BDBE).
+            let stood = !ctx.player_dead && standing_on(obj, ctx);
+            solid_interact(obj, ctx, events);
+            if stood && obj.extra[0] == 0 {
                 obj.extra[0] = 60;
                 events.push(ObjEvent::ButtonPressed(obj.subtype));
             }
@@ -3793,13 +3958,99 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             }
         }
         ID_CONVEYOR => {
-            obj.frame = ((ctx.frame / 4) % 4) as u8;
-            if !ctx.player_dead && standing_on(obj, ctx) {
-                obj.standing = true;
-                emit_stand(obj, ctx, events);
-                let vx = if obj.subtype & 1 != 0 { -0x200 } else { 0x200 };
-                events.push(ObjEvent::Push { vx, vy: 0 });
+            // ROM $1233C LabyrinthConvey, decoded from
+            // ROM bytes v12: subtype >= $80 spawns a
+            // platform group (data table $6B000, groups
+            // $80-$85); $7F is a decorative belt segment
+            // (frame anim only); other subtypes are
+            // platforms looping waypoint rectangles
+            // (table $125E8 by subtype>>3, counter
+            // start (subtype&$F)*4, step 4, dominant
+            // axis 1px/frame, proportional other axis).
+            // f_conveyrev reversal ($F7C0/$F7EE) unbound.
+            const PATHS: [&[(i32, i32)]; 6] = [
+                &[(4216, 538), (4286, 608), (4286, 915),
+                  (4236, 965), (4130, 912), (4130, 580)],
+                &[(4734, 640), (4814, 720), (4814, 1134),
+                  (4658, 1056), (4658, 716)],
+                &[(3362, 1154), (3362, 1502), (3502, 1502),
+                  (3502, 1154)],
+                &[(3426, 930), (3566, 930), (3566, 1246),
+                  (3426, 1246)],
+                &[(3244, 578), (3550, 578), (3550, 990),
+                  (3154, 990), (3154, 668)],
+                &[(4690, 522), (5086, 522), (5086, 702),
+                  (4690, 702)],
+            ];
+            const GROUPS: [&[(i32, i32, u8)]; 6] = [
+                &[(4216, 538, 0x00), (4286, 657, 0x02),
+                  (4286, 775, 0x02), (4286, 894, 0x02),
+                  (4188, 912, 0x04), (4130, 850, 0x05),
+                  (4130, 731, 0x05), (4130, 613, 0x05)],
+                &[(4734, 640, 0x10), (4814, 773, 0x12),
+                  (4814, 906, 0x12), (4814, 1039, 0x12),
+                  (4775, 1134, 0x13), (4658, 1039, 0x14),
+                  (4658, 906, 0x14), (4658, 773, 0x14)],
+                &[(3362, 1155, 0x21), (3484, 1154, 0x20),
+                  (3502, 1258, 0x23), (3502, 1380, 0x23),
+                  (3502, 1501, 0x23), (3380, 1502, 0x22),
+                  (3362, 1398, 0x21), (3362, 1276, 0x21)],
+                &[(3426, 930, 0x30), (3540, 930, 0x31),
+                  (3566, 1018, 0x32), (3566, 1132, 0x32),
+                  (3566, 1245, 0x32), (3452, 1246, 0x33),
+                  (3426, 1158, 0x30), (3426, 1044, 0x30)],
+                &[(3245, 578, 0x41), (3373, 578, 0x41),
+                  (3500, 578, 0x41), (3550, 655, 0x42),
+                  (3550, 782, 0x42), (3550, 909, 0x42),
+                  (3504, 990, 0x43), (3377, 990, 0x43),
+                  (3250, 990, 0x43), (3154, 959, 0x44),
+                  (3154, 832, 0x44), (3154, 705, 0x44)],
+                &[(4690, 522, 0x50), (4818, 522, 0x51),
+                  (4946, 522, 0x51), (5074, 522, 0x51),
+                  (5086, 638, 0x52), (5022, 702, 0x53),
+                  (4894, 702, 0x53), (4766, 702, 0x53),
+                  (4690, 650, 0x50)],
+            ];
+            if obj.subtype >= 0x80 {
+                if obj.extra[7] == 0 {
+                    obj.extra[7] = 1;
+                    let g = ((obj.subtype & 0x7F) as usize).min(5);
+                    for &(x, y, st) in GROUPS[g] {
+                        spawns.push(spawn_req(
+                            ID_CONVEYOR, x, y, st, 0, 0,
+                        ));
+                    }
+                }
+                obj.alive = false;
+                return;
             }
+            if obj.subtype == 0x7F {
+                obj.frame = ((ctx.frame / 4) % 4) as u8;
+                return;
+            }
+            let path = PATHS[(obj.extra[1] as usize).min(5)];
+            let idx = ((obj.extra[0] / 4) as usize) % path.len();
+            let (tx, ty) = path[idx];
+            let dx = tx - obj.x_px();
+            let dy = ty - obj.y_px();
+            let old_x = obj.x;
+            let old_y = obj.y;
+            if dx.abs() <= 1 && dy.abs() <= 1 {
+                obj.x = tx << 8;
+                obj.y = ty << 8;
+                obj.extra[0] =
+                    (obj.extra[0] + 4) % (path.len() as i16 * 4);
+            } else if dx.abs() >= dy.abs() {
+                obj.x += dx.signum() << 8;
+                obj.y += dy * 256 / dx.abs().max(1);
+            } else {
+                obj.y += dy.signum() << 8;
+                obj.x += dx * 256 / dy.abs().max(1);
+            }
+            obj.dx = obj.x - old_x;
+            obj.dy = obj.y - old_y;
+            obj.frame = 4;
+            solid_interact(obj, ctx, events);
         }
         ID_TELEPORTER => {
             // ROM $16668: trigger box dx in [0,16)
@@ -3895,7 +4146,82 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 obj.alive = false;
             }
         }
-        ID_ROCK | ID_SCENERY | ID_BREAKABLE_WALL | ID_PUSH_BLOCK | ID_HELIX
+        ID_PUSH_BLOCK => {
+            // ROM $BED2: pushable block. SolidObject
+            // d1=$19+11 ($19 from table $BEE6 by
+            // (subtype*2)&$E: s$00 -> 1, s$01/$81 -> 16),
+            // d2=d3=17, so the standing top is y-17.
+            // Routine 4 ($C046): gravity $18/frame to
+            // yvel, floor probe $14E18, land; sliding
+            // xvel from the push ($30>>3). Routine 6
+            // ($C1F2): pushed, x aligns to 16 on release.
+            // extra[6] = floor distance below the block
+            // bottom, extra[4]/extra[5] = wall distance
+            // right/left (sonic.rs probes, clamped).
+            // Previously static 8x8 scenery: MZ2's
+            // 1296,1168 block could not be pushed at all.
+            obj.frame = 3;
+            let floor_dist = obj.extra[6] as i32;
+            if floor_dist > 0 {
+                obj.yvel += 0x18;
+                let dy = obj.yvel.min(floor_dist << 8);
+                obj.y += dy;
+                obj.dy = dy;
+                if dy >= floor_dist << 8 {
+                    obj.yvel = 0;
+                }
+            } else {
+                obj.yvel = 0;
+                if floor_dist < 0 && floor_dist >= -16 {
+                    obj.y += floor_dist << 8;
+                    obj.dy = floor_dist << 8;
+                }
+            }
+            if obj.xvel != 0 {
+                // Sliding after a push/fall (routine 4).
+                let wall = if obj.xvel > 0 {
+                    obj.extra[4] as i32
+                } else {
+                    obj.extra[5] as i32
+                };
+                if wall <= 0 {
+                    obj.xvel = 0;
+                } else {
+                    let dx = obj.xvel.clamp(-(wall << 8), wall << 8);
+                    obj.x += dx;
+                    obj.dx = dx;
+                    obj.xvel -= obj.xvel.signum() * 0x10;
+                    if obj.xvel.abs() < 0x10 {
+                        obj.xvel = 0;
+                    }
+                }
+            }
+            if !ctx.player_dead && standing_on(obj, ctx) {
+                obj.standing = true;
+                emit_stand(obj, ctx, events);
+            } else if !ctx.player_dead {
+                let dx = ctx.player_x - obj.x_px();
+                let hit = side_hit_w_incl(obj, ctx, events, obj.width as i32, true);
+                // Pushing: grounded player moving into the
+                // side moves the block 1 px/frame (ROM
+                // SolidObject pushing bit; Sonic's push
+                // speed cap makes this the steady state),
+                // unless a wall is immediately beyond it.
+                if hit && !ctx.player_airborne && !ctx.player_rolling {
+                    let dir = if dx < 0 { 1 } else { -1 };
+                    let wall = if dir > 0 {
+                        obj.extra[4] as i32
+                    } else {
+                        obj.extra[5] as i32
+                    };
+                    if wall > 1 {
+                        obj.x += dir << 8;
+                        obj.dx = dir << 8;
+                    }
+                }
+            }
+        }
+        ID_ROCK | ID_SCENERY | ID_BREAKABLE_WALL | ID_HELIX
         | ID_HARPOON | ID_INVINCIBILITY_STARS | ID_WRECKING_BALL => {
             // Static / caller-driven decoration and solids. Breakable
             // wall breaks when rolled into; others offer standing.
@@ -3921,8 +4247,10 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             if !ctx.player_dead && standing_on(obj, ctx) {
                 obj.standing = true;
                 emit_stand(obj, ctx, events);
-            } else if obj.id == ID_ROCK || obj.id == ID_PUSH_BLOCK {
-                side_hit(obj, ctx, events);
+            } else if obj.id == ID_ROCK {
+                if !side_hit(obj, ctx, events) {
+                    side_push(obj, ctx, events);
+                }
             }
         }
         _ => {
@@ -5138,6 +5466,18 @@ mod tests {
         let mut ev: Vec<ObjEvent> = Vec::new();
         update_objects(&mut mgr, &ctx, &mut ev);
         assert!(mgr.get(idx).unwrap().standing);
+        // Side pin is dx27 (d1=$1B total), not dx38:
+        // MAME MZ2 pins at 1365 vs $46@1392,848.
+        let mut mgr_side = ObjectManager::new();
+        mgr_side.spawn(ID_MZ_BLOCK46, 1392, 848, 0x00);
+        let mut ctx_side = ctx_at(1366, 850);
+        ctx_side.player_xvel = 0x100;
+        let mut ev_side: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr_side, &ctx_side, &mut ev_side);
+        assert!(ev_side.iter().any(|e| matches!(
+            e,
+            ObjEvent::SideHit { push_x: 1365 }
+        )));
         let mut mgr2 = ObjectManager::new();
         let idx2 = mgr2.spawn(ID_MZ_BLOCK46, 1000, 500, 0x02).unwrap();
         ctx.player_x = 1100;
@@ -5424,6 +5764,78 @@ mod tests {
     }
 
     #[test]
+    fn mz_button_32_solid_top_presses() {
+        // ROM $BD2E: button 1551,856 s$01 -> y859,
+        // width 16, height 5, top 854. Standing
+        // there presses button 1 (capture
+        // v9-jump-btnr); walking into its side at
+        // floor level pushes Sonic back to x1524
+        // (d1=27). At dx21 with feet near the top he
+        // now stands on the d1 span and presses it
+        // (SBZ3 button, phase v11), so the side case
+        // uses feet below the standing band.
+        let mut mgr = ObjectManager::new();
+        let a = mgr.spawn(ID_BUTTON, 1551, 856, 0x01).unwrap();
+        let o = mgr.get(a).unwrap();
+        assert_eq!((o.width, o.height, o.y_px()), (16, 5, 859));
+        let mut ctx = ctx_at(1551, 835);
+        ctx.camera_x = 1400;
+        ctx.camera_y = 900;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, ObjEvent::ButtonPressed(1))));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, ObjEvent::PlatformStand { .. })));
+        let mut mgr2 = ObjectManager::new();
+        mgr2.spawn(ID_BUTTON, 1551, 856, 0x01).unwrap();
+        let mut ctx2 = ctx_at(1530, 850);
+        ctx2.camera_x = 1400;
+        ctx2.camera_y = 900;
+        ctx2.player_xvel = 512;
+        let mut ev2: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr2, &ctx2, &mut ev2);
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            ObjEvent::SideHit { push_x: 1524 }
+        )));
+        assert!(!ev2
+            .iter()
+            .any(|e| matches!(e, ObjEvent::ButtonPressed(_))));
+    }
+
+    #[test]
+    fn sliding_block_6b_standing_span_width_plus_11() {
+        // Capture v11-sbz3-off1125: Sonic stands on the
+        // SBZ3 door 2688,192 s$CB (width 128, top 128)
+        // at x2818.9 and jumps from x2822.5, vy-1664.
+        // Span is width+11=139, not width: dx134 stands,
+        // dx142 does not.
+        let mut mgr = ObjectManager::new();
+        mgr.spawn(ID_SLIDING_BLOCK, 2688, 192, 0xCB).unwrap();
+        let mut ctx = ctx_at(2822, 109);
+        ctx.camera_x = 2700;
+        ctx.camera_y = 128;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, ObjEvent::PlatformStand { .. })));
+        let mut mgr2 = ObjectManager::new();
+        mgr2.spawn(ID_SLIDING_BLOCK, 2688, 192, 0xCB).unwrap();
+        let mut ctx2 = ctx_at(2830, 109);
+        ctx2.camera_x = 2700;
+        ctx2.camera_y = 128;
+        let mut ev2: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr2, &ctx2, &mut ev2);
+        assert!(!ev2
+            .iter()
+            .any(|e| matches!(e, ObjEvent::PlatformStand { .. })));
+    }
+
+    #[test]
     fn sbz_orbit_clamps_ground_speed_and_zone_pushes() {
         let mut mgr = ObjectManager::new();
         let idx = mgr.spawn(ID_SBZ_ORBIT, 1000, 1000, 0x40).unwrap();
@@ -5599,6 +6011,121 @@ mod tests {
         for i in 0..MAX_OBJECTS {
             if let Some(o) = mgr.get(i) {
                 if o.subtype == 0 && o.x_px() > 3604 {
+                    moved = true;
+                }
+            }
+        }
+        assert!(moved);
+        // Spawner subtype $80+group: SBZ1 group 4
+        // (7040,1536 s$84) and group 5 (7296,1408
+        // s$85) chains start at their ROM table
+        // corners, not group 0's (3604,880).
+        for (subtype, child, corner) in [
+            (0x84u8, 0x40u8, (6932, 1648)),
+            (0x85, 0x50, (7188, 1504)),
+        ] {
+            let mut mgr = ObjectManager::new();
+            mgr.spawn(ID_WAYPOINT_PLATFORM, 7040, 1536, subtype);
+            let mut ctx = ctx_at(corner.0, corner.1 - 32);
+            ctx.camera_x = corner.0 - 160;
+            ctx.camera_y = corner.1 - 96;
+            let mut events: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr, &ctx, &mut events);
+            assert_eq!(mgr.active_count(), 8);
+            let mut first = None;
+            for i in 0..MAX_OBJECTS {
+                if let Some(o) = mgr.get(i) {
+                    if o.subtype == child {
+                        first = Some((o.x_px(), o.y_px()));
+                    }
+                }
+            }
+            assert_eq!(first, Some(corner));
+        }
+    }
+
+    #[test]
+    fn push_block_pushes_and_falls() {
+        // ROM $BED2: s$00 solid half-width base 1,
+        // s$81 base 16, top y-17; grounded player
+        // pushing the side moves it 1 px/frame;
+        // unsupported it falls with gravity $18.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_PUSH_BLOCK, 1296, 1168, 0).unwrap();
+        let o = mgr.get(idx).unwrap();
+        assert_eq!((o.width, o.height), (1, 17));
+        if let Some(o) = mgr.get_mut(idx) {
+            o.extra[4] = 512;
+            o.extra[5] = 512;
+            o.extra[6] = 0;
+        }
+        // Player west of the block, grounded, moving east.
+        let mut ctx = ctx_at(1296 - 11, 1168);
+        ctx.player_xvel = 0x100;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        for _ in 0..10 {
+            ctx.player_x += 1;
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        assert_eq!(mgr.get(idx).unwrap().x_px(), 1306);
+        // At the exact pin distance (dx = -(width+11))
+        // pushing still advances 1 px/frame: the
+        // pixel-truncated player_x hides the fraction
+        // that keeps ROM overlap true. Before the
+        // inclusive side-hit fix this stalled (MZ2 pit
+        // block 736->739 in ~240 frames, then death).
+        for _ in 0..10 {
+            ctx.player_x = mgr.get(idx).unwrap().x_px() - 12;
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        assert_eq!(mgr.get(idx).unwrap().x_px(), 1316);
+        // Unsupported: falls and lands on the floor probe.
+        if let Some(o) = mgr.get_mut(idx) {
+            o.extra[6] = 8;
+        }
+        ctx.player_x = 1000;
+        ctx.player_xvel = 0;
+        for _ in 0..30 {
+            update_objects(&mut mgr, &ctx, &mut events);
+            if let Some(o) = mgr.get_mut(idx) {
+                o.extra[6] = (1176 - o.y_px()).max(0) as i16;
+            }
+        }
+        assert_eq!(mgr.get(idx).unwrap().y_px(), 1176);
+        // Wide subtype.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_PUSH_BLOCK, 736, 1360, 0x81).unwrap();
+        assert_eq!(mgr.get(idx).unwrap().width, 16);
+    }
+
+    #[test]
+    fn lz_conveyor_spawner_and_platform_loop() {
+        // ROM $1233C: LZ2 group $82 spawns 8 platforms
+        // looping (3362,1154)-(3502,1502).
+        let mut mgr = ObjectManager::new();
+        mgr.spawn(ID_CONVEYOR, 3432, 1152, 0x82);
+        let mut ctx = ctx_at(3362, 1100);
+        ctx.camera_x = 3200;
+        ctx.camera_y = 1000;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert_eq!(mgr.active_count(), 8);
+        let mut west = None;
+        for i in 0..MAX_OBJECTS {
+            if let Some(o) = mgr.get(i) {
+                if o.subtype == 0x21 && o.y_px() == 1155 {
+                    west = Some((o.x_px(), o.y_px()));
+                }
+            }
+        }
+        assert_eq!(west, Some((3362, 1155)));
+        for _ in 0..60 {
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        let mut moved = false;
+        for i in 0..MAX_OBJECTS {
+            if let Some(o) = mgr.get(i) {
+                if o.subtype == 0x21 && o.y_px() > 1200 {
                     moved = true;
                 }
             }
@@ -5841,6 +6368,7 @@ impl Clone for ObjEvent {
             ObjEvent::Push { vx, vy } => ObjEvent::Push { vx: *vx, vy: *vy },
             ObjEvent::BossHit { hits_left } => ObjEvent::BossHit { hits_left: *hits_left },
             ObjEvent::SideHit { push_x } => ObjEvent::SideHit { push_x: *push_x },
+            ObjEvent::SidePush { push_x } => ObjEvent::SidePush { push_x: *push_x },
             ObjEvent::GroundSpeedClamp { min, max } => ObjEvent::GroundSpeedClamp { min: *min, max: *max },
         }
     }

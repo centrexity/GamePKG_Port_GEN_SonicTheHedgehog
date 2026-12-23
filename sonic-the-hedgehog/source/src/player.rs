@@ -516,6 +516,12 @@ impl Player {
         self.hurt_state = true;
         self.hurt_timer = HURT_INVULN_FRAMES;
         self.facing_left = away > 0;
+        // Height restore shifts centre up 5, as landing
+        // / spring: capture MZ pf810 hurt at h14
+        // y420.336 -> h19 y415.336, vx512 vy-1024.
+        if self.height == HEIGHT_ROLL {
+            self.y -= 5 << 8;
+        }
         self.height = HEIGHT_STAND;
         self.width = WIDTH;
         true
@@ -661,7 +667,11 @@ impl Player {
         // (vx 1536-163=1373, vy 0-1651), it does not
         // recompute from gsp (double-counts slope part).
         self.xvel += (jump * sin) >> 8;
-        self.yvel -= (jump * cos) >> 8;
+        // Y impulse rounds to nearest: capture MZ
+        // pf867 jump angle8 cos251, vy9-1632=-1623
+        // (1664*251/256=1631.5); floor gave -1622 and
+        // dy+1/256 per air step thereafter.
+        self.yvel -= (jump * cos + 128) >> 8;
         self.roll_jump = self.rolling;
         self.airborne = true;
         self.jumping = true;
@@ -721,7 +731,18 @@ impl Player {
         // Standing still (not rolling) on a slope does not
         // slide in Sonic 1; slope resistance applies once moving.
         let sin = sin256(self.angle);
-        if self.gsp != 0 || self.rolling {
+        // Slope resistance is skipped in the ceiling
+        // quadrant $60-$9F, running and rolling:
+        // capture SYZ ceiling run angle $88 dgsp+12/step
+        // (friction only, slope would give -11), GHZ
+        // loop angle $94 dgsp+12 (accel only), GHZ
+        // channel roll angle $60 dgsp-6/step (roll
+        // friction only, slope would give +50); angle
+        // $A0 still applies (GHZ pf1687 dgsp-11 =
+        // slope-23 + accel12), as does $5A (SYZ
+        // dgsp+41 = slope29+friction12).
+        let ceiling_quadrant = self.angle >= 0x60 && self.angle < 0xA0;
+        if (self.gsp != 0 || self.rolling) && !ceiling_quadrant {
             let factor = if self.rolling {
                 let downhill = sin == 0 || (self.gsp >= 0) == (sin > 0);
                 if downhill {
@@ -742,6 +763,16 @@ impl Player {
                 || (delta > 0) != (self.gsp > 0)
             {
                 self.gsp += delta;
+                // Crossing top speed by slope alone caps
+                // at top speed: capture GHZ loop exit
+                // gsp1533 angle $4C slope+30 -> 1536,
+                // not 1563, and stays 1536 down $44/$3C.
+                if !self.rolling
+                    && (delta > 0) == (self.gsp > 0)
+                    && self.gsp.abs() > self.top_speed()
+                {
+                    self.gsp = self.top_speed() * self.gsp.signum();
+                }
             }
         }
 
@@ -757,6 +788,13 @@ impl Player {
                 self.width = WIDTH;
                 self.y -= 5 << 8;
             }
+        } else if locked && (pad.left ^ pad.right) {
+            // Direction held during control lock: input
+            // branch is taken but accel/decel is blocked,
+            // so no friction either. Capture SYZ spring
+            // step529 gsp4096, held Left+Down steps
+            // 530-531 gsp stays 4096; friction 12 applies
+            // step532 when only Down is held (roll entry).
         } else if !locked && (pad.left ^ pad.right) {
             let dir: i32 = if pad.right { 1 } else { -1 };
             if self.gsp != 0 && (self.gsp > 0) != (dir > 0) {
@@ -787,9 +825,8 @@ impl Player {
                 // accelerates nor brakes on flat ground.
             }
         } else {
-            // Friction applies during control lock too
-            // (capture SYZ pf531-533 gsp4096->4084 after
-            // horizontal spring, lock active).
+            // Friction when no direction is held (also
+            // during control lock: SYZ step532 above).
             self.gsp = approach_zero(self.gsp, self.friction());
         }
 
@@ -1012,6 +1049,13 @@ impl Player {
             self.xvel -= self.xvel >> 5;
         }
 
+        // Upward velocity caps at -4032 for integration:
+        // capture GHZ pf1970 vy-4156, next two steps
+        // integrate -4032/-3976 (stored -3920); SYZ red
+        // spring vy-4096 likewise integrates -4032.
+        if self.yvel < -4032 {
+            self.yvel = -4032;
+        }
         // Y integrates with pre-gravity velocity; gravity
         // applies to stored vy afterwards (capture GHZ demo
         // pf373: dy=-1664/256 while stored vy=-1608).
@@ -1031,18 +1075,29 @@ impl Player {
 
         let w = self.width as i32;
         let push = PUSH_RADIUS;
-        // Wall sensors.
+        // Wall sensors. Falling (not rolling/jumping)
+        // into a wall sets gsp = yvel: capture SYZ
+        // pf783 vx924 vy224 -> vx0 gsp224, retained
+        // while sliding down the shaft. Rolling wall
+        // hits retain gsp (SYZ pf1073 gsp605), as do
+        // rising jump hits (GHZ pf791 gsp1146).
         if self.xvel > 0 {
             let d = ground.wall_dist_right(self.x_px() + push, self.y_px(), self.layer);
             if d < 0 {
                 self.x += d << 8;
                 self.xvel = 0;
+                if !self.rolling && !self.jumping && self.yvel > 0 {
+                    self.gsp = self.yvel;
+                }
             }
         } else if self.xvel < 0 {
             let d = ground.wall_dist_left(self.x_px() - push, self.y_px(), self.layer);
             if d < 0 {
                 self.x -= d << 8;
                 self.xvel = 0;
+                if !self.rolling && !self.jumping && self.yvel > 0 {
+                    self.gsp = self.yvel;
+                }
             }
         }
         // Ceiling sensors while rising.
@@ -1091,7 +1146,17 @@ impl Player {
         let feet = self.y_px() + self.height as i32;
         let (dl, al) = ground.floor_dist(self.x_px() - w, feet, self.layer);
         let (dr, ar) = ground.floor_dist(self.x_px() + w, feet, self.layer);
-        let cand = |d: i32| d <= 0 && d >= -GROUND_STICK;
+        // Hurt knockback landing requires penetration
+        // (dist < 0): capture MZ pf856 hurt feet444
+        // left sensor dist0 angle8, Sonic stays air
+        // (vy1184) and lands pf858 at x1631.547;
+        // dist<=0 landed pf856 at x1629.547. Normal
+        // jumping landing at dist0 lands (MZ pf982
+        // left sensor1909 dist0 angle8).
+        let cand = |d: i32| {
+            (d < 0 || (d == 0 && !self.hurt_state))
+                && d >= -GROUND_STICK
+        };
         let chosen = match (cand(dl), cand(dr)) {
             (true, true) => Some(if dl <= dr { (dl, al) } else { (dr, ar) }),
             (true, false) => Some((dl, al)),

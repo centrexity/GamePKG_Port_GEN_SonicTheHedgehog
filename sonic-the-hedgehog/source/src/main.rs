@@ -28,6 +28,12 @@ use sonic1::vdp::{build_test_scene, Vdp};
 use sonic1::video::FrameBuffer;
 use sonic1::SonicLoop;
 
+// v12 dev: --plan-wp-start routes advance waypoints only
+// inside the box (no east-skip claim on westward routes).
+#[cfg(feature = "dev-tools")]
+static WP_STRICT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 struct Args {
     rom_path: Option<String>,
     frames: u64,
@@ -55,6 +61,7 @@ struct Args {
     giant_ring: bool,
     continue_after: bool,
     probe: Option<(i32, i32)>,
+    probe_step: i32,
     rings: Option<u16>,
     plan: bool,
     plan_beam: usize,
@@ -79,6 +86,11 @@ struct Args {
     plan_require_emerald: bool,
     plan_prefix: String,
     plan_wp_start: bool,
+    plan_target: Option<(i32, i32, i32)>,
+    fast_replay: bool,
+    nav_path: bool,
+    micro: bool,
+    micro_depth: u64,
 }
 
 fn parse_args() -> Args {
@@ -110,6 +122,7 @@ fn parse_args() -> Args {
         giant_ring: false,
         continue_after: false,
         probe: None,
+        probe_step: 8,
         rings: None,
         plan: false,
         plan_beam: 20,
@@ -133,7 +146,12 @@ fn parse_args() -> Args {
         plan_novelty: 22.0,
         plan_require_emerald: false,
         plan_prefix: String::new(),
+        plan_target: None,
+        fast_replay: false,
+        nav_path: false,
         plan_wp_start: false,
+        micro: false,
+        micro_depth: 300,
     };
     let mut i: usize = 1;
     while i < argv.len() {
@@ -209,12 +227,27 @@ fn parse_args() -> Args {
             "--plan-wp" => { args.plan_wp = next.clone().unwrap_or_default(); i += 1; }
             "--plan-no-wp" => args.plan_no_wp = true,
             "--plan-wp-start" => args.plan_wp_start = true,
+            "--fast-replay" => args.fast_replay = true,
+            "--micro" => args.micro = true,
+            "--micro-depth" => { args.micro_depth = next.and_then(|v| v.parse().ok()).unwrap_or(300); i += 1; }
+            "--nav-path" => args.nav_path = true,
+            "--plan-target" => {
+                let x = next.and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                let y = if i + 2 < argv.len() { argv[i + 2].parse::<i32>().unwrap_or(0) } else { 0 };
+                let r = if i + 3 < argv.len() { argv[i + 3].parse::<i32>().unwrap_or(64) } else { 64 };
+                args.plan_target = Some((x, y, r));
+                i = i + 3;
+            }
             "--continue-after" => args.continue_after = true,
             "--probe" => {
                 let x = next.and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
                 let y = if i + 2 < argv.len() { argv[i + 2].parse::<i32>().unwrap_or(0) } else { 0 };
                 args.probe = Some((x, y));
                 i = i + 2;
+            }
+            "--probe-step" => {
+                args.probe_step = next.and_then(|v| v.parse::<i32>().ok()).unwrap_or(8).max(1);
+                i = i + 1;
             }
             "--trace-every" => {
                 args.trace_every = next.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -796,16 +829,51 @@ fn main() {
                 level.entry_at(cx, cy)
             );
             println!("probe chunk {:02x}", level.chunk_at(cx, cy, false));
-            let mut row = cy - 192;
-            while row < cy + 192 {
+            for dx in [-9, 9] {
+                for dy in [-19, 19] {
+                    let sy = (cy + dy) ^ 15;
+                    println!(
+                        "probe sensor dx{} dy{} floor_sensor_up {:?} down {:?} ceil {:?} floor {:?}",
+                        dx,
+                        dy,
+                        level.floor_sensor(cx + dx, sy, true),
+                        level.floor_sensor(cx + dx, cy + dy, false),
+                        level.ceil_dist(cx + dx, cy + dy, 0),
+                        level.floor_dist(cx + dx, cy + dy, 0)
+                    );
+                }
+            }
+            for dx in [-9, 9] {
+                let sy = (cy - 19) ^ 15;
+                println!(
+                    "probe block dx{} sy{} up {:?} adjacent {:?} entry {:04x} adjentry {:04x}",
+                    dx,
+                    sy,
+                    level.floor_block_debug(cx + dx, sy, true),
+                    level.floor_block_debug(cx + dx, sy - 16, true),
+                    level.entry_at(cx + dx, sy),
+                    level.entry_at(cx + dx, sy - 16)
+                );
+            }
+            for dy in [-9, 9] {
+                println!(
+                    "probe wallsensor dy{} left {:?} right {:?}",
+                    dy,
+                    level.wall_sensor((cx - 19) ^ 15, cy + dy, true),
+                    level.wall_sensor(cx + 19, cy + dy, false)
+                );
+            }
+            let step = args.probe_step;
+            let mut row = cy - 24 * step;
+            while row < cy + 24 * step {
                 let mut line = format!("{:5} ", row);
-                let mut col = cx - 384;
-                while col < cx + 384 {
+                let mut col = cx - 48 * step;
+                while col < cx + 48 * step {
                     line.push(if level.solid_at(col, row, 0) { '#' } else { '.' });
-                    col += 8;
+                    col += step;
                 }
                 println!("{}", line);
-                row += 8;
+                row += step;
             }
         }
     }
@@ -827,6 +895,10 @@ fn main() {
         // sequencing tests; never an act-completion claim.
         sonic.player.rings = r;
         println!("sonic-dev: granted {r} rings (dev only)");
+    }
+    if args.micro {
+        run_micro(&args, sonic);
+        return;
     }
     if args.plan {
         if args.plan5 {
@@ -850,6 +922,9 @@ fn main() {
         }
         None => Vec::new(),
     };
+    if args.fast_replay {
+        sonic.dev_fast = true;
+    }
     let mut autopilot = Autopilot::new();
     autopilot.giant_ring = args.giant_ring;
     let mut recorded: Vec<u8> = Vec::new();
@@ -2396,6 +2471,236 @@ fn apply_warp(sonic: &mut Sonic, wx: i32, wy: i32) {
 }
 
 
+// v16 dev-only per-frame micro-search: beam/BFS over pad
+// alphabet from a cloned guest state (prefix replay), for
+// needle crossings segment macros cannot express. Pad bits
+// only; records are prefix+suffix and replay-verified.
+#[cfg(feature = "dev-tools")]
+fn run_micro(args: &Args, mut sonic: Sonic) {
+    let (tx, ty, tr) = args.plan_target.unwrap_or((1800, 1150, 200));
+    sonic.dev_fast = true;
+    let mut pre: Vec<u8> = Vec::new();
+    while sonic.act_frames == 0 && sonic.flow.mode == 4 && pre.len() < 400 {
+        apply_bits(&mut sonic, 0);
+        sonic.tick();
+        pre.push(0);
+    }
+    let mut prefix: Vec<u8> = Vec::new();
+    if !args.plan_prefix.is_empty() {
+        let text = std::fs::read_to_string(&args.plan_prefix).unwrap_or_default();
+        prefix = parse_rle(&text);
+        for bits in prefix.iter().skip(pre.len()) {
+            apply_bits(&mut sonic, *bits);
+            sonic.tick();
+        }
+    }
+    if let Some((wx, wy)) = args.warp {
+        apply_warp(&mut sonic, wx, wy);
+    }
+    let root_inputs = if prefix.is_empty() { pre.clone() } else { prefix.clone() };
+    println!(
+        "micro: prefix {} player ({},{}) rings {} target ({},{},{}) beam {} depth {} seed {}",
+        root_inputs.len(), sonic.player.x_px(), sonic.player.y_px(),
+        sonic.player.rings, tx, ty, tr, args.plan_beam, args.micro_depth, args.plan_seed
+    );
+    // Strip ROM/level for cheap clones; restore per tick.
+    let mut rom = std::mem::take(&mut sonic.rom);
+    sonic.dev_strip_level = true;
+    let mut shared_level = sonic.level.take();
+    let pristine_level = shared_level.clone();
+    let lvl_state = |l: &Option<sonic1::level::Level>| match l {
+        Some(l) => (l.loop_swapped.clone(),
+            [l.boundary_left, l.boundary_right, l.boundary_top, l.boundary_bottom],
+            l.water_level, l.has_water),
+        None => (Vec::new(), [0; 4], 0, false),
+    };
+    struct Node {
+        parent: i32,
+        bits: u8,
+        sonic: Option<Box<Sonic>>,
+        lvl: (Vec<bool>, [i32; 4], i32, bool),
+        score: i64,
+    }
+    let score_of = |s: &Sonic, seed: u64| -> i64 {
+        let (x, y) = (s.player.x_px() as i64, s.player.y_px() as i64);
+        let vx = s.player.xvel as i64;
+        let vy = s.player.yvel as i64;
+        let mut sc = x * 8 - (y - ty as i64).abs() * 2;
+        // East of the gate wall, low: the objective region.
+        if x > 1600 && y > 1024 { sc += 4000 + (x - 1600) * 8; }
+        if x > 1700 && y > 1000 { sc += 2000; }
+        // Needle approach: falling fast eastbound near the
+        // floor-1024 plane.
+        if y > 900 && y < 1060 && vy > 0 { sc += vy / 2; }
+        if vx > 0 { sc += vx / 4; }
+        if s.player.rings > 0 { sc += 200; }
+        if seed == 1 { sc = x * 8 - (y - 1030).abs() * 4 + if vy > 0 { vy } else { 0 }; }
+        if seed == 2 { sc = x * 4 - (y - ty as i64).abs() + vx / 2; }
+        if seed == 3 { sc = x * 8 + y * 2; } // low route
+        if seed == 4 { sc = x * 8 - y * 2; } // upper route
+        if seed >= 10 {
+            // v17 generic route target: distance to
+            // (tx,ty), eastward progress, rings kept.
+            // seed 11 weights x heavily (east corridor),
+            // seed 12 weights y heavily (climb/drop).
+            let dx = (x - tx as i64).abs();
+            let dy = (y - ty as i64).abs();
+            sc = match seed {
+                11 => x * 8 - dy * 4,
+                12 => -dx * 2 - dy * 8,
+                13 => -x * 8 - dy * 4, // westward route
+                _ => -dx * 4 - dy * 4,
+            };
+            if vx > 0 && seed != 13 { sc += vx / 8; }
+            if vx < 0 && seed == 13 { sc -= vx / 8; }
+            if s.player.rings > 0 { sc += 300; }
+        }
+        sc
+    };
+    let root_lvl = lvl_state(&shared_level);
+    let mut nodes: Vec<Node> = vec![Node {
+        parent: -1, bits: 0,
+        sonic: Some(Box::new(sonic.clone())),
+        lvl: root_lvl, score: score_of(&sonic, args.plan_seed),
+    }];
+    let mut layer: Vec<usize> = vec![0];
+    let alphabet: [u8; 11] = [8, 0, 4, 40, 36, 32, 2, 10, 6, 9, 5];
+    let beam = args.plan_beam.max(16);
+    let t0 = std::time::Instant::now();
+    let mut best: (i64, usize) = (i64::MIN, 0);
+    let mut goal: Option<usize> = None;
+    let mut generated: u64 = 0;
+    for depth in 0..args.micro_depth {
+        if t0.elapsed().as_secs() > args.plan_wall { break; }
+        let mut cand: Vec<usize> = Vec::new();
+        let mut seen: std::collections::HashMap<(i32,i32,i32,i32,i32,u8,u8,u16,i32,i32), i64> =
+            std::collections::HashMap::new();
+        for &nid in &layer {
+            let parent = match nodes[nid].sonic.take() { Some(s) => *s, None => continue };
+            let plvl = nodes[nid].lvl.clone();
+            for &bits in &alphabet {
+                let mut st = parent.clone();
+                st.rom = std::mem::take(&mut rom);
+                if let Some(l) = &mut shared_level {
+                    l.loop_swapped = plvl.0.clone();
+                    l.boundary_left = plvl.1[0]; l.boundary_right = plvl.1[1];
+                    l.boundary_top = plvl.1[2]; l.boundary_bottom = plvl.1[3];
+                    l.water_level = plvl.2; l.has_water = plvl.3;
+                }
+                st.level = shared_level.take();
+                apply_bits(&mut st, bits);
+                st.tick();
+                rom = std::mem::take(&mut st.rom);
+                let child_lvl = match st.level.take() {
+                    Some(l) => { let f = lvl_state(&Some(l.clone())); shared_level = Some(l); f }
+                    None => { shared_level = pristine_level.clone(); plvl.clone() }
+                };
+                generated += 1;
+                let (x, y) = (st.player.x_px(), st.player.y_px());
+                if st.player.dead || st.flow.mode != 4 { continue; }
+                if args.plan_seed >= 10 {
+                    if x < 0 || x > 7000 || y < 0 || y > 1600 { continue; }
+                } else if x < 600 || x > 3200 || y < 400 || y > 1500 { continue; }
+                let sc = score_of(&st, args.plan_seed);
+                // Signature dedup within the layer.
+                let mut obj_sig = (0i32, 0i32);
+                for idx in 0..128 {
+                    if let Some(o) = st.objects.get(idx) {
+                        if o.alive && matches!(o.id, 0x30 | 0x33 | 0x46 | 0x32 | 0x4c | 0x4e | 0x51 | 0x52 | 0x15 | 0x31 | 0x2f | 0x54 | 0x71) {
+                            obj_sig.0 += o.x_px() * 3 + o.y_px();
+                            obj_sig.1 += o.extra[4] as i32 + o.extra[5] as i32 * 7;
+                        }
+                    }
+                }
+                let key = (x / 2, y / 2, st.player.xvel / 48, st.player.yvel / 48,
+                    st.player.gsp / 48,
+                    (st.player.airborne as u8) | ((st.player.rolling as u8) << 1)
+                        | ((st.player.on_object as u8) << 2) | (st.player.height << 3),
+                    st.player.angle / 16, st.player.rings, obj_sig.0 / 4, obj_sig.1);
+                if let Some(&prev) = seen.get(&key) {
+                    if prev >= sc { continue; }
+                }
+                seen.insert(key, sc);
+                nodes.push(Node { parent: nid as i32, bits,
+                    sonic: Some(Box::new(st)), lvl: child_lvl, score: sc });
+                let cid = nodes.len() - 1;
+                cand.push(cid);
+                if sc > best.0 { best = (sc, cid); }
+                if args.plan_seed >= 10 {
+                    if (x - tx).abs() <= tr && (y - ty).abs() <= tr {
+                        goal = Some(cid);
+                    }
+                } else if (x >= tx && y >= ty - tr) || ((x - tx).abs() <= tr && (y - ty).abs() <= tr && x >= tx - tr) {
+                    if x >= 1780 && y > 900 { goal = Some(cid); }
+                }
+            }
+            nodes[nid].sonic = Some(Box::new(parent));
+        }
+        if cand.is_empty() { println!("micro: layer {} empty", depth); break; }
+        // Selection: half global score, half bucket diversity
+        // (x/y/air bands), so shaft-stand states cannot
+        // monopolise the beam.
+        cand.sort_by_key(|&id| std::cmp::Reverse(nodes[id].score));
+        let mut next: Vec<usize> = Vec::new();
+        let mut chosen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for &id in cand.iter().take(beam / 2) {
+            if chosen.insert(id) { next.push(id); }
+        }
+        let mut buckets: std::collections::HashMap<(i32, i32, bool), usize> =
+            std::collections::HashMap::new();
+        for &id in &cand {
+            if next.len() >= beam { break; }
+            if chosen.contains(&id) { continue; }
+            let s = nodes[id].sonic.as_ref().unwrap();
+            let b = (s.player.x_px() / 48, s.player.y_px() / 48, s.player.airborne);
+            let c = buckets.entry(b).or_insert(0);
+            if *c < 24 { *c += 1; chosen.insert(id); next.push(id); }
+        }
+        for &id in &cand {
+            if next.len() >= beam { break; }
+            if chosen.insert(id) { next.push(id); }
+        }
+        // Free non-selected states (keep arena for records).
+        for &id in &cand {
+            if !chosen.contains(&id) { nodes[id].sonic = None; }
+        }
+        for &id in &layer { nodes[id].sonic = None; }
+        layer = next;
+        if depth % 20 == 0 || goal.is_some() {
+            let b = nodes[best.1].sonic.as_ref()
+                .map(|s| (s.player.x_px(), s.player.y_px(), s.player.rings));
+            let mx = layer.iter().filter_map(|&id| nodes[id].sonic.as_ref())
+                .map(|s| s.player.x_px()).max().unwrap_or(0);
+            println!("micro: depth {} layer {} cand {} generated {} best {:?} layer_max_x {} wall_s {:.1}",
+                depth, layer.len(), cand.len(), generated, b, mx, t0.elapsed().as_secs_f64());
+        }
+        if goal.is_some() { break; }
+    }
+    let end = goal.unwrap_or(best.1);
+    let mut suffix: Vec<u8> = Vec::new();
+    let mut cur = end as i32;
+    while cur > 0 {
+        suffix.push(nodes[cur as usize].bits);
+        cur = nodes[cur as usize].parent;
+    }
+    suffix.reverse();
+    let mut full = root_inputs.clone();
+    full.extend_from_slice(&suffix);
+    let end_state = nodes[end].sonic.as_ref()
+        .map(|s| (s.player.x_px(), s.player.y_px(), s.player.rings, s.player.xvel, s.player.yvel));
+    println!("micro: {} suffix {} total {} end {:?} generated {}",
+        if goal.is_some() { "GOAL" } else { "BEST" },
+        suffix.len(), full.len(), end_state, generated);
+    if let Some(path) = &args.record {
+        let _ = std::fs::write(path, format_rle(&full));
+        println!("micro: recorded {} frames to {path}", full.len());
+    }
+}
+#[cfg(not(feature = "dev-tools"))]
+fn run_micro(_args: &Args, _sonic: Sonic) {
+    eprintln!("sonic-dev: micro requires --features dev-tools");
+}
+
 #[cfg(feature = "dev-tools")]
 mod planner {
     use super::*;
@@ -2674,6 +2979,11 @@ impl NavField {
                 // (MZ2 upper, LZ3 spokes).
                 | 0x71 | 0x52 | 0x57 | 0x53 | 0x61 | 0x5b | 0x62
                 | 0x46 | 0x51 | 0x69 | 0x6c | 0x70
+                // v9: SBZ wheel/orbit/door/waypoint-chain
+                // platforms are route mechanisms; without
+                // standable cells the $6f chain (SBZ1 final
+                // segment) scored nav-unreachable.
+                | 0x66 | 0x67 | 0x6b | 0x6f
                 | 0x0b | 0x47 => {
                     // Mark a small span above the object.
                     let mut dx = -2;
@@ -2689,6 +2999,37 @@ impl NavField {
                             dy += 1;
                         }
                         dx += 1;
+                    }
+                    if pl.id == 0x6f && pl.subtype >= 0x80 {
+                        // Mark the whole rectangular chain
+                        // path (guest group origins/corners,
+                        // objects.rs ID_WAYPOINT_PLATFORM) so
+                        // nav distance follows the ride.
+                        const GROUPS: [(i32, i32); 6] = [
+                            (3712, 880), (3968, 736), (4224, 624),
+                            (3968, 1392), (7040, 1648), (7296, 1504),
+                        ];
+                        const CORNERS: [(i32, i32); 4] =
+                            [(-108, 0), (111, -110), (111, -48), (-108, 62)];
+                        let group = (((pl.subtype >> 4) & 0x07) as usize).min(5);
+                        let (ox, oy) = GROUPS[group];
+                        for ci in 0..4 {
+                            let (ax, ay) = (ox + CORNERS[ci].0, oy + CORNERS[ci].1);
+                            let (bx, by) = (ox + CORNERS[(ci + 1) % 4].0, oy + CORNERS[(ci + 1) % 4].1);
+                            let steps = ((bx - ax).abs().max((by - ay).abs()) / 16).max(1);
+                            let mut si = 0;
+                            while si <= steps {
+                                let px = ax + (bx - ax) * si / steps;
+                                let py = ay + (by - ay) * si / steps;
+                                let (cx, cy) = (px.div_euclid(16), py.div_euclid(16) - 1);
+                                if cx >= 0 && cy >= 0 && cx < w && cy < h
+                                    && !is_solid(cx, cy)
+                                {
+                                    standable[(cy * w + cx) as usize] = true;
+                                }
+                                si += 1;
+                            }
+                        }
                     }
                     if pl.id == 0x59 {
                         elev_cols.push(gx);
@@ -2986,6 +3327,56 @@ impl NavField {
     // Distance in cells from (px,py) to goal, searching a
     // small neighbourhood for a standable cell. None if
     // unreachable/unknown.
+    // v10: greedy descent path from (px,py) to the nav
+    // goal, for route/waypoint analysis (dev only).
+    fn path_from(&self, px: i32, py: i32) -> Vec<(i32, i32, i32)> {
+        let mut out: Vec<(i32, i32, i32)> = Vec::new();
+        if self.w == 0 { return out; }
+        let (mut gx, mut gy) = (px.div_euclid(16), py.div_euclid(16));
+        // Snap to nearest reachable standable cell.
+        let mut best: Option<(i32, i32, i32)> = None;
+        for dy in -6..=9 {
+            for dx in -4..=4 {
+                let (cx, cy) = (gx + dx, gy + dy);
+                if cx >= 0 && cy >= 0 && cx < self.w && cy < self.h {
+                    let idx = (cy * self.w + cx) as usize;
+                    if self.standable[idx] && self.dist[idx] >= 0 {
+                        let v = self.dist[idx] + dx.abs() + dy.abs();
+                        if best.map(|b| v < b.2).unwrap_or(true) {
+                            best = Some((cx, cy, v));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((cx, cy, _)) = best { gx = cx; gy = cy; } else { return out; }
+        for _ in 0..4000 {
+            let d = self.dist[(gy * self.w + gx) as usize];
+            out.push((gx * 16 + 8, gy * 16 + 8, d));
+            if d <= 0 { break; }
+            let mut nxt: Option<(i32, i32, i32)> = None;
+            for dy in -3..=3 {
+                for dx in -3..=3 {
+                    if dx == 0 && dy == 0 { continue; }
+                    let (cx, cy) = (gx + dx, gy + dy);
+                    if cx < 0 || cy < 0 || cx >= self.w || cy >= self.h { continue; }
+                    let idx = (cy * self.w + cx) as usize;
+                    if self.standable[idx] && self.dist[idx] >= 0 && self.dist[idx] < d {
+                        let score = self.dist[idx] * 4 + dx.abs() + dy.abs();
+                        if nxt.map(|n| score < n.2).unwrap_or(true) {
+                            nxt = Some((cx, cy, score));
+                        }
+                    }
+                }
+            }
+            match nxt {
+                Some((cx, cy, _)) => { gx = cx; gy = cy; }
+                None => break,
+            }
+        }
+        out
+    }
+
     fn dist_at(&self, px: i32, py: i32) -> Option<i32> {
         if self.w == 0 {
             return None;
@@ -3605,6 +3996,23 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
                     dir_bit
                 }
             }
+            // v10 segment macros: tap dir then stay
+            // (step onto button / platform edge and
+            // wait for the mechanism), and jump-then-dir.
+            21 => if (t as i32) < param { dir_bit } else { 0 },
+            22 => {
+                if t == 0 && !st.sonic.player.airborne {
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param { dir_bit | B_B } else { B_B }
+                } else if (t as i32) >= param {
+                    dir_bit
+                } else {
+                    0
+                }
+            }
             _ => 0,
         };
         if kind != 0 && kind != 1 && kind != 99 {
@@ -3618,10 +4026,15 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
         if px > st.best_x { st.best_x = px; }
         while st.wp_idx < st.waypoints.len() {
             let (wx, wy) = st.waypoints[st.wp_idx];
-            if ((px - wx).abs() < 112
-                && (st.sonic.player.y_px() - wy).abs() < 160)
-                || (px > wx + 320
-                    && (st.sonic.player.y_px() - wy).abs() < 160)
+            // v10: tighter advance; the old 112x160
+            // box let wall-trap states (MZ1 3957,852
+            // vs wp 4100,730) claim waypoints they
+            // never reached, inflating elite progress.
+            if ((px - wx).abs() < 72
+                && (st.sonic.player.y_px() - wy).abs() < 112)
+                || (!WP_STRICT.load(std::sync::atomic::Ordering::Relaxed)
+                    && px > wx + 192
+                    && (st.sonic.player.y_px() - wy).abs() < 112)
             {
                 st.wp_idx += 1;
             } else {
@@ -4834,9 +5247,20 @@ pub fn run_planner4(args: &Args, mut sonic: Sonic) {
                 if frames > args.plan_max {
                     continue;
                 }
-                let done = plan_completed(
+                let mut done = plan_completed(
                     &st.sonic, start_zone, start_act, args.giant_ring, st.ss_exited,
                 );
+                if let Some((tx, ty, tr)) = args.plan_target {
+                    if st.deaths == 0
+                        && st.sonic.flow.mode == 4
+                        && (st.sonic.player.x_px() - tx).abs() <= tr
+                        && (st.sonic.player.y_px() - ty).abs() <= tr
+                        && (!st.sonic.player.airborne
+                            || st.sonic.player.on_object)
+                    {
+                        done = true;
+                    }
+                }
                 if st.deaths > 0 && !done {
                     continue;
                 }
@@ -5185,7 +5609,7 @@ fn p5_macros(seg: u32) -> Vec<(u8, i32, u8)> {
     }
     // Wait-then-move / wait-then-jump: seesaw/platform
     // phase alignment without drifting off the gate.
-    for k in [3, 6] {
+    for k in [3, 6, 10, 14, 20, 28] {
         if k < s {
             v.push((16, k, B_R));
             v.push((16, k, B_L));
@@ -5202,6 +5626,19 @@ fn p5_macros(seg: u32) -> Vec<(u8, i32, u8)> {
             v.push((19, k, B_R));
             v.push((20, k, B_R));
             v.push((20, k, B_L));
+        }
+    }
+    // v10: tap-and-stay positioning + jump-then-dir.
+    for k in [2, 5, 9] {
+        if k < s {
+            v.push((21, k, B_R));
+            v.push((21, k, B_L));
+        }
+    }
+    for k in [6, 12] {
+        if k < s {
+            v.push((22, k, B_R));
+            v.push((22, k, B_L));
         }
     }
     v
@@ -5329,11 +5766,20 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
     // down then up); only dedup consecutive repeats.
     waypoints.dedup();
     let spawn_x = sonic.player.x_px();
+    // v10 segment mode: --plan-target x y r focuses nav /
+    // progress on the segment target and stops when a
+    // child ends within r px of it (grounded or on an
+    // object, so the next segment starts from a stable
+    // state). Records chain via --plan-prefix.
+    let nav_goal = match args.plan_target {
+        Some((tx, ty, _)) => (tx, ty),
+        None => goal,
+    };
     let mut navs: Vec<NavField> = Vec::new();
     for wp in &waypoints {
         navs.push(NavField::build(&sonic, *wp));
     }
-    navs.push(NavField::build(&sonic, goal));
+    navs.push(NavField::build(&sonic, nav_goal));
     let nav = &navs[navs.len() - 1];
     let batch = if args.plan_beam > 0 { args.plan_beam } else { 64 };
     let frontier_cap = if args.plan_frontier > 0 { args.plan_frontier } else { 6000 };
@@ -5407,6 +5853,16 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
             root_boss_min
         );
     }
+    if args.nav_path {
+        let path = navs[navs.len() - 1].path_from(sonic.player.x_px(), sonic.player.y_px());
+        println!("navpath: {} points goal {:?} player ({},{})", path.len(), nav_goal, sonic.player.x_px(), sonic.player.y_px());
+        for (i, (x, y, d)) in path.iter().enumerate() {
+            if true {
+                println!("navpath {} {},{} d{}", i, x, y, d);
+            }
+        }
+        return;
+    }
     // replan-b: SS nav field from prefix SS grid, else from
     // the next special stage layout in ROM.
     let ss_nav: Vec<i32> = match &sonic.special {
@@ -5436,6 +5892,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
         };
     // replan-c: --plan-wp-start keeps westward route
     // waypoints (SBZ2 teleporter escape) unskipped.
+    WP_STRICT.store(args.plan_wp_start, std::sync::atomic::Ordering::Relaxed);
     let root_wp_idx = if args.plan_wp_start {
         0
     } else {
@@ -5490,6 +5947,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
     let mut expansions: u64 = 0;
     let mut generated: u64 = 0;
     let mut best_progress_node: usize = 0;
+    let mut best_x_node: usize = 0;
     let mut best_progress: f64 = f64::MIN;
     let mut best_goal_dist: i32 = i32::MAX;
     let mut last_progress_exp: u64 = 0;
@@ -5557,7 +6015,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
         let target = if wp_idx < waypoints.len() {
             waypoints[wp_idx]
         } else {
-            goal
+            nav_goal
         };
         match navs[wi].dist_at(px, py) {
             Some(d) => pr += d as f64 * args.plan_hweight,
@@ -5576,8 +6034,21 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                 pr += d as f64 * args.plan_hweight * 0.18;
             }
         }
+        // v10: Euclidean term so a nav-distance leak
+        // through a wall/slab (goal_dist ~19 at the
+        // MZ1 trap) cannot monopolise the frontier;
+        // states actually nearer the waypoint win.
+        let euclid = (((target.0 - px) as f64).powi(2)
+            + ((target.1 - py) as f64).powi(2)).sqrt();
+        pr += euclid * 1.5;
         pr -= wp_idx as f64 * 1200.0;
         pr -= px as f64 * 0.08;
+        if py < 0 {
+            // v10: ceiling-top running (SBZ3) is not
+            // capture-proven; penalise so search finds
+            // the intended route.
+            pr += 9000.0 + (-py) as f64 * 40.0;
+        }
         let lamps_passed = lamps.iter().filter(|l| px > l.0).count();
         pr -= lamps_passed as f64 * 150.0;
         if boss_min < 99 {
@@ -5648,7 +6119,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
         for idx in 0..128 {
             if let Some(o) = sonic.objects.get(idx) {
                 if o.alive
-                    && matches!(o.id, 0x2f | 0x30 | 0x31 | 0x32 | 0x41 | 0x46 | 0x52 | 0x66 | 0x6b | 0x6f)
+                    && matches!(o.id, 0x15 | 0x2f | 0x30 | 0x31 | 0x32 | 0x33 | 0x41 | 0x46 | 0x52 | 0x53 | 0x56 | 0x57 | 0x59 | 0x5a | 0x5b | 0x5d | 0x5e | 0x61 | 0x63 | 0x66 | 0x67 | 0x68 | 0x69 | 0x6b | 0x6c | 0x6f | 0x70 | 0x71)
                 {
                     let dx = (o.x_px() - px).abs();
                     let dy = (o.y_px() - py).abs();
@@ -6006,10 +6477,33 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                 if frames > args.plan_max {
                     continue;
                 }
-                let done = plan_completed(
+                let mut done = plan_completed(
                     &st.sonic, start_zone, start_act, args.giant_ring, st.ss_exited,
                 );
+                // v11: segment target stop (planner4 had
+                // it, planner5 only used it as nav goal,
+                // so segment lanes burned full wall after
+                // reaching the target). Stable states only:
+                // grounded or on an object, deaths 0.
+                if let Some((tx, ty, tr)) = args.plan_target {
+                    if st.deaths == 0
+                        && st.sonic.flow.mode == 4
+                        && st.sonic.flow.zone == start_zone
+                        && st.sonic.flow.act == start_act
+                        && (st.sonic.player.x_px() - tx).abs() <= tr
+                        && (st.sonic.player.y_px() - ty).abs() <= tr
+                        && (!st.sonic.player.airborne
+                            || st.sonic.player.on_object)
+                    {
+                        done = true;
+                    }
+                }
                 if st.deaths > 0 && !done {
+                    continue;
+                }
+                if !done && st.sonic.player.y_px() < 0 {
+                    // v10: prune ceiling-top states; not
+                    // capture-proven (SBZ3 MAME wall).
                     continue;
                 }
                 let mode = st.sonic.flow.mode;
@@ -6063,14 +6557,25 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                     for idx in 0..128 {
                         if let Some(o) = st.sonic.objects.get(idx) {
                             if o.alive
-                                && matches!(o.id, 0x5e | 0x59 | 0x69 | 0x6c | 0x70 | 0x5b | 0x52 | 0x5a | 0x2f | 0x30 | 0x31 | 0x32 | 0x66 | 0x6f | 0x6b | 0x67 | 0x15 | 0x53)
+                                && matches!(o.id, 0x5e | 0x59 | 0x69 | 0x6c | 0x70 | 0x5b | 0x52 | 0x5a | 0x2f | 0x30 | 0x31 | 0x32 | 0x66 | 0x6f | 0x6b | 0x67 | 0x15 | 0x53 | 0x33 | 0x46 | 0x56 | 0x57 | 0x5d | 0x61 | 0x63 | 0x68 | 0x71)
                                 && (o.x_px() - px).abs() < 288
                                 && (o.y_px() - py).abs() < 288
                             {
                                 sig ^= (o.id.wrapping_mul(31))
                                     ^ ((o.extra[0] / 16) as u8).wrapping_mul(7)
                                     ^ (o.extra[1] as u8).wrapping_mul(13)
-                                    ^ o.routine.wrapping_mul(3);
+                                    ^ o.routine.wrapping_mul(3)
+                                    // v10: mechanism travel
+                                    // state (platform offset /
+                                    // block sink / door slide)
+                                    // and coarse position, so
+                                    // same player cell with the
+                                    // platform up vs lowered is
+                                    // not a duplicate.
+                                    ^ ((o.extra[4] / 16) as u8).wrapping_mul(17)
+                                    ^ (o.extra[5] as u8).wrapping_mul(19)
+                                    ^ ((o.y_px() / 32) as u8).wrapping_mul(23)
+                                    ^ ((o.x_px() / 32) as u8).wrapping_mul(29);
                             }
                         }
                     }
@@ -6083,6 +6588,8 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                     // replan-b: SS maze angle + emerald/rings
                     // are critical state; same pos/vel at a
                     // different rotation has a different future.
+                    sig ^= (st.sonic.objects.buttons_mask() & 0xff) as u8;
+                    sig ^= ((st.sonic.objects.buttons_mask() >> 8) & 0xff) as u8;
                     if st.sonic.player.underwater {
                         sig ^= (st.sonic.player.drown_timer / 240) as u8;
                     }
@@ -6214,7 +6721,13 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                     },
                     None => 0.0,
                 };
+                let prog_target = if nodes[cid].wp_idx < waypoints.len() {
+                    waypoints[nodes[cid].wp_idx]
+                } else { nav_goal };
+                let prog_euclid = (((prog_target.0 - dpx) as f64).powi(2)
+                    + ((prog_target.1 - dpy) as f64).powi(2)).sqrt();
                 let progress = ss_prog + nodes[cid].wp_idx as f64 * 6000.0
+                    - prog_euclid * 2.0
                     - wp_dist as f64 * 8.0
                     - goal_dist as f64 * 2.0
                     + nodes[cid].best_x as f64 * 0.25
@@ -6239,6 +6752,9 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                 if progress > best_progress {
                     best_progress = progress;
                     best_progress_node = cid;
+                }
+                if nodes[cid].best_x > nodes[best_x_node].best_x {
+                    best_x_node = cid;
                 }
                 if progressed {
                     last_progress_exp = expansions;
@@ -6438,8 +6954,93 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
 
     let (final_id, completed) = match completed_node {
         Some(id) => (id, true),
-        None => (best_progress_node, false),
+        None => {
+            if nodes[best_x_node].best_x
+                > nodes[best_progress_node].best_x + 128
+            {
+                println!(
+                    "planner5: recording furthest-x node player ({},{}) best_x {} over nav-best ({},{}) best_x {}",
+                    nodes[best_x_node].px, nodes[best_x_node].py,
+                    nodes[best_x_node].best_x,
+                    nodes[best_progress_node].px,
+                    nodes[best_progress_node].py,
+                    nodes[best_progress_node].best_x
+                );
+                (best_x_node, false)
+            } else {
+                (best_progress_node, false)
+            }
+        }
     };
+    for e in elites.iter() {
+        let en = &nodes[e.node];
+        println!(
+            "planner5: elite player ({},{}) best_x {} wp {} frames {} progress {:.0}",
+            en.px, en.py, en.best_x, en.wp_idx, en.frames, e.progress
+        );
+    }
+    // v12 dev: preserve every elite as its own record
+    // ({record}.eliteN.rle) so upper-line elites are not
+    // lost when the furthest-x node is a low trap.
+    if let Some(path) = &args.record {
+        for (ei, e) in elites.iter().enumerate() {
+            let mut echain: Vec<usize> = Vec::new();
+            let mut ecur = e.node as i32;
+            while ecur >= 0 {
+                echain.push(ecur as usize);
+                ecur = nodes[ecur as usize].parent;
+            }
+            echain.reverse();
+            let mut einputs: Vec<u8> = if prefix_inputs.is_empty() {
+                pre.clone()
+            } else {
+                prefix_inputs.clone()
+            };
+            let mut st = RollState {
+                sonic: root_template_sonic.clone(),
+                auto: root_template_auto.clone(),
+                inputs: Vec::new(),
+                deaths: 0,
+                best_x: spawn_x,
+                boss_min_hits: 99,
+                ss_entered: false,
+                ss_exited: false,
+                emeralds: 0,
+                rings_at_ss: 0,
+                max_rings: 0,
+                path: Vec::new(),
+                wp_idx: 0,
+                waypoints: waypoints.clone(),
+            };
+            st.sonic.rom = rom.clone();
+            st.sonic.level = pristine_level.clone();
+            if let Some(l) = &mut st.sonic.level {
+                l.loop_swapped = nodes[0].lvl_loop.clone();
+                l.boundary_left = nodes[0].lvl_bounds[0];
+                l.boundary_right = nodes[0].lvl_bounds[1];
+                l.boundary_top = nodes[0].lvl_bounds[2];
+                l.boundary_bottom = nodes[0].lvl_bounds[3];
+                l.water_level = nodes[0].lvl_water;
+                l.has_water = nodes[0].lvl_has_water;
+            }
+            for id in echain.iter().skip(1) {
+                let node = &nodes[*id];
+                if node.macro_idx < 0 {
+                    continue;
+                }
+                let (kind, param, dir_bit) = macros[node.macro_idx as usize];
+                st.inputs.clear();
+                apply_macro(&mut st, kind, param, dir_bit, node.seg_len as u32);
+                einputs.extend_from_slice(&st.inputs);
+            }
+            let epath = format!("{path}.elite{ei}.rle");
+            let _ = std::fs::write(&epath, format_rle(&einputs));
+            println!(
+                "planner5: elite{ei} recorded {} frames player ({},{}) to {epath}",
+                einputs.len(), st.sonic.player.x_px(), st.sonic.player.y_px()
+            );
+        }
+    }
     let mut chain: Vec<usize> = Vec::new();
     let mut cur = final_id as i32;
     while cur >= 0 {

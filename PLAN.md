@@ -2056,3 +2056,721 @@ execution-risk approval pending). Next: renewed approval to
 process the clone and push; MZ1/MZ2/SBZ1 completion; demo
 blockers above; residual object exactness; signed-package run
 only when Jeffrey directs it.
+
+## Phase v9 — remaining acts, $32 button fix (2026-12-22/23, local only)
+
+Local work only: no git, no GitHub clone processing, no
+GamePKG_Ports, no parked ports, no signing/packaging. ROM
+REV00 MD5 `1bc674be034e43c96b86487ac69d9293`, never copied
+into source. Artifacts in
+`~/workspace/sonic-verification/phase-v9/acts/`.
+
+### MZ2 gate1 capture evidence and guest fix
+
+- MAME `genesis` NTSC level-select captures (offset 930:
+  port frame f -> MAME 930+f) of the gate1 area, plus ROM
+  disassembly, decide the v8 question: the pillar/$46
+  geometry was not the guest bug. Capture jump from the
+  button floor (centre 844.26) apexes at centre 813.54
+  (ceiling column underside 800), and running jumps pin at
+  centre x1621 / fall to the pit x1653,y1036, matching the
+  guest. The $30 platform is two objects in RAM (parent
+  routine 6 solid at y920, child routine 8 visual
+  oscillating y874-936); guest single solid top 864 is
+  correct for collision.
+- The real guest inaccuracy was the $32 button. ROM $BD2E:
+  y += 3, SolidObject d1=$1B (half-width 16+11), d2=d3=5,
+  standing top = placement y-2 (MZ2 gate button 1551,856
+  -> top 854), button byte set while Sonic stands on it.
+  Capture `v9-jump-btnr`: Sonic stands feet 854.5 on the
+  button and the $30 platform lowers y920 -> y1064.
+  Guest previously had default 8x8 at placement y (top 848)
+  and no solid interaction, so walking the floor (feet 863)
+  never triggered `standing_on` and the platform never
+  lowered. Fixed in `objects.rs` (width 16, height 5,
+  y+3, `solid_interact` every frame, press on stand) with
+  unit test `mz_button_32_solid_top_presses`.
+- With the fix the gate sequence works in-guest: pin at
+  x1524, jump onto the button, platform lowers, ride to
+  (1621,989), east pit (1653,1036) or west lower route
+  (1198,1164 / 1299,1141). The onward route east of the
+  pit / lower gap (x1650-1761, floor 1270) was not found
+  this phase: east wall x1762 top 836, pillar lower top
+  1062 vs jump apex feet 1063 from floor 1126, platform
+  bottom 1120 blocks the shaft. MZ2 best_x 1653, not
+  complete. Slab-top hypotheses were disproven: the slab
+  entry $4001 is sides/bottom-solid only, no top bit, so
+  nav standable cells above it were a heuristic leak.
+
+### Planner (dev harness only)
+
+- `--probe-step` option; NavField standable cells for
+  $66/$67/$6B/$6F placements, $6F spawner chain path cells
+  from guest group origins/corners, mechanism-proximity
+  bonus extended to $52/$53/$66/$67/$69/$6B/$6C/$6F/$71.
+  Pad bits only; disclosed warps diagnostic only, never
+  counted. SBZ1 chain boarding reached airborne best_x
+  7086/7324/7444 on the pre-fix guest, but that record is
+  invalidated by the button fix (see below) and was never
+  a counted completion.
+
+### Record invalidation and replans (honest)
+
+The $32 fix invalidates prior records that walked through
+buttons. Replay of the v8 16-act set on the fixed guest:
+GHZ1/2/3, SYZ1, SYZ2 giant-emerald, LZ2, SLZ1/2/3, SBZ2
+(completes frame 5787), FZ ending still verify; MZ3, SYZ3,
+LZ1, LZ3, SBZ3 do not. Replans (600 s wall lanes):
+SYZ3 re-completed (frame 3806, rings 17, deaths 0, boss 0,
+`phase-v9/acts/complete-syz3.rle`, replay-verified).
+MZ3 (best_x 2037), LZ1 (best_x 5365), LZ3 (best_x 6645),
+SBZ3 (best_x 3061), SBZ1 (best_x 2997 from scratch; prior
+6934 record invalid), MZ1 (best_x 4085, player 3957,852),
+MZ2 (best_x 1653) remain incomplete.
+
+**12/19 acts replay-verified complete in-act** on the
+current guest (deaths 0, no cheats/warps counted): GHZ1/2/3,
+SYZ1/2/3, LZ2, SLZ1/2/3, SBZ2, Final Zone. Giant-ring
+emerald and ending proven. Bosses hit to 0: GHZ3, SYZ3,
+SLZ3, FZ. This is fewer than v8's 16/19 because the guest
+is more accurate; the v8 count rested partly on walking
+through solid buttons.
+
+### Verification
+
+- Build release and release+dev-tools clean, zero warnings.
+  179 lib + 1 bin tests pass in both feature sets (one new
+  $32 test). Hostcheck 0 errors. Rom-check 19/19 levels,
+  189/189 PLC, 19/19 music, 49/49 SFX, DAC 3/3,
+  attribution 125/125. Guest greps: derive/unsafe/banned
+  std only in comments.
+- Determinism/pixel: boot600 frame 740e966b audio ec379659,
+  demo0-600 frame 69450e7a audio 2de12b61 (unchanged);
+  SS120/SS600 dumps byte-identical to v8 pins
+  (100.0000%). SS demo GOAL frame 1365, 44 rings, exit
+  1463 exact. Demo traces identical through frame 2100,
+  so step-align is unchanged: GHZ pf1911, MZ pf1102,
+  SYZ pf917 first err>24 of pf1994. Level demos still not
+  full-length.
+- Frame times not re-measured unloaded this phase; no
+  guest hot-path change beyond $32 solid interaction.
+
+**Honest completeness: not complete.** 12/19 acts, demos
+not full-length, residual approximations as v8, no signed
+package, no catalog entry, local only. Next: MZ1/MZ2/SBZ1
+routes, MZ3/LZ1/LZ3/SBZ3 replans on the fixed guest, demo
+blockers.
+
+## Phase v10 — acts recovery, segment chaining (2026-12-23, local only)
+
+Local work only: no git, no GitHub clone processing, no
+GamePKG_Ports, no parked ports, no signing/packaging/tagging.
+ROM REV00 MD5 `1bc674be034e43c96b86487ac69d9293`, never
+copied into source. Artifacts in
+`~/workspace/sonic-verification/phase-v10/acts/`. Pad bits
+only; warps diagnostic only, never counted. Completion
+claims below are full-mode replay, deaths 0.
+
+### Recovered acts (12/19 -> 15/19)
+
+- MZ3: screening old records found
+  `phase-v8/replan-g/complete-mz3.rle` (not the v8
+  replan-a record, which still fails) verifies on the
+  current guest. Copied to `phase-v10/acts/complete-mz3.rle`:
+  completed frame 2438, rings 27, boss_min_hits 0,
+  best_x 6664, player (6664,594).
+- LZ3: segment-chained. Prefix `phase-v9/acts/lz3-replan2.rle`
+  (6645,1229), segment east to (7762,1231) best_x 7893,
+  then chain segment to the capsule. `complete-lz3.rle`:
+  completed frame 7585, rings 0, boss_min_hits 8,
+  best_x 8385, player (8385,189). The boss activates,
+  flees upward and auto-defeats on its fight timer with
+  hits still 8; capsule/act-clear follows. This is the
+  ROM boss behaviour, not a hit-to-zero boss kill.
+- LZ1: segment-chained from an earlier prefix (the v9
+  record ends just before a drowning death). Truncated
+  prefix at frame 2000 (4287,726), chain to (6373,344)
+  best_x 6373, final segment via (6540,520) to the
+  signpost. `complete-lz1.rle`: completed frame 4756,
+  rings 25, best_x 6736, player (6736,252).
+
+**15/19 acts replay-verified complete in-act** on the
+current guest (deaths 0, no cheats/warps counted):
+GHZ1/2/3, MZ3, SYZ1/2/3, LZ1/2/3, SLZ1/2/3, SBZ2,
+Final Zone. Giant-ring emerald (SYZ2) and ending (FZ)
+proven. Bosses hit to 0: GHZ3, MZ3, SYZ3, SLZ3, FZ;
+LZ3 boss auto-defeats on timer (hits 8). Full replay
+record: `phase-v10/acts/replay-v10.txt` via
+`replay-v10.sh`.
+
+### Remaining acts and exact blockers
+
+- MZ1 best_x 4085, player (3957,852) wall/slab trap.
+  Upper-slab and lower-route segment chains (multiple
+  900 s lanes, several planner configurations) all
+  return to the trap; nav goal_dist leaks to ~18-19
+  through the slab. Warp diagnostic east of the gate
+  (4832,680) completes to the signpost in 539 frames,
+  so the blocker is the single wall/slab gate, not the
+  east segment. Warp record not counted.
+- MZ2 best_x 1653. Gate sequence works (button ->
+  platform lowers -> ride (1621,989)); upper route
+  reaches (1614,802)/(1618,815) on/near the $46 block
+  but not the lamppost (1920,650); lower lava route
+  does not progress east of the pit. Warp diagnostic
+  (1920,650) completes to the signpost in 1699 frames;
+  blocker is the gate crossing only. Not counted.
+- SBZ1 best_x 8512, player (8512,1912) furthest-east
+  record; nav-best (7085,1525). Segment chaining from
+  the spring segment (5770,1581, best_x 6669) reaches
+  east low ground past the signpost x (8800,840) but
+  ~1070 px below it; the collapsing-floor/monitors
+  upper line (7520-8176, ~1300) is not held. Records
+  ending (7743,1768)/(8507,1911) are frontier traps
+  (all children die or are pruned).
+- SBZ3 best_x 3061 intended route; NOT complete. A
+  guest ceiling route completes (frame 518-604,
+  best_x ~3560, run on ceiling top y~-20 to the spring
+  row), but MAME level-select replication at offsets
+  1121/1125/1127 does not reproduce it: MAME jump apex
+  centre y~14.7, Sonic hits the east wall x3061 and
+  falls to y108, while the guest slope jump
+  (vy -2019 at (2826,113), gsp 935) apexes centre
+  y~-32. State also differed (MAME gsp 864), so no
+  guest fix was made on this evidence alone; the
+  candidate is kept as `sbz3-ceiling-candidate.rle`
+  and explicitly not counted. Planner now prunes
+  y<0 states so search finds the intended west/down
+  route; intended-route lanes reach west (2585,227) /
+  door (2687,114) but not down/east. Warp diagnostic
+  (3300,900) also fails (best (3615,1086), furthest
+  (4337,1261)), so the east spoke/button/spring
+  segment is itself unproven. A slope-jump/grounded
+  yvel guest inaccuracy at this gate remains a
+  capture-evidence question for a future phase.
+- The final batch of 900 s lanes (MZ1 lower, MZ2 lower,
+  SBZ1 segment to 7600, SBZ3 west) was killed by a
+  service restart at wall ~640-874 s with no records
+  written; last best states are in the lane logs.
+  This is an interruption, not a completion or a
+  disproof of those routes.
+
+### Planner / guest changes
+
+- Guest: only `ObjectManager::buttons_mask()` accessor
+  in `objects.rs` (no behaviour change). No guest fix
+  this phase; no records invalidated.
+- Dev harness/planner only (`main.rs`): `--plan-target`
+  segment mode with `--plan-prefix` chaining,
+  `--fast-replay` screening (claims still full-mode),
+  macros 21 (tap-and-stay) and 22 (jump-then-dir),
+  mechanism-state visited signature (platform/block/
+  door travel state + global buttons mask), `--nav-path`
+  route analysis, furthest-x record + elite print on
+  failure, ceiling-state penalty then prune (y<0),
+  tighter waypoint advance (72x112 box; the old
+  112x160 box let wall traps claim waypoints), and
+  Euclidean terms in priority/progress so nav-distance
+  leaks through walls cannot monopolise the frontier.
+
+### Verification
+
+- Build release and release+dev-tools clean; 179 lib +
+  1 bin tests pass in both feature sets. Hostcheck
+  0 errors. Rom-check 19/19 levels, PLC 189/189,
+  music 19/19, SFX 49/49, DAC 3/3, attribution
+  125/125. Guest greps: derive/unsafe/banned std only
+  in comments; no ROM/assets in source tree.
+  (`phase-v10/acts/final-verify.log`)
+- Determinism x2: boot600 frame 740e966b audio
+  ec379659; demo0-600 frame 69450e7a audio 2de12b61
+  (unchanged). Pixel pins title/GHZ/SS120/SS600 all
+  100.0000% (0/71680 px diff). SS demo GOAL frame
+  1365, 44 rings, exit 1463 exact.
+- Demo step-align regenerated on the current guest
+  (`phase-v10/demo-align/`, `demo-step-align.txt`):
+  unchanged first err>24 GHZ pf1911, MZ pf1102,
+  SYZ pf917 of pf1994. Level demos still not
+  full-length.
+- Frame times: means ~1.88-1.97 ms (heavy ~2.02-2.11),
+  p50 ~1.86-1.95 ms; clean runs zero frames >10 ms.
+  Post-restart host contention produced non-repeating
+  spike clusters at differing frames with identical
+  final hashes; no reproducible guest frame >10 ms
+  was observed, and the guest hot path is unchanged
+  this phase. (`frametimes-repeat.txt`)
+
+**Honest completeness: not complete.** 15/19 acts,
+MZ1/MZ2/SBZ1/SBZ3 incomplete with blockers above,
+level demos not full-length, SBZ3 ceiling route
+capture-disproven and uncounted, residual object
+approximations as v8/v9, no signed package, no
+catalog entry, local only. Next: MZ1 wall/slab and
+MZ2 gate route or capture evidence, SBZ1 upper-line
+segment, SBZ3 intended route plus slope-jump capture
+comparison, demo blockers.
+
+## Phase v11 (2026-12-23, local only)
+
+### SBZ3 slope-jump resolved: standing span d1 = width+11
+
+Matched-state MAME capture (`captures/v11-sbz3-off1125`,
+RAM 1400-1700): jump frame 1510 x2822.48 y113 vx920
+vy-1664 gsp920 angle00, apex centre y~14.7. Guest before
+the fix: x2826.8 y113.6 vx861 vy-2019 gsp935. Cause was
+not slope projection (demo RAM scan confirms ROM projects
+ground velocity on shallow angles): Sonic runs on the
+$6B door 2688,192 s$CB (width 128, top 128) and MAME
+keeps him standing at dx131-134, i.e. ROM SolidObject
+d1 = width+11 = 139. The width-only guest span dropped
+him at x2819.8 onto the slope below (angle $F0, stale
+vy-355), and the jump added full -1664 for vy-2019 and
+the capture-disproven ceiling route. Fix: `standing_span`
+in objects.rs (used by standing_on and the sonic.rs
+on-object support check) returns width+10 inclusive
+(ROM exclusive d1) for $30/$31/$32/$6B, whose ROM d1
+values are width+11 ($30 d1=43, $32 d1=$1B=27, $31 at
+$B7A8). $32 is required in practice: width-only
+side-collides Sonic with the SBZ3 button 2864,120 at
+x2837 (dx27) and the door never slides. Unit test
+`sliding_block_6b_standing_span_width_plus_11`; the $32
+button test side case moved below the standing band.
+Candidate ceiling record now fails at the wall x3061,
+matching MAME. This invalidated SYZ3/LZ1/LZ2/LZ3/SBZ2
+records; SYZ3, LZ3 and SBZ2 were replanned complete
+(below), LZ1/LZ2 not yet.
+
+Planner (dev harness only): planner5 now honours
+--plan-target as a stopping condition, --nav-path prints
+all points, wait macros extended to k=3/6/10/14. Lane
+bug found and fixed in invocation: repeated --plan-wp
+flags overwrite; use one --plan-wp "x,y;x,y" with
+--plan-no-wp --plan-wp-start for ordered/westward routes.
+
+### Acts
+
+- **MZ1 COMPLETE in-act**: upper slope crosses the wall
+  at y~675 (prior low3 record frames 1209-1494 to
+  x4085,683), segment east over $55/$46/$31 blocks to
+  (4743,680), then signpost. Full-mode replay
+  `phase-v11/acts/complete-mz1.rle`: completed frame
+  2688, rings 23, deaths 0, mode 6.
+- **SYZ3 replanned COMPLETE**: frame 6898, rings 12,
+  boss 0, deaths 0 (`complete-syz3-v11.rle`).
+- **LZ3 replanned COMPLETE**: frame 6419, rings 0,
+  boss hits 8 (timer auto-defeat, ROM behaviour),
+  deaths 0 (`complete-lz3-v11.rle`).
+- **SBZ2 replanned COMPLETE**: frame 7061, rings 34,
+  deaths 0 (`complete-sbz2-v11.rle`).
+- Screening (`replay-screen-v11.txt`): **14/19 complete**
+  GHZ1/2/3, MZ1, MZ3, SYZ1/2/3, LZ3, SLZ1/2/3, SBZ2,
+  Final Zone; giant-ring emerald and ending retained.
+  Bosses to 0: GHZ3/MZ3/SYZ3/SLZ3/FZ; LZ3 timer.
+- MZ2 incomplete: upper best (1614,802) near $46
+  1648,784 (top 768) under slab 754; lower corridor
+  segment proven to (1557,1100) frames 759, east shaft
+  best (1743,1004), wall x~1749. Lowered $30 platform
+  bottom 1120 blocks the lower corridor at x1557, so
+  the lower route must pass under it before the button
+  press; east springs 1840-2224,1164 not yet reached.
+- SBZ1 incomplete: segment to (6876,1612) frames 5430,
+  $6F chain elites (7119,1520-1536), records fall to
+  low east (7412,1846); collapsing-floor upper line
+  7520-7648,1384 and monitors 8112-8176,1297 not held.
+- SBZ3 incomplete, intended route largely proven:
+  button press slides door west/down, segment west/down
+  to lamppost (1430,1772) frames 2230, east segment to
+  (4407,1020) frames 5550 rings 23, spokes elites
+  (3723,794)/(3755,794); final climb to spring row
+  3728,152 / Final Zone not yet completed. Records
+  trap at (4106,954-1005) and (3685,794-816).
+- LZ1/LZ2 incomplete after span invalidation: LZ1 best
+  (7276,1340)/(7207,1318) east low, LZ2 best
+  (3573,1503), gate (2730,1251).
+
+### Verification
+
+- 180 lib + 1 bin tests pass, release and dev-tools;
+  hostcheck 0 errors; rom-check 19/19 levels, PLC
+  189/189, music 19/19, SFX 49/49, DAC 3/3,
+  attribution 125/125. Guest greps derive/unsafe/banned
+  std only in comments; no ROM/assets in source.
+  (`phase-v11/verify-tests.log`, `verify.log`)
+- Determinism x2 unchanged: boot600 frame 740e966b
+  audio ec379659; demo0-600 frame 69450e7a audio
+  2de12b61; SS120 dc2d8ab2, SS600 f0c1153b (pixel pins
+  unchanged). SS demo GOAL frame 1365, 44 rings,
+  exit 1463 exact.
+- Demo step-align regenerated (`phase-v11/demo-align/`):
+  unchanged first err>24 GHZ pf1911, MZ pf1102,
+  SYZ pf917 of pf1994. Level demos not full-length.
+- GHZ1 frametimes 3600f x3: mean 1.855-1.884 ms,
+  p50 ~1.85 ms, zero frames >10 ms in all 3 runs.
+
+**Honest completeness: not complete.** 14/19 acts;
+MZ2/LZ1/LZ2/SBZ1/SBZ3 incomplete with blockers above,
+level demos not full-length, residual object
+approximations as before, no signed package, no
+catalog entry, local only. Next: MZ2 east-shaft/spring
+crossing, SBZ1 $6F ride phase, SBZ3 spoke climb,
+LZ1/LZ2 replans, demo blockers.
+
+## Phase v12 (2026-12-23, local only)
+
+### LZ1 recovered, then invalidated by $63 fix; SBZ3 complete
+
+- **LZ1 COMPLETE** (pre-$63-fix guest): slope waypoint
+  correction (signpost 6736,232 reached by slope rising
+  east from floor ~496; east-low waypoints were wrong),
+  frame 5000, rings 25, deaths 0, full-mode replay
+  (`phase-v12/acts/complete-lz1.rle`). Later invalidated
+  by the $63 fix below (death f2277 at 4341,527);
+  replan best (5365,797) east, signpost climb unrecovered.
+- **SBZ3 COMPLETE in-act**: strict waypoint advance
+  (dev planner: --plan-wp-start no longer east-skip
+  claims waypoints; SBZ3 bubble waypoint had been
+  claimed at 4266,951), bubble segment (3525,803)
+  frames 6290 rings 27 (air budget to f7919), spoke
+  climb to spring row / Final Zone transition.
+  Full-mode replay `complete-sbz3.rle`: completed
+  frame 7095, rings 29, deaths 0, zone 6.
+- Planner dev only: elite records preserved per lane
+  (`{record}.eliteN.rle`), wait macros to k=28,
+  strict waypoint advance under --plan-wp-start.
+
+### Guest fix: $63 LabyrinthConvey (ROM $1233C)
+
+Guest previously modelled $63 as a static horizontal
+conveyor push. ROM routine decoded from ROM bytes
+(object table $D37E, $63 -> $1233C): subtype >= $80
+spawns a platform group (data table $6B000, groups
+$80-$85, 8-12 platforms); $7F is a decorative belt
+segment (frame anim only, no solid); other subtypes
+are platforms looping waypoint rectangles (table
+$125E8 by subtype>>3, counter start (subtype&$F)*4,
+step 4, dominant axis 1px/frame, proportional other
+axis, frame 4 top y-8, solid half-width 16).
+f_conveyrev reversal ($F7C0/$F7EE) remains unbound.
+Unit test `lz_conveyor_spawner_and_platform_loop`.
+This invalidated the LZ1 record above; LZ3 v11 record
+still completes (frame 6419, boss hits 8 timer).
+MAME was unavailable after a runtime restart
+(/usr/games/mame gone), so evidence is ROM decode,
+not capture.
+
+### Acts / blockers
+
+- Replay screen (`phase-v12/acts/replay-screen-v12.txt`):
+  **15/19 complete** GHZ1/2/3, MZ1, MZ3, SYZ1/2/3,
+  LZ3, SLZ1/2/3, SBZ2, SBZ3, Final Zone; giant-ring
+  emerald retained. Bosses to 0: GHZ3/MZ3/SYZ3/SLZ3/FZ;
+  LZ3 timer (hits 8).
+- MZ2 incomplete: lower corridor terrain-blocked by
+  pillar x1636; route is jump over button 1551,856 to
+  $30 platform top 864 before press, full jump (~96px)
+  to $46 top 768, east over wall 1764 top 832 to lava
+  platforms. Planner best upper (1621,894), shaft
+  (1743,1004); $46 landing not yet found.
+- SBZ1 incomplete: $6F elites (7115,1520), furthest
+  falling (7915,1895); group4->group5 transfer and
+  collapsing floor 7520-7648,1384 not held.
+- LZ1 incomplete after $63 invalidation: best
+  (5365,797); east climb to signpost floor 256 unrecovered.
+- LZ2 incomplete: lower-east conveyor loops now move
+  (groups $82/$83), bubble claimed, best (3246,1359)
+  on west climb; transfer to upper loop / signpost
+  floor 1028 not yet found. Air management essential.
+
+### Verification
+
+- 181 lib + 1 bin tests pass, release and dev-tools,
+  zero warnings; hostcheck 0 errors; rom-check DAC 3/3
+  (full log `phase-v12/acts/verify-v12.log`).
+- Determinism boot600 x2 unchanged: frame 740e966b,
+  audio ec379659. GHZ1 frametimes 3600f: mean
+  ~2.05-2.09 ms (loaded VM), worst 7.73 ms,
+  zero frames over 10 ms.
+- Guest greps derive/unsafe only in comments; no
+  ROM/assets in source. SS demo / pixel pins / demo
+  alignment not re-run this phase (guest change is
+  $63-only, no SS/demo path); boot hash unchanged.
+
+**Honest completeness: not complete.** 15/19 acts;
+MZ2/SBZ1/LZ1/LZ2 incomplete with blockers above,
+level demos not full-length, $63 f_conveyrev unbound,
+residual object approximations as before, no signed
+package, no catalog entry, local only. Next: MZ2 $46
+jump, SBZ1 $6F transfer phase, LZ1 east climb replan,
+LZ2 conveyor transfer, demo blockers.
+
+## Phase v13 (2026-12-23, local only)
+
+Guest fix: object streaming spawn window is x-column only
+(removed cam_y-128..cam_y+384 y condition in
+`stream_objects`). Capture evidence:
+`captures/attract-dense/ram-005321.bin` — objects at y1512
+active with cam_y 532, spawned at cam 3200,544 (frame
+5285); camera never exceeded y544 in that demo segment.
+The y window kept LZ2 $63 conveyor spawners (3432,1152 /
+3488,896) from ever spawning when approached from below.
+
+Invalidations (honest): replay screen dropped to 9/19
+(GHZ1/2/3, MZ1, MZ3, LZ3, SLZ1, SLZ2, FZ). SYZ1/2/3,
+LZ1, SLZ3, SBZ2, SBZ3 records invalidated by earlier
+object activation. Replanned and recovered: SYZ1
+(frame 4597), SYZ2 signpost (2178) + giant-ring entry
+(f2659, 51 rings), SYZ3 boss 0 (3638), LZ1 (3450),
+LZ2 (3264, conveyor transfer now works).
+**14/19 replay-verified, deaths 0**: GHZ1/2/3, MZ1, MZ3,
+SYZ1/2/3, LZ1, LZ2, LZ3, SLZ1, SLZ2, FZ. Bosses hit to
+0: GHZ3/MZ3/SYZ3/FZ (SLZ3 boss not yet re-proven; LZ3
+timer). Records in `phase-v13/acts/complete-*.rle`,
+screen `replay-screen-v13-final.txt`.
+
+Still incomplete (best): MZ2 shaft/upper (1653, $46 plug
+geometry confirmed, lower route east gap not held),
+SBZ1 $6F transfer (7407 falling, 8449 falling east),
+SLZ3 gate 2805/3182, SBZ2 teleporter upper (1824,402),
+SBZ3 5872. $63 f_conveyrev still unbound (LZ2 route did
+not need it).
+
+Verification: 181 lib + 1 bin tests pass (dev-tools);
+SS demo exact GOAL 1365, 44 rings, exit 1463; SS120
+dc2d8ab2, SS600 f0c1153b; boot600 740e966b/ec379659 x2;
+demo0-600 69450e7a/2de12b61; demo step-align unchanged
+GHZ pf1911, MZ pf1102, SYZ pf917; GHZ1 frametimes mean
+~1.84-1.88 ms, zero reproducible frames over 10 ms (one
+24.2 ms host spike in one run, not reproduced); guest
+greps derive/unsafe only in comments; no ROM in source;
+MAME 0.264 present at /usr/games/mame (not on PATH).
+
+**Honest completeness: not complete.** 14/19 acts;
+MZ2/SBZ1/SLZ3/SBZ2/SBZ3 incomplete, level demos not
+full-length, $63 f_conveyrev unbound, residual object
+approximations, no signed package, local only.
+
+## Phase v14 (2026-12-23, local only)
+
+No guest change. Dev-harness only: planner mechanism
+bonus/visited signature expanded ($15/$33/$46/$56/$57/
+$59/$5A/$5B/$5D/$5E/$61/$63/$68/$70/$71 etc.) in
+`sonic-dev` (main.rs); shipped guest untouched, so no
+record invalidations. Segment-targeted planner lanes
+(beam256, frontier12000, seg10) from v13/v14 elites,
+pad bits only, no cheats/warps counted.
+
+Completed and full-replay verified, deaths 0:
+- SBZ3: frame 4680, transitions to Final Zone, rings 22,
+  best_x 5621 (`phase-v14/acts/complete-sbz3.rle`).
+- SLZ3: frame 6998, boss_min_hits 0, rings 0 (max 13),
+  best_x 8713, capsule/mode 6
+  (`phase-v14/acts/complete-slz3.rle`). SLZ3 boss is
+  now re-proven after the v13 spawn fix.
+- SBZ2: frame 6274, rings 18, best_x 7908
+  (`phase-v14/acts/complete-sbz2.rle`), via corrected
+  teleporter chain 148,400 -> 1940,912 -> 2196,400 ->
+  east upper/middle -> signpost 7904,1444.
+
+**17/19 replay-verified, deaths 0**: GHZ1/2/3, MZ1, MZ3,
+SYZ1/2/3, LZ1, LZ2, LZ3, SLZ1, SLZ2, SLZ3, SBZ2, SBZ3,
+FZ. Screen `phase-v14/acts/replay-screen-v14.txt`
+(includes SYZ2 giant-ring entry f2659, 51 rings).
+Bosses hit to 0: GHZ3/MZ3/SYZ3/SLZ3/FZ; LZ3 timer.
+
+Still incomplete:
+- MZ2: best held states shaft (1749) / low (1525,1294);
+  east gap 1628-1780 / pillar wall 1632 and low corridor
+  under floor 1120-1136 not held east. Button-pressed
+  prefixes lower $30 to y1064 and block low corridor;
+  raised-$30 prefix (1370,1110) stops at (1621,1100).
+  No guest bug evidenced; $46 plug static, lower route
+  intended.
+- SBZ1: stable prefix (6911,1613); $6F group4->group5
+  transfer reached falling east states (best_x ~7398,
+  y~1896) but collapsing-floor line (7600,1380) /
+  signpost not held. $6F origins/corners/children
+  ROM-verified against tables $164A6/$6B000; no guest
+  fix evidenced.
+
+Verification: 181 lib + 1 bin tests pass release and
+dev-tools, zero warnings; hostcheck 0 errors; rom-check
+PLC 189/189, music 19/19, SFX 49/49; boot600 x2
+740e966b/ec379659; demo0-600 69450e7a/2de12b61; SS demo
+GOAL 1365 rings44 exit1463 exact, SS120 dc2d8ab2,
+SS600 f0c1153b; GHZ1 frametimes 3600f mean ~2.21-2.27ms
+(loaded VM) with zero reproducible frames over 10ms
+(one run 2 host spikes to 29.7ms, repeat run worst
+6.27ms, over10ms 0); guest greps derive/unsafe/banned
+std only in comments; no deps/build.rs; ROM MD5
+1bc674be034e43c96b86487ac69d9293, not in source.
+Level demo step-align not regenerated (guest unchanged;
+demo hashes unchanged): GHZ pf1911, MZ pf1102, SYZ pf917.
+
+**Honest completeness: not complete.** 17/19 acts;
+MZ2/SBZ1 incomplete, level demos not full-length,
+$63 f_conveyrev unbound, residual object approximations,
+no signed package, local only.
+
+## Phase v15 (2026-12-23, local only) — SBZ1 complete, MZ2 blocker exact
+
+Guest fixes (ROM-evidenced, unit-tested):
+- $6F waypoint-platform spawner group decode was
+  `((subtype >> 4) & 0x07)`, so every spawner $80-$85
+  decoded as group 0; SBZ1 group-4 (7040,1536 s$84) and
+  group-5 (7296,1408 s$85) chains spawned at the group-0
+  origin (3604,880) and despawned — no platforms existed
+  at the SBZ1 gate, which is why v11-v14 lanes fell east
+  low. The v14 claim "$6F ROM-verified, no fix evidenced"
+  was wrong: tables $164A6/$6B000 were right, the spawner
+  decode was not. Fix: spawner group = `subtype & 0x0F`;
+  children keep `(group<<4)|target`. Test extended
+  (`waypoint_platform_chain_spawns_and_moves`, $84/$85
+  first children at (6932,1648)/(7188,1504)). Other $8x
+  spawner decodes audited ($63 etc.), no second instance.
+- $33 pushable block was static 8x8 scenery. ROM $BED2:
+  $16/$17=15/15, frame 3, $19 solid base from table $BEE6
+  (s$00 -> 1, s$01/$81 -> 16), SolidObject d1=$19+11,
+  d2=d3=17 (top y-17); routine 4 ($C046) gravity $18,
+  floor probe $14E18, slide; routine 6 ($C1F2) pushed.
+  Implemented init size, standing span width+10, grounded
+  push 1 px/frame, gravity/land, slide decay, sonic.rs
+  floor/wall probes in extra[4..6]. New test
+  `push_block_pushes_and_falls`. Lib tests 182 + 1 bin.
+
+SBZ1 COMPLETE in-act, deaths 0, pad bits only:
+`phase-v15/acts/complete-sbz1.rle`, full-mode replay
+7718 frames, player (8800,844) signpost, rings 27,
+best_x 8800. Route: prefix elite22 (6911,1613), g4->g5
+ride, collapsing floor, east slope to column face
+(8181,1262, a dead end — column x8192 solid all y,
+monitors are a trap), upper-route segment to slope
+(7693,1022)/(7872,1038), then slope-864/floor-768 to
+signpost. $1E at 7920,1228/8176,1036/8080,780 are Ball
+Hogs, not springs. Warp diagnostic from 7600,1300 now
+also pins at 8181; v7 warp completion does not reproduce.
+
+MZ2 still incomplete, exact blocker: shaft stand
+(1749,1004) / pit (1653,1036) west of east wall
+x1760-1776 (solid 832-1024, top-only floor 1024-1056,
+open 1056-1264, low floor top1279 east). Geometry
+probe-verified (button top854, $30 raised top864 /
+lowered top1008, $46 top768 under slab y752-767, pillar
+gap 960-1056, shaft block top960). Sweeps (platform,
+needle, roll, shaft, truncation, mutation) and planner
+lanes seg2/5/10/16 all pin x1749 or pit; the
+steep-descent needle (centre crossing 1024->1026 in one
+frame at x~1746, vy>=~1400, vx~6) is geometrically
+possible but not found. $33 block 1296,1168 rests on the
+slope; push east uphill not achieved (player pinned
+1269,1212, lava death f1366 in push test). MAME capture
+v15-mz2-gate (guest elite2 prefix + east attempts) also
+pins at pit (1653,1036); $30 parent y1064, child
+1028-1080; no guest divergence evidenced at the gate.
+
+**18/19 replay-verified, deaths 0**: GHZ1/2/3, MZ1, MZ3,
+SYZ1/2/3, LZ1, LZ2, LZ3, SLZ1, SLZ2, SLZ3, SBZ1, SBZ2,
+SBZ3, FZ. Screen `phase-v15/acts/replay-screen-v15.txt`
+(19 records incl. SYZ2 giant-ring entry; all completed,
+deaths 0, prior 17 unchanged on the fixed guest).
+Bosses hit to 0: GHZ3/MZ3/SYZ3/SLZ3/FZ; LZ3 timer;
+giant-ring emerald + ending proven.
+
+Verification: 182 lib + 1 bin tests pass release and
+dev-tools; hostcheck 0 errors; rom-check 19/19 levels;
+boot600 x2 740e966b/ec379659; demo0-600
+69450e7a/2de12b61; SS demo3 GOAL f1365 rings44 exit
+f1463, SS120 dc2d8ab2, SS600 f0c1153b, boot240
+8d5233a5 (pixel pins unchanged); GHZ1 frametimes 3600f
+mean ~2.2ms, p99 <3.8ms, over-10ms spikes
+non-repeating host spikes, zero reproducible; guest
+greps derive/unsafe/banned-std comments only; no
+deps/build.rs; ROM MD5 1bc674be034e43c96b86487ac69d9293,
+not in source. Level demo step-align not regenerated
+(demo hashes unchanged): GHZ pf1911, MZ pf1102,
+SYZ pf917.
+
+**Honest completeness: not complete.** 18/19 acts;
+MZ2 incomplete (blocker above), level demos not
+full-length, residual object approximations, no signed
+package, local only.
+
+## Phase v16 — MZ2 micro-search (2026-12-23, local only)
+
+Dev harness only, no guest change: `sonic-dev --micro`
+layered beam/BFS over per-frame pad alphabet from cloned
+guest states. MZ2 still NOT complete; 18/19 stands.
+
+Search coverage: micro beam searches from pit, platform,
+shaft, west-upper, low-west, f400, low-eastbound
+(1464,1100), pin (1621,1100), and shaft-stand elite
+(1742,959) — beams 512-4096, depths 200-400, up to
+8.59M generated children per lane, layer max x1653
+(1749 from shaft stand). Scripted truncation/jump/roll
+sweeps, mutation/genetic on blockeast, and planner lanes
+mz2-eastlow/upper/block (600 s, best_x1653/1621/1653)
+all pin shaft stand (1749,1004) or pit (1653,1036);
+no state reached east of wall x1760. Alternative routes
+audited: $33 push east 1297->1331 slope-pinned, upper
+$46/slab (slab y752-767 LRB-only ceiling), monitor
+ledge, $46 (1264,1072) top, damage bounce, button phase;
+no speed-shoes monitor in MZ2, invincibility east of
+gate. MAME scripted needle/upper/west-low attempts pin
+pit (1653,1036) / button side (1524,844), max x1655;
+$30 respawn-raised matches guest. No guest divergence
+evidenced; suspected $46 side width double-count
+unproven, unchanged.
+
+Verification: 182 lib + 1 bin tests release and
+dev-tools; hostcheck 0; rom-check runs; boot600 x2
+740e966b/ec379659, demo0-600 69450e7a/2de12b61,
+boot240 8d5233a5, SS120 dc2d8ab2, SS600 f0c1153b;
+demo step-align GHZ pf1911/MZ pf1102/SYZ pf917
+unchanged; GHZ1 frametimes 3600f x3 unloaded mean
+1.894-1.917 ms, worst 9.406 ms, zero over 10 ms.
+Guest unchanged, v15 replay screen stands.
+Status: `phase-v16/acts/STATUS.md`. Honest
+completeness: not complete, MZ2 blocker exact there.
+
+## Phase v17 — MZ2 intended route, 19/19 (2026-12-23, local only)
+
+Intended-route audit from scratch: the gate-east search
+was the wrong direction. MZ2 route is button (1551,856)
+lowers glass column $30@1600,1064, drop shaft, head
+WEST, push $33@1296,1168 into lava/ride west, drop to
+pit, push $33@736,1360 east to open the floor gap, drop
+to bottom corridor, run east under the gate, exit up to
+middle floor, swinging platforms, switch/shield area,
+east low under wall x3840, $51 bricks, $31 stompers,
+signpost 6240,672. $55 is Batbrain; no teleporter/speed
+shoes in MZ2.
+
+Guest fixes (evidenced, unit-tested):
+- $46/$51 side-hit width double-count: stored 27 is ROM
+  d1=$1B total, guest added 11 (pin dx38). MAME pin
+  x1365 vs $46@1392,848 (dx27); guest was x1354.
+- $33 pushing stall: strict side-hit at pin distance
+  with pixel-truncated player_x gave 1px/~9f pushing;
+  pit block stalled 736->739, lava-ball death. Inclusive
+  side hit for $33 only (all-solids inclusive invalidated
+  records, narrowed). ROM pushing is 1px/frame.
+
+MZ2 COMPLETE in-act, pad only, deaths 0:
+`phase-v17/acts/complete-mz2.rle`, full-mode replay
+completed frame 4061, signpost (6244,635), rings 3.
+Screen `phase-v17/acts/replay-screen-v17.txt`: 19 acts
++ SYZ2 giant, all completed, deaths 0, prior unchanged.
+$33 lava-raft float/ride and $4E lava-wall chase remain
+unmodelled (guest crosses on ledges/lava taking damage);
+accuracy gap disclosed.
+
+Verification: 182 lib + 1 bin tests release and
+dev-tools; hostcheck 0; rom-check runs; boot600 x2
+740e966b/ec379659, boot240 8d5233a5, demo0-600
+69450e7a/2de12b61, SS demo3 GOAL f1365 rings44 exit
+f1463, SS120 dc2d8ab2, SS600 f0c1153b; GHZ1 frametimes
+3600f x3 mean 1.865-1.899 ms, worst 6.134 ms, zero
+over 10 ms. Status: `phase-v17/acts/STATUS.md`.
+
+**Honest completeness: 19/19 acts, still not complete
+overall** — level demos not full-length, residual
+object approximations, no signed package, local only.
