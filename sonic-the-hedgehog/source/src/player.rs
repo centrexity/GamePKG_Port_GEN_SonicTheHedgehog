@@ -1174,18 +1174,41 @@ impl Player {
 
         let w = self.width as i32;
         let push = PUSH_RADIUS;
-        // Wall sensors. Falling (not rolling/jumping)
-        // into a wall sets gsp = yvel: capture SYZ
-        // pf783 vx924 vy224 -> vx0 gsp224, retained
-        // while sliding down the shaft. Rolling wall
-        // hits retain gsp (SYZ pf1073 gsp605), as do
-        // rising jump hits (GHZ pf791 gsp1146).
+        // Wall sensors. ROM $135A4 CalcAngle(vx, vy)
+        // quadrant (angle-$20)&$C0 selects the sensor
+        // order: $C0 (vx>0 dominant, $1373E) and $40
+        // (vx<0 dominant, $13680) test the wall in the
+        // vx direction first and on hit set vx=0,
+        // gsp=yvel ($13750/$13692) and return. Guest
+        // keeps its floor/ceiling test after the wall
+        // hit (demo-identical; ROM return broke the
+        // SYZ2 act record). Floor quadrant $00 (vy>0
+        // dominant, $135DE) and ceiling $80 (vy<0
+        // dominant, $136E2) zero vx on a wall hit but
+        // write no gsp. MAME tap MZ pf1551 roll-jump
+        // vx1018 vy73 angle03 quad$C0: gsp2054->73 at
+        // $13750. Capture SYZ pf783 vx924 vy224 ->
+        // gsp224; SYZ pf1073 vx339 vy1000 floor quad
+        // retains gsp605; GHZ pf791 vx1146 vy-1440
+        // ceiling quad retains gsp1146. Quadrant
+        // boundary is CalcAngle entry 32 at
+        // |minor|*256/|major| >= 250 (table $2D0E),
+        // with the (angle-$20) asymmetry allowing
+        // |vy| < |vx| when vx and vy signs differ.
+        let vx_abs = self.xvel.abs();
+        let vy_abs = self.yvel.abs();
+        let wall_quad = vx_abs > 0
+            && if (self.xvel > 0) == (self.yvel < 0) {
+                vy_abs < vx_abs
+            } else {
+                vy_abs * 256 < 250 * vx_abs
+            };
         if self.xvel > 0 {
             let d = ground.wall_dist_right(self.x_px() + push, self.y_px(), self.layer);
             if d < 0 {
                 self.x += d << 8;
                 self.xvel = 0;
-                if !self.rolling && !self.jumping && self.yvel > 0 {
+                if wall_quad {
                     self.gsp = self.yvel;
                 }
             }
@@ -1194,7 +1217,7 @@ impl Player {
             if d < 0 {
                 self.x -= d << 8;
                 self.xvel = 0;
-                if !self.rolling && !self.jumping && self.yvel > 0 {
+                if wall_quad {
                     self.gsp = self.yvel;
                 }
             }
@@ -1452,6 +1475,39 @@ mod tests {
         assert_eq!(s.gsp, 0x600);
         assert!(s.x_px() > 100);
         assert!(!s.airborne);
+    }
+
+    #[test]
+    fn air_wall_quadrant_sets_gsp_only_when_horizontal_dominant() {
+        // MZ pf1551 roll-jump vx1018 vy17->73 wall
+        // quad$C0: gsp2054 -> 73 (ROM $13750).
+        // SYZ pf1073 vx339 vy1000->1056 floor quad:
+        // gsp605 retained.
+        let g = WallCeil {
+            floor_y: 10000,
+            ceil_y: -10000,
+            wall_x: 110,
+        };
+        let pad = PadInput::new();
+        let mut s = Player::new(100, 100);
+        s.airborne = true;
+        s.rolling = true;
+        s.jumping = true;
+        s.height = 14;
+        s.xvel = 1018;
+        s.yvel = 17;
+        s.gsp = 2054;
+        s.update(&pad, &pad, &g);
+        assert_eq!((s.xvel, s.yvel, s.gsp), (0, 73, 73));
+        let mut t = Player::new(100, 100);
+        t.airborne = true;
+        t.rolling = true;
+        t.height = 14;
+        t.xvel = 339;
+        t.yvel = 1000;
+        t.gsp = 605;
+        t.update(&pad, &pad, &g);
+        assert_eq!((t.xvel, t.yvel, t.gsp), (0, 1056, 605));
     }
 
     #[test]

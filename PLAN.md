@@ -5322,3 +5322,12 @@ Integration screen14/20->13/20 (MZ1/MZ3 invalidated); lane D repairs MZ1 frame30
 Acts15+giant screen16/20 deaths0 replay-verified (+2 vs v151; passing all except LZ1 LZ2 LZ3 SLZ3).
 Verification phase-v152/verify/final-verify.log: tests232+1 both, host0, rom19/19 PLC189 music19 SFX49 DAC3 attr125, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ869 SYZ1564, frametimes mean1.901-1.942 zero>10 x3 worst8.736 hash66af75db, greps comments only, ROM MD5 ok.
 **Honest completeness: not complete, screen16/20. Open LZ1/2/3 SLZ3, MZ demo pf1551+, residuals, no signed package/catalog. Checkpoint push-ready; not 100%.**
+
+## Phase v153 (2026-12-29, v152 pushed 5461c47)
+Lane A LZ: LZ1 clean elite5605,698 (floats pin under steps; east pillar embedded-push route legitimacy unresolved, not counted); LZ2 elite2805,440 (button2000,668->$56 slide; pillar2816 top384 vs apex398). No completions/bug proven.
+Lane B MZ demo fixes: air wall-hit gsp=yvel horizontal quadrant (ROM $13750), monitor no-stand rolling/falling + bounce vy=-yvel, sink continuation oscillator types1-4 only, normal $2F snap top+1 when dy_next=+1. MZ exact869->974 last1617; GHZ1377 SYZ1564 preserved. Next pf1618/19 ledge-leave air accel/gsp.
+Lane C: LZ3 elite4341,736, SLZ3 elite2805,886 restored; no completions/bug proven.
+Integration screen16/20->12/20 (GHZ3/MZ1/MZ3/SBZ1 invalidated); lanes D/E replanned all four deaths0 (GHZ3 4437, MZ1 3070, MZ3 32477 boss0, SBZ1 6973).
+Acts15+giant screen16/20 deaths0 replay-verified (passing all except LZ1 LZ2 LZ3 SLZ3).
+Verification phase-v153/verify/final-verify.log: tests235+1 both, host0, rom19/19 PLC189 music19 SFX49 DAC3 attr125, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ974 SYZ1564, frametimes mean1.874-1.895 zero>10 x3 worst5.750 hash66af75db, greps comments only, ROM MD5 ok.
+**Honest completeness: not complete, screen16/20. Open LZ1/2/3 SLZ3, MZ demo pf1618+, residuals, no signed package/catalog. Checkpoint push-ready; not 100%.**

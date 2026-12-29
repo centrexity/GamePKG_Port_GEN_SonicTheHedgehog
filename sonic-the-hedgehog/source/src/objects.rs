@@ -3345,14 +3345,32 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                     // UNVERIFIED: some revisions/games hurt; kept as dud.
                     _ => {}
                 }
-                // Bounce off the monitor when falling onto it.
-                if ctx.player_yvel > 0 {
-                    events.push(ObjEvent::PlayerBounce { vy: -0x400 });
+                // Bounce off the monitor when falling
+                // onto it: ROM ReactToItem type6
+                // $1AF1E anim2 and vy>=0 negates yvel
+                // ($1AF26), it is not a fixed -1024.
+                // MAME tap MZ pf1569 monitor3952,861:
+                // vy1137 -> -1137, then jump cut -1024.
+                if ctx.player_yvel_now > 0 {
+                    events.push(ObjEvent::PlayerBounce {
+                        vy: -ctx.player_yvel_now,
+                    });
                 }
                 obj.routine = 4;
                 obj.frame = 11; // broken-monitor mapping frame
                 obj.timer = 30;
-            } else if standing_on(obj, ctx) {
+            } else if standing_on(obj, ctx)
+                && !((ctx.player_rolling || ctx.player_jumping)
+                    && ctx.player_yvel_now >= 0)
+            {
+                // ROM monitor $A1EC SolidObject d1=26
+                // d2=15: vy>=0 with anim2 (rolling/
+                // jumping) skips the solid ($A25C) so
+                // ReactToItem breaks it on overlap.
+                // MAME tap MZ pf1569 feet843.781 over
+                // monitor3952,861 top845 falls through
+                // to y834.004 vy1137 and breaks it;
+                // guest standing_on landed on top.
                 obj.standing = true;
                 emit_stand(obj, ctx, events);
             }
@@ -5828,7 +5846,18 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             // though Sonic just jumped (capture MZ
             // pf491 y592.152, vy-1664); then standing
             // clears so it applies once.
+            // Sink type5 excluded: its counter is
+            // logic-domain, mover $AFFE increments
+            // after the player jump step and $75C0
+            // airborne check blocks the snap. MAME
+            // tap MZ pf1375 sink3296 counter48->52
+            // plat758->759, jump y680.953, air
+            // pf1376 y674.453; guest snap to plat759
+            // gave dy+1 for the whole jump arc.
+            // Oscillator types keep the snap (video-
+            // domain mover, pf491 plat653->654).
             let jump_continuation = obj.id == ID_MZ_PLATFORM
+                && (1..=4).contains(&(obj.subtype & 0x07))
                 && obj.extra[1] != 0
                 && ctx.player_jumping
                 && (obj.x_px() - ctx.player_x).abs()
@@ -5880,6 +5909,35 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             {
                 obj.standing = !jump_continuation;
                 emit_stand(obj, ctx, events);
+                // Effective-y continuation for normal-
+                // phase oscillator $2F moving down next
+                // tick: MAME tap MZ pf1134/1136/1139/
+                // 1141/1143 continuation snap $8562 uses
+                // plat692/693/694/695/696 while guest
+                // osc_prev plat is 1 less (video-domain
+                // oscillator ahead of the logic step in
+                // this demo segment); guest dy-1 then
+                // sustained through the leave arc
+                // pf1144-1167. Anti-phase pf477 dy_next
+                // +1 snap is at guest plat (no offset),
+                // so anti-phase is excluded. Cost:
+                // pf926 normal continuation snap+1 is
+                // 1px low that tick (exact lost, next
+                // tick reconverges); net MZ +17 exact.
+                if obj.id == ID_MZ_PLATFORM
+                    && obj.extra[1] != 0
+                    && !jump_continuation
+                    && obj.subtype & 0x08 == 0
+                    && mz_dy_next(obj, ctx) == 1
+                {
+                    if let Some(ObjEvent::PlatformStand {
+                        top_y,
+                        ..
+                    }) = events.last_mut()
+                    {
+                        *top_y += 256;
+                    }
+                }
                 if jump_continuation && ctx.standing_fresh {
                     // Duplicate-$2F owner last stood via
                     // fresh landing (feet=top-1+frac,
@@ -9946,6 +10004,76 @@ mod tests {
                 )),
                 stand,
                 "osc_prev{osc_prev} osc{osc}"
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_falling_jump_no_stand_bounce_negates_vy() {
+        // MZ pf1569 monitor3952,861: feet843.781
+        // over top845, vy1081 jumping: no stand
+        // (ROM $A25C skip); overlap at vy1137
+        // breaks it and bounces vy=-1137 ($1AF26).
+        let mut mgr = ObjectManager::new();
+        mgr.spawn(ID_MONITOR, 3952, 861, 4).unwrap();
+        let mut ctx = ctx_at(3957, 829);
+        ctx.camera_x = 3952;
+        ctx.camera_y = 861;
+        ctx.player_height = 14;
+        ctx.player_jumping = true;
+        ctx.player_rolling = true;
+        ctx.player_yvel = 1025;
+        ctx.player_yvel_now = 1081;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(!ev.iter().any(|e| matches!(
+            e,
+            ObjEvent::PlatformStand { .. }
+                | ObjEvent::MonitorBroken(_)
+        )));
+        ctx.player_y = 834;
+        ctx.player_yvel = 1081;
+        ctx.player_yvel_now = 1137;
+        ev.clear();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, ObjEvent::MonitorBroken(4))));
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            ObjEvent::PlayerBounce { vy: -1137 }
+        )));
+    }
+
+    #[test]
+    fn mz_sink_jump_no_continuation_snap_osc_keeps() {
+        // MZ pf1375 sink subtype$15 plat758->759 on
+        // jump tick: no jump-continuation stand.
+        // Oscillator subtype$21 control stands.
+        for (subtype, py, stand) in [(0x15u8, 675, false), (0x21, 682, true)] {
+            let mut mgr = ObjectManager::new();
+            let a = mgr
+                .spawn(ID_MZ_PLATFORM, 1000, 744, subtype)
+                .unwrap();
+            mgr.slots[a].as_mut().unwrap().extra[1] = 1;
+            mgr.slots[a].as_mut().unwrap().extra[0] = 48;
+            let mut ctx = ctx_at(1000, py);
+            ctx.camera_x = 1000;
+            ctx.camera_y = 744;
+            ctx.player_height = 14;
+            ctx.player_jumping = true;
+            ctx.player_yvel_now = -1664;
+            ctx.osc_prev[0] = 0;
+            ctx.osc[0] = 0;
+            let mut ev: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr, &ctx, &mut ev);
+            assert_eq!(
+                ev.iter().any(|e| matches!(
+                    e,
+                    ObjEvent::PlatformStand { .. }
+                )),
+                stand,
+                "subtype{subtype:#x}"
             );
         }
     }
