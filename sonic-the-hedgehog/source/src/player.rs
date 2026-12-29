@@ -268,6 +268,19 @@ pub struct Player {
     pub score: u32,
     pub invincible_timer: u16,
     pub speed_shoes_timer: u16,
+    /// ROM speed words $F760/$F762/$F764 (v137 decode):
+    /// written by shoes monitor $A3A2 ($C00/$18/$80),
+    /// water enter/exit $12D78 ($300/6/$40, $600/$C/$80)
+    /// and shoes expiry $12D3A ($600/$C/$80) -- explicit
+    /// state, not derived from timer/underwater.
+    pub speed_top: i32,
+    pub speed_accel: i32,
+    pub speed_decel: i32,
+    /// Event flags: powerup timer hit zero this update
+    /// (ROM $12CE2); caller handles music restore /
+    /// $E3 slowdown, then clears.
+    pub invincible_expired: bool,
+    pub speed_shoes_expired: bool,
     pub shield: bool,
     /// Blinking post-hurt invulnerability countdown (frames).
     pub hurt_timer: u16,
@@ -282,6 +295,12 @@ pub struct Player {
     // --- additions beyond the core API ---
     /// Directional control lock countdown (slope slip / horizontal spring).
     pub control_lock: u16,
+    /// Bumper air-control lock: blocks the first
+    /// direction-held air step after a bumper bounce
+    /// (capture SYZ pf869 bounce, Right pf873 blocked,
+    /// pf874 accel; pf880 bounce, pf881 drag only,
+    /// pf882 accel resumes). Idle steps do not count.
+    pub bumper_lock: u16,
     pub skidding: bool,
     pub crouching: bool,
     pub looking_up: bool,
@@ -323,6 +342,11 @@ impl Player {
             score: 0,
             invincible_timer: 0,
             speed_shoes_timer: 0,
+            speed_top: TOP_SPEED,
+            speed_accel: ACCEL,
+            speed_decel: DECEL,
+            invincible_expired: false,
+            speed_shoes_expired: false,
             shield: false,
             hurt_timer: 0,
             drown_timer: DROWN_FRAMES,
@@ -331,6 +355,7 @@ impl Player {
             height: HEIGHT_STAND,
             layer: 0,
             control_lock: 0,
+            bumper_lock: 0,
             skidding: false,
             crouching: false,
             looking_up: false,
@@ -351,30 +376,14 @@ impl Player {
         self.y >> 8
     }
 
-    /// Top speed accounting for speed shoes (doubled) and water (halved).
-    /// Entering water cancels speed shoes in the original; if both flags
-    /// are somehow set the effects cancel here.
+    /// ROM $F760 top speed word (v137).
     pub fn top_speed(&self) -> i32 {
-        let mut top = TOP_SPEED;
-        if self.speed_shoes_timer > 0 {
-            top *= 2;
-        }
-        if self.underwater {
-            top /= 2;
-        }
-        top
+        self.speed_top
     }
 
-    /// Ground acceleration accounting for speed shoes / water.
+    /// ROM $F762 acceleration word (v137).
     pub fn accel(&self) -> i32 {
-        let mut acc = ACCEL;
-        if self.speed_shoes_timer > 0 {
-            acc *= 2;
-        }
-        if self.underwater {
-            acc /= 2;
-        }
-        acc
+        self.speed_accel
     }
 
     pub fn friction(&self) -> i32 {
@@ -382,12 +391,15 @@ impl Player {
         self.accel()
     }
 
+    /// ROM $F764 deceleration word (v137).
     pub fn decel(&self) -> i32 {
-        if self.underwater {
-            DECEL / 2
-        } else {
-            DECEL
-        }
+        self.speed_decel
+    }
+
+    fn set_speeds(&mut self, top: i32, accel: i32, decel: i32) {
+        self.speed_top = top;
+        self.speed_accel = accel;
+        self.speed_decel = decel;
     }
 
     pub fn gravity(&self) -> i32 {
@@ -430,7 +442,11 @@ impl Player {
     }
 
     pub fn give_speed_shoes(&mut self) {
+        // ROM $A3A2: $FE2E=1, timer $4B0, speeds
+        // $C00/$18/$80 even underwater; caller queues
+        // $E2 music speedup.
         self.speed_shoes_timer = POWERUP_FRAMES;
+        self.set_speeds(0xC00, 0x18, 0x80);
     }
 
     /// Reset the drowning countdown (air bubble / leaving water).
@@ -438,27 +454,33 @@ impl Player {
         self.drown_timer = DROWN_FRAMES;
     }
 
-    /// Enter/leave water. Entering halves velocities and cancels speed
-    /// shoes (original behaviour); leaving restores air.
-    pub fn set_underwater(&mut self, in_water: bool) {
+    /// Enter/leave water (ROM $12D78, v136 decode):
+    /// entering asr xvel/2, asr yvel twice (/4), gsp
+    /// untouched, speeds $300/6/$40 (shoes timer/flag
+    /// NOT cleared, v137 $12CE2 expiry still pending);
+    /// leaving asl yvel*2 unconditional,
+    /// capped at -16px/f (ROM $F000), speeds $600/$C/$80. Returns
+    /// true when the ROM spawns the splash object +
+    /// sfx $AA: both transitions, iff scaled yvel != 0.
+    pub fn set_underwater(&mut self, in_water: bool) -> bool {
         if in_water == self.underwater {
-            return;
+            return false;
         }
         self.underwater = in_water;
         if in_water {
-            self.xvel /= 2;
-            self.yvel /= 2;
-            self.gsp /= 2;
-            self.speed_shoes_timer = 0;
+            self.xvel >>= 1;
+            self.yvel >>= 2;
+            self.set_speeds(0x300, 0x06, 0x40);
             self.drown_timer = DROWN_FRAMES;
         } else {
-            // UNVERIFIED: leaving water doubles vertical speed in the
-            // original only when jumping out; kept simple and documented.
-            if self.yvel < 0 {
-                self.yvel *= 2;
+            self.yvel <<= 1;
+            if self.yvel < -0x1000 {
+                self.yvel = -0x1000;
             }
+            self.set_speeds(TOP_SPEED, ACCEL, DECEL);
             self.reset_air();
         }
+        self.yvel != 0
     }
 
     /// Take damage from a source at pixel `source_x`. Returns true if
@@ -595,11 +617,23 @@ impl Player {
     /// guest path stays static.
     pub fn update<G: Ground>(&mut self, pad: &PadInput, prev_pad: &PadInput, ground: &G) {
         self.just_landed = false;
+        // ROM $12CE2 timer expiry: on reaching zero,
+        // invincibility restores zone music (caller,
+        // gated boss $F7AA / air $FE14>=$C) and shoes
+        // restore speeds $600/$C/$80 unconditional
+        // (even underwater) + $E3 slowdown (caller).
         if self.invincible_timer > 0 {
             self.invincible_timer -= 1;
+            if self.invincible_timer == 0 {
+                self.invincible_expired = true;
+            }
         }
         if self.speed_shoes_timer > 0 {
             self.speed_shoes_timer -= 1;
+            if self.speed_shoes_timer == 0 {
+                self.speed_shoes_expired = true;
+                self.set_speeds(TOP_SPEED, ACCEL, DECEL);
+            }
         }
         // Post-hurt blink counts down once back in control (after landing);
         // during knockback flight it is held at the full value.
@@ -629,23 +663,22 @@ impl Player {
     }
 
     fn update_look(&mut self, pad: &PadInput) {
-        // UNVERIFIED: exact look offset magnitude/rate; 104 px at
-        // 2 px/frame after a short delay is the documented ballpark.
+        // ROM $12F78 (v138): lookshift $F73E default $60,
+        // up +=2 to $C8, down -=2 to $8, no delay; else
+        // approaches $60 at 2/frame ($12FB0 ground,
+        // $13292 air). look_offset = 96 - lookshift, so
+        // up floor -104, down cap +88 (asymmetric).
         let still = !self.airborne && self.gsp == 0 && !self.rolling;
         if still && pad.up && !pad.left && !pad.right {
             self.looking_up = true;
             self.crouching = false;
-            if self.look_delay < 30 {
-                self.look_delay += 1;
-            } else if self.look_offset > -104 {
+            if self.look_offset > -104 {
                 self.look_offset -= 2;
             }
         } else if still && pad.down && !pad.left && !pad.right {
             self.crouching = true;
             self.looking_up = false;
-            if self.look_delay < 30 {
-                self.look_delay += 1;
-            } else if self.look_offset < 104 {
+            if self.look_offset < 88 {
                 self.look_offset += 2;
             }
         } else {
@@ -685,11 +718,25 @@ impl Player {
     }
 
     fn update_ground<G: Ground>(&mut self, pad: &PadInput, prev_pad: &PadInput, ground: &G) {
+        let prev_xvel = self.xvel;
+        let prev_yvel = self.yvel;
         self.skidding = false;
         self.pushing = false;
 
-        // Slip off walls/ceilings at low ground speed.
-        if self.angle >= 0x40 && self.angle <= 0xC0 && self.gsp.abs() < SLOPE_FALL_SPEED {
+        // Slip off slopes/walls/ceilings at low ground
+        // speed. Capture MZ pf1060 angle $20 gsp631
+        // (<640) ground step vx446 vy446, pf1061 same
+        // x/y/vx/vy airborne gsp0 angle $20 retained;
+        // port stayed grounded gsp641+ and diverged.
+        // Flat quadrant is $E0-$1F (see land): $E0
+        // up-slope does not repel, $20 down-slope does
+        // (capture MZ pf1060). v18 inclusive $E0 broke
+        // synthetic 45-degree up-slope tests.
+        if self.control_lock == 0
+            && self.angle >= 0x20
+            && self.angle < 0xE0
+            && self.gsp.abs() < SLOPE_FALL_SPEED
+        {
             let sin = sin256(self.angle);
             let cos = cos256(self.angle);
             self.xvel = (self.gsp * cos) >> 8;
@@ -697,14 +744,18 @@ impl Player {
             self.gsp = 0;
             self.airborne = true;
             self.control_lock = CONTROL_LOCK_FRAMES;
-            self.angle = 0;
             return;
         }
 
-        let locked = self.control_lock > 0;
-        if locked {
+        // Lock decrements before the locked check:
+        // capture MZ pf1092 lock1 dgsp22 (slope only),
+        // pf1093 lock0 dgsp34 (slope22+accel12);
+        // checking before decrement expired port
+        // lock one step late.
+        if self.control_lock > 0 {
             self.control_lock -= 1;
         }
+        let locked = self.control_lock > 0;
 
         // Jump (button edge) BEFORE slope factor /
         // acceleration / friction / roll entry: capture
@@ -743,37 +794,18 @@ impl Player {
         // dgsp+41 = slope29+friction12).
         let ceiling_quadrant = self.angle >= 0x60 && self.angle < 0xA0;
         if (self.gsp != 0 || self.rolling) && !ceiling_quadrant {
-            let factor = if self.rolling {
-                let downhill = sin == 0 || (self.gsp >= 0) == (sin > 0);
-                if downhill {
-                    SLOPE_FACTOR_ROLL_DOWN
-                } else {
-                    SLOPE_FACTOR_ROLL_UP
-                }
+            // ROM $134D4 running / $1350A rolling: no
+            // top-speed cap in the slope routine itself
+            // (GHZ gsp pinned 1536 downhill is the
+            // ground accel clamp-down below, $130EA).
+            // Rolling delta = sin*$50>>8, uphill >>2.
+            let delta = if self.rolling {
+                let d = (sin * SLOPE_FACTOR_ROLL_DOWN) >> 8;
+                if (self.gsp >= 0) == (d >= 0) { d } else { d >> 2 }
             } else {
-                SLOPE_FACTOR
+                (sin * SLOPE_FACTOR) >> 8
             };
-            let delta = (sin * factor) >> 8;
-            // Running slope factor cannot push ground
-            // speed past top speed (capture GHZ demo:
-            // gsp pinned at 1536 down angle-$10 slope;
-            // only rolling exceeds top speed).
-            if self.rolling
-                || self.gsp.abs() < self.top_speed()
-                || (delta > 0) != (self.gsp > 0)
-            {
-                self.gsp += delta;
-                // Crossing top speed by slope alone caps
-                // at top speed: capture GHZ loop exit
-                // gsp1533 angle $4C slope+30 -> 1536,
-                // not 1563, and stays 1536 down $44/$3C.
-                if !self.rolling
-                    && (delta > 0) == (self.gsp > 0)
-                    && self.gsp.abs() > self.top_speed()
-                {
-                    self.gsp = self.top_speed() * self.gsp.signum();
-                }
-            }
+            self.gsp += delta;
         }
 
         if self.rolling {
@@ -788,45 +820,64 @@ impl Player {
                 self.width = WIDTH;
                 self.y -= 5 << 8;
             }
-        } else if locked && (pad.left ^ pad.right) {
-            // Direction held during control lock: input
-            // branch is taken but accel/decel is blocked,
-            // so no friction either. Capture SYZ spring
-            // step529 gsp4096, held Left+Down steps
-            // 530-531 gsp stays 4096; friction 12 applies
-            // step532 when only Down is held (roll entry).
-        } else if !locked && (pad.left ^ pad.right) {
-            let dir: i32 = if pad.right { 1 } else { -1 };
-            if self.gsp != 0 && (self.gsp > 0) != (dir > 0) {
-                // Braking / skid.
-                if self.gsp.abs() >= 0x400 {
-                    self.skidding = true;
-                }
-                let was_positive = self.gsp > 0;
-                self.gsp += dir * self.decel();
-                if self.gsp != 0 && (self.gsp > 0) != was_positive {
-                    // Crossed zero this frame: original sets the speed to
-                    // the deceleration value in the new direction.
-                    self.gsp = dir * self.decel();
-                }
-                if self.gsp == 0 || (self.gsp > 0) == (dir > 0) {
-                    self.facing_left = dir < 0;
-                }
-            } else {
-                self.facing_left = dir < 0;
-                let top = self.top_speed();
-                if self.gsp.abs() < top {
-                    self.gsp += dir * self.accel();
-                    if self.gsp.abs() > top {
-                        self.gsp = dir * top;
+        } else if locked {
+            // ROM $12EC4: lock skips Left/Right accel
+            // routines; friction at $12FC2 only when
+            // neither direction held. Capture SYZ
+            // spring step529 gsp4096, Left+Down steps
+            // 530-531 gsp stays, friction step532.
+            if !pad.left && !pad.right {
+                self.gsp = approach_zero(self.gsp, self.friction());
+            }
+        } else if pad.left || pad.right {
+            // ROM $12ECC/$12ED8: Left routine $1307E
+            // then Right $130EA, sequentially (both
+            // held: both run). Accel branch adds then
+            // clamps to +-top if beyond -- holding
+            // forward above top clamps down to top.
+            // Braking branch decel, crossing zero sets
+            // +-decel ($FF80/$0080).
+            if pad.left {
+                if self.gsp > 0 {
+                    if self.gsp >= 0x400 {
+                        self.skidding = true;
+                    }
+                    self.gsp -= self.decel();
+                    if self.gsp < 0 {
+                        self.gsp = -self.decel();
+                    }
+                    if self.gsp == 0 {
+                        self.facing_left = true;
+                    }
+                } else {
+                    self.facing_left = true;
+                    self.gsp -= self.accel();
+                    if self.gsp <= -self.top_speed() {
+                        self.gsp = -self.top_speed();
                     }
                 }
-                // Above top speed (from a slope) holding forward neither
-                // accelerates nor brakes on flat ground.
+            }
+            if pad.right {
+                if self.gsp < 0 {
+                    if self.gsp <= -0x400 {
+                        self.skidding = true;
+                    }
+                    self.gsp += self.decel();
+                    if self.gsp > 0 {
+                        self.gsp = self.decel();
+                    }
+                    if self.gsp == 0 {
+                        self.facing_left = false;
+                    }
+                } else {
+                    self.facing_left = false;
+                    self.gsp += self.accel();
+                    if self.gsp >= self.top_speed() {
+                        self.gsp = self.top_speed();
+                    }
+                }
             }
         } else {
-            // Friction when no direction is held (also
-            // during control lock: SYZ step532 above).
             self.gsp = approach_zero(self.gsp, self.friction());
         }
 
@@ -857,9 +908,29 @@ impl Player {
         // at angle $10 with gsp4452 (projection 4384).
         self.xvel = clamp((self.gsp * cos) >> 8, -4096, 4096);
         self.yvel = (self.gsp * sin) >> 8;
-        self.x += self.xvel;
-        self.y += self.yvel;
-
+        // Steep-slope lock direction-held move uses
+        // previous velocity: capture MZ pf1074 Right
+        // lock angle32 stored vx487, move465;
+        // pf1075 stored503, move487; position offset
+        // grew31 raw/2 steps in port otherwise.
+        if locked
+            && !self.rolling
+            && self.angle >= 0x20
+            && self.angle <= 0x5F
+            && (pad.left ^ pad.right)
+        {
+            self.x += prev_xvel;
+            self.y += prev_yvel;
+        } else {
+            self.x += self.xvel;
+            self.y += self.yvel;
+        }
+        // No extra steep-slope net after the move:
+        // capture MZ pf1073 stored gsp668 is snapshot
+        // phase (gsp one step ahead of pos/vx465);
+        // physics gsp658 (slope22-friction12) reconverges
+        // pf1098 g1250/pf1108 g1370 and route maxx3957
+        // r14 final y1004, extra+10 poisoned ledge pf1146.
         // Wall sensor at centre height. Skipped on slopes:
         // the original gates wall checks by angle quadrant,
         // and a centre-height point legitimately sits inside
@@ -1009,37 +1080,52 @@ impl Player {
             }
         }
 
-        // Air control (locked after a roll jump or during control lock).
-        let locked = self.control_lock > 0 || self.roll_jump || self.hurt_state;
-        if self.control_lock > 0 {
-            self.control_lock -= 1;
+        // Air control, ROM $13248: only status bit4
+        // (roll jump, set $13490, cleared on land
+        // $137BA) blocks air accel; the $3E control
+        // lock is checked by ground/roll routines
+        // ($12EC4/$1316A) but not here, and does not
+        // decrement in air (capture MZ slip pf1061
+        // lock30 through pf1092, expires pf1093).
+        // Bumper/hurt locks are capture-proven port
+        // state (object-order/hurt routine).
+        let locked = self.bumper_lock > 0
+            || self.roll_jump
+            || self.hurt_state;
+        if self.bumper_lock > 0 && (pad.left ^ pad.right) {
+            self.bumper_lock -= 1;
         }
-        if !locked && (pad.left ^ pad.right) {
-            let dir: i32 = if pad.right { 1 } else { -1 };
-            self.facing_left = dir < 0;
-            let air_acc = if self.underwater {
-                AIR_ACCEL / 2
-            } else if self.speed_shoes_timer > 0 {
-                AIR_ACCEL * 2
-            } else {
-                AIR_ACCEL
-            };
+        if !locked && (pad.left || pad.right) {
+            // ROM $13248: air accel = $F762 << 1.
+            let air_acc = self.speed_accel * 2;
             let top = self.top_speed();
-            if dir > 0 && self.xvel < top {
-                self.xvel += air_acc;
-                if self.xvel > top {
-                    self.xvel = top;
-                }
-            } else if dir < 0 && self.xvel > -top {
+            // ROM order: Left first, then Right, each
+            // add/sub then clamp to +-top if beyond
+            // ($1325E-$1328E) -- holding toward motion
+            // above top speed clamps down to top, and
+            // both held nets Right facing/accel last.
+            if pad.left {
+                self.facing_left = true;
                 self.xvel -= air_acc;
-                if self.xvel < -top {
+                if self.xvel <= -top {
                     self.xvel = -top;
+                }
+            }
+            if pad.right {
+                self.facing_left = false;
+                self.xvel += air_acc;
+                if self.xvel >= top {
+                    self.xvel = top;
                 }
             }
         }
 
-        // Air drag while rising slowly: xvel bleeds by
-        // 1/32 per frame, arithmetic shift (capture SYZ
+        // Air drag AFTER accel, ROM $132A4: only
+        // -1024 <= yvel < 0 (unsigned cmp $FC00),
+        // xvel -= xvel>>5 arithmetic. Capture SYZ
+        // step vx1211 vy-56 -> accel1235 -> drag
+        // 1197 proves accel-before-drag order.
+        // xvel bleeds by 1/32 per frame (capture SYZ
         // pf480 vx-272 -> -263; truncating division
         // gives -264 and vx drifts -11 by pf493).
         // Hurt knockback flight takes no air drag
@@ -1066,11 +1152,15 @@ impl Player {
         // Angle rotates back toward flat at 2.8125 degrees/frame
         // (2 angle units of 256 per frame, documented approximation).
         if self.angle != 0 {
-            if self.angle <= 128 {
-                self.angle = self.angle.saturating_sub(2);
+            // ROM $13588: signed angle rotates toward 0
+            // by 2, clamping a sign crossing to 0.
+            let a = self.angle as i8 as i32;
+            let a = if a > 0 { a - 2 } else { a + 2 };
+            self.angle = if (a > 0) == (self.angle < 0x80) && a != 0 {
+                a as u8
             } else {
-                self.angle = self.angle.wrapping_add(2);
-            }
+                0
+            };
         }
 
         let w = self.width as i32;
@@ -1103,8 +1193,13 @@ impl Player {
         // Ceiling sensors while rising.
         if self.yvel < 0 {
             let head = self.y_px() - self.height as i32;
-            let (dl, al) = ground.ceil_dist(self.x_px() - w + 1, head, self.layer);
-            let (dr, ar) = ground.ceil_dist(self.x_px() + w - 1, head, self.layer);
+            // Ceiling sensors at x+-w: capture SYZ
+            // pf826 x1045 head177, left sensor1036
+            // ceil dist-1 angle$50 lands y197.652
+            // gsp-2408; x-w+1=1037 dist+1 angle$56
+            // stayed air and landed pf827 instead.
+            let (dl, al) = ground.ceil_dist(self.x_px() - w, head, self.layer);
+            let (dr, ar) = ground.ceil_dist(self.x_px() + w, head, self.layer);
             let (d, ang) = if dl < dr { (dl, al) } else { (dr, ar) };
             // Rising into a steep slope underside (wall
             // quadrant angle) lands on it instead of a
@@ -1146,15 +1241,18 @@ impl Player {
         let feet = self.y_px() + self.height as i32;
         let (dl, al) = ground.floor_dist(self.x_px() - w, feet, self.layer);
         let (dr, ar) = ground.floor_dist(self.x_px() + w, feet, self.layer);
-        // Hurt knockback landing requires penetration
-        // (dist < 0): capture MZ pf856 hurt feet444
+        // Non-jumping landing requires penetration
+        // (dist < -1): capture MZ pf856 hurt feet444
         // left sensor dist0 angle8, Sonic stays air
         // (vy1184) and lands pf858 at x1631.547;
-        // dist<=0 landed pf856 at x1629.547. Normal
-        // jumping landing at dist0 lands (MZ pf982
-        // left sensor1909 dist0 angle8).
+        // MZ pf1062 slope-slip fall feet519 left
+        // sensor dist0 angle32, stays air vy502;
+        // pf1063 dist-1 still air, lands pf1064
+        // dist-1 at x2180.512 gsp568. Jumping
+        // landing at dist0 lands (MZ pf982 left
+        // sensor1909 dist0 angle8).
         let cand = |d: i32| {
-            (d < 0 || (d == 0 && !self.hurt_state))
+            (d < 0 || (d == 0 && self.jumping))
                 && d >= -GROUND_STICK
         };
         let chosen = match (cand(dl), cand(dr)) {
@@ -1169,7 +1267,15 @@ impl Player {
     }
 
     fn land(&mut self, dist: i32, ang: u8) {
-        self.y += dist << 8;
+        // Steep-slope dist-1 landing does not snap y:
+        // capture MZ pf1063 land x2178.945 y502.371
+        // gsp558, ground step to x2180.512 y503.938
+        // gsp568; snapping y-1 gave dy-1 thereafter
+        // and re-slip at gsp558<640 (control lock
+        // from the pf1061 slip blocks re-slip).
+        if !(dist == -1 && ang >= 0x20 && ang <= 0xE0) {
+            self.y += dist << 8;
+        }
         self.angle = ang;
         // Convert air velocity to ground speed. Documented buckets:
         // flat-ish keeps xvel; steep slopes take yvel (signed downhill);
@@ -1427,6 +1533,145 @@ mod tests {
     }
 
     #[test]
+    fn slope_slip_boundary_e0_flat_20_repel() {
+        // Capture MZ pf1060-61: angle $20, gsp631 slips
+        // airborne, angle retained, lock set.
+        let g = Slope { angle: 0x20 };
+        let mut s = Player::new(100, 100);
+        s.angle = 0x20;
+        s.gsp = 631;
+        let pad = PadInput::new();
+        s.update(&pad, &pad, &g);
+        assert!(s.airborne);
+        assert_eq!(s.angle, 0x20);
+        assert_eq!(s.gsp, 0);
+        assert!(s.control_lock > 0);
+        // $E0 is flat-quadrant boundary: no repel.
+        let g2 = Slope { angle: 0xE0 };
+        let mut t = Player::new(100, 100);
+        t.angle = 0xE0;
+        t.gsp = 631;
+        let pad_r = pad_right();
+        t.update(&pad_r, &pad_r, &g2);
+        assert!(!t.airborne);
+        // Lock blocks re-slip (MZ pf1064 land gsp568).
+        let mut u = Player::new(100, 100);
+        u.angle = 0x20;
+        u.gsp = 568;
+        u.control_lock = 30;
+        u.update(&pad, &pad, &g);
+        assert!(!u.airborne);
+    }
+
+    #[test]
+    fn steep_slope_lock_idle_net_slope_minus_friction() {
+        // Capture MZ pf1073: angle $20 gsp648 lock,
+        // idle step net +10 (slope22-friction12) to
+        // 658, not stored-snapshot 668.
+        let g = Slope { angle: 0x20 };
+        let mut s = Player::new(100, 100);
+        s.angle = 0x20;
+        s.gsp = 648;
+        s.control_lock = 20;
+        let pad = PadInput::new();
+        s.update(&pad, &pad, &g);
+        assert_eq!(s.gsp, 658);
+    }
+
+    #[test]
+    fn air_upward_vy_capped_for_integration() {
+        // Capture GHZ pf1970 vy-4156 integrates -4032.
+        let g = Pit;
+        let mut s = Player::new(100, 400);
+        s.airborne = true;
+        s.yvel = -4156;
+        let pad = PadInput::new();
+        let y0 = s.y;
+        s.update(&pad, &pad, &g);
+        assert_eq!(s.y - y0, -4032);
+    }
+
+    #[test]
+    fn ceiling_quadrant_skips_slope_factor() {
+        // Capture SYZ angle $88: dgsp friction only.
+        let g = Slope { angle: 0x88 };
+        let mut s = Player::new(100, 100);
+        s.angle = 0x88;
+        s.gsp = 1000;
+        let pad = PadInput::new();
+        s.update(&pad, &pad, &g);
+        assert_eq!(s.gsp, 1000 - 12);
+    }
+
+    #[test]
+    fn bumper_lock_blocks_first_held_air_step() {
+        // Capture SYZ pf873 Right blocked, pf874 accel.
+        let g = Pit;
+        let mut s = Player::new(100, 400);
+        s.airborne = true;
+        s.xvel = -721;
+        s.bumper_lock = 1;
+        let pad = pad_right();
+        s.update(&pad, &pad, &g);
+        assert_eq!(s.xvel, -721);
+        s.update(&pad, &pad, &g);
+        assert_eq!(s.xvel, -721 + 24);
+    }
+
+    #[test]
+    fn air_accel_rom_order_clamp_and_lock() {
+        // ROM $13248: accel before drag, clamp-down
+        // above top, Left-then-Right, $3E control
+        // lock does not block air accel.
+        let g = Pit;
+        let mut s = Player::new(100, 400);
+        s.airborne = true;
+        s.xvel = 1211;
+        s.yvel = -56;
+        s.control_lock = 30;
+        let pad = pad_right();
+        s.update(&pad, &pad, &g);
+        assert_eq!(s.xvel, 1197); // (1211+24) - (1235>>5)
+        assert_eq!(s.control_lock, 30);
+        let mut t = Player::new(100, 400);
+        t.airborne = true;
+        t.xvel = TOP_SPEED + 500;
+        t.yvel = 100; // no drag falling
+        t.update(&pad, &pad, &g);
+        assert_eq!(t.xvel, TOP_SPEED);
+        let mut u = Player::new(100, 400);
+        u.airborne = true;
+        u.yvel = 100;
+        let mut both = PadInput::new();
+        both.left = true;
+        both.right = true;
+        u.update(&both, &both, &g);
+        assert_eq!(u.xvel, 0); // -24 then +24
+        assert!(!u.facing_left);
+    }
+
+    #[test]
+    fn ground_accel_rom_clamp_and_both_held() {
+        // ROM $1307E/$130EA sequential, clamp-down
+        // above top; slope $134D4 has no top cap.
+        let g = Flat { floor_y: 200 };
+        let mut s = Player::new(100, 181);
+        s.gsp = TOP_SPEED + 500;
+        let pad = pad_right();
+        s.update(&pad, &pad, &g);
+        assert_eq!(s.gsp, TOP_SPEED);
+        let mut t = Player::new(100, 181);
+        let mut both = PadInput::new();
+        both.left = true;
+        both.right = true;
+        t.update(&both, &both, &g);
+        // Left accel -12, then Right braking crosses
+        // zero to +decel.
+        assert_eq!(t.gsp, DECEL);
+        assert!(t.facing_left);
+    }
+
+    #[test]
     fn skid_decel() {
         let g = Flat { floor_y: 200 };
         let mut s = Player::new(100, 181);
@@ -1576,11 +1821,73 @@ mod tests {
         assert_eq!(s.top_speed(), 0xC00);
         assert_eq!(s.accel(), 0x18);
         s.set_underwater(true);
-        assert_eq!(s.speed_shoes_timer, 0); // cancelled by water
+        // v137: timer NOT cancelled by water (ROM
+        // $12D78 writes speeds only); expiry pending.
+        assert_eq!(s.speed_shoes_timer, POWERUP_FRAMES);
         assert_eq!(s.top_speed(), 0x300);
         assert_eq!(s.accel(), 0x06);
+        assert_eq!(s.decel(), 0x40);
         assert_eq!(s.jump_velocity(), 0x380);
         assert_eq!(s.gravity(), 0x10);
+    }
+
+    #[test]
+    fn powerup_timers_v137() {
+        // ROM $A3A2/$A3EC timers $4B0; $12CE2 expiry.
+        let pad = PadInput::new();
+        let mut s = Player::new(0, 0);
+        s.set_underwater(true);
+        s.give_speed_shoes(); // underwater: full speeds
+        assert_eq!(s.speed_shoes_timer, 1200);
+        assert_eq!(s.top_speed(), 0xC00);
+        assert_eq!(s.accel(), 0x18);
+        assert_eq!(s.decel(), 0x80);
+        s.set_underwater(false); // exit overwrites speeds
+        assert_eq!(s.top_speed(), 0x600);
+        assert_eq!(s.speed_shoes_timer, 1200);
+        s.set_underwater(true);
+        s.speed_shoes_timer = 1;
+        s.update(&pad, &pad, &Pit);
+        assert!(s.speed_shoes_expired);
+        // Expiry in water restores $600/$C/$80.
+        assert_eq!(s.top_speed(), 0x600);
+        assert_eq!(s.accel(), 0x0C);
+        assert_eq!(s.decel(), 0x80);
+        let mut t = Player::new(0, 0);
+        t.give_invincibility();
+        assert_eq!(t.invincible_timer, 1200);
+        t.invincible_timer = 1;
+        t.update(&pad, &pad, &Pit);
+        assert!(t.invincible_expired);
+    }
+
+    #[test]
+    fn water_transition_v136() {
+        // ROM $12D78: enter xvel/2, yvel/4, gsp kept;
+        // exit yvel*2 unconditional capped -0x1000;
+        // splash iff scaled yvel != 0, both ways.
+        let mut s = Player::new(0, 0);
+        s.xvel = 0x601;
+        s.yvel = 0x1000;
+        s.gsp = 0x600;
+        assert!(s.set_underwater(true));
+        assert_eq!(s.xvel, 0x300);
+        assert_eq!(s.yvel, 0x400);
+        assert_eq!(s.gsp, 0x600);
+        assert!(!s.set_underwater(true));
+        s.yvel = 0x300;
+        assert!(s.set_underwater(false));
+        assert_eq!(s.yvel, 0x600);
+        s.set_underwater(true);
+        s.yvel = -0x900;
+        assert!(s.set_underwater(false));
+        assert_eq!(s.yvel, -0x1000);
+        s.yvel = 0;
+        assert!(!s.set_underwater(true));
+        assert!(!s.set_underwater(false));
+        s.yvel = -3;
+        assert!(s.set_underwater(true));
+        assert_eq!(s.yvel, -1);
     }
 
     #[test]
@@ -1618,7 +1925,7 @@ mod tests {
         for _ in 0..100 {
             s.update(&pad, &pad, &g);
         }
-        assert!(s.look_offset < -50);
+        assert_eq!(s.look_offset, -104); // ROM lookshift $C8
         assert!(s.looking_up);
     }
 }
@@ -1666,6 +1973,11 @@ impl Clone for Player {
             score: self.score.clone(),
             invincible_timer: self.invincible_timer.clone(),
             speed_shoes_timer: self.speed_shoes_timer.clone(),
+            speed_top: self.speed_top.clone(),
+            speed_accel: self.speed_accel.clone(),
+            speed_decel: self.speed_decel.clone(),
+            invincible_expired: self.invincible_expired.clone(),
+            speed_shoes_expired: self.speed_shoes_expired.clone(),
             shield: self.shield.clone(),
             hurt_timer: self.hurt_timer.clone(),
             drown_timer: self.drown_timer.clone(),
@@ -1674,6 +1986,7 @@ impl Clone for Player {
             height: self.height.clone(),
             layer: self.layer.clone(),
             control_lock: self.control_lock.clone(),
+            bumper_lock: self.bumper_lock.clone(),
             skidding: self.skidding.clone(),
             crouching: self.crouching.clone(),
             looking_up: self.looking_up.clone(),

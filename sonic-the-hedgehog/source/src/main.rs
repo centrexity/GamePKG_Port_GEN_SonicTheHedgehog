@@ -89,6 +89,7 @@ struct Args {
     plan_target: Option<(i32, i32, i32)>,
     fast_replay: bool,
     nav_path: bool,
+    nav_probe: String,
     micro: bool,
     micro_depth: u64,
 }
@@ -149,6 +150,7 @@ fn parse_args() -> Args {
         plan_target: None,
         fast_replay: false,
         nav_path: false,
+        nav_probe: String::new(),
         plan_wp_start: false,
         micro: false,
         micro_depth: 300,
@@ -231,6 +233,7 @@ fn parse_args() -> Args {
             "--micro" => args.micro = true,
             "--micro-depth" => { args.micro_depth = next.and_then(|v| v.parse().ok()).unwrap_or(300); i += 1; }
             "--nav-path" => args.nav_path = true,
+            "--nav-probe" => { args.nav_probe = next.clone().unwrap_or_default(); i += 1; }
             "--plan-target" => {
                 let x = next.and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
                 let y = if i + 2 < argv.len() { argv[i + 2].parse::<i32>().unwrap_or(0) } else { 0 };
@@ -716,7 +719,10 @@ fn print_placements(sonic: &Sonic) {
     pls.sort_by_key(|pl| pl.x);
     for pl in pls {
         if pl.id != 0x25 {
-            all.push(format!("{:02x}@{},{}s{:02x}", pl.id, pl.x, pl.y, pl.subtype));
+            // v70 dev audit: flip bits decide fan push
+            // direction, staircase step order, spring
+            // facing; include them in the all list.
+            all.push(format!("{:02x}@{},{}s{:02x}{}{}", pl.id, pl.x, pl.y, pl.subtype, if pl.flip_x {"X"} else {""}, if pl.flip_y {"Y"} else {""}));
         }
     }
     println!("  all {}", all.join(" "));
@@ -2224,7 +2230,12 @@ impl Autopilot {
         // contact earlier in the arc.
         let boss_vx: i32 = match zone {
             0 | 2 => if boss.phase == 0 { -1 } else { 1 },
-            1 => if boss.phase == 0 { -1 } else { 1 },
+            // MZ $73: move phases xvel -+2, wait 0.
+            1 => match boss.phase {
+                0 => -2,
+                2 => 2,
+                _ => 0,
+            },
             4 => if bx < px { 1 } else { -1 },
             _ => if boss.phase == 0 { -1 } else { 1 },
         };
@@ -2249,8 +2260,14 @@ impl Autopilot {
                 } else {
                     a * 4 - 1024
                 };
-                let fhx = fbx + s * 56 / 512;
-                let fhy = by + 56 - s.abs() * 24 / 256;
+                // MZ hazard is the $74 flame (fixed x,
+                // falling; hx=-10000 while hovering),
+                // not a swinging ball (v142).
+                let (fhx, fhy) = if zone == 1 {
+                    (hx, hy + 3 * t)
+                } else {
+                    (fbx + s * 56 / 512, by + 56 - s.abs() * 24 / 256)
+                };
                 let ball_d2 = (sx - fhx as f64).powi(2) + (sy - fhy as f64).powi(2);
                 if ball_d2 < 24.0 * 24.0 {
                     break; // would touch the ball first
@@ -2901,13 +2918,20 @@ struct NavField {
     h: i32,
     dist: Vec<i32>, // cells, -1 unreachable
     standable: Vec<bool>,
+    // v76: BFS predecessor (cell index toward goal, -1
+    // none). Greedy +-3 descent in path_from stalled at
+    // spring/elevator/teleporter edges (dist jumps over
+    // >3 cells), so the audited intended route stopped
+    // after 9-39 points in every blocked act; following
+    // parents gives the full nav route to the goal.
+    parent: Vec<i32>,
 }
 
 impl NavField {
     fn build(sonic: &Sonic, goal: (i32, i32)) -> NavField {
         let level = match &sonic.level {
             Some(l) => l,
-            None => return NavField { w: 0, h: 0, dist: Vec::new(), standable: Vec::new() },
+            None => return NavField { w: 0, h: 0, dist: Vec::new(), standable: Vec::new(), parent: Vec::new() },
         };
         let w = (level.width_px() / 16).max(1);
         let h = (level.height_px() / 16).max(1);
@@ -3000,6 +3024,47 @@ impl NavField {
                         }
                         dx += 1;
                     }
+                    // v76: moving-platform travel columns.
+                    // $31 MZ block sinks travel table
+                    // [112,160,80,120,56,88,184,112] by
+                    // subtype low&7 (ROM $B6A4, guest
+                    // objects.rs); $30 button platform
+                    // lowers 144 / osc64 up; $2f osc
+                    // platform rises <=96. Origin-only
+                    // marking left MZ3 nav-unreachable
+                    // east of 4264,728 (lift4416,828 s23
+                    // /4688,796 s23 ride was invisible).
+                    let travel: Option<(i32, i32, i32)> =
+                        match pl.id {
+                            0x31 => {
+                                const T: [i32; 8] = [112, 160, 80, 120, 56, 88, 184, 112];
+                                let low = if pl.subtype >= 0x80 { 0 } else { (pl.subtype & 0x07) as usize };
+                                Some((-3, -2, T[low] / 16 + 1))
+                            }
+                            0x30 => Some((-2, -11, 0)),
+                            0x2f => Some((-2, -8, 0)),
+                            _ => None,
+                        };
+                    if let Some((dxr, dy0, dy1)) = travel {
+                        // v85: endpoints only. Full travel
+                        // columns were walk-climbable in nav
+                        // (dy+-2 steps), leaking goal dist
+                        // up MZ1 $31 4176,860 / MZ3 shaft
+                        // walls no jump can climb; a ride
+                        // connects origin/sunk tops only.
+                        let mut dx = dxr;
+                        while dx <= -dxr {
+                            for dy in [dy0, dy0 + 1, dy1 - 1, dy1] {
+                                let (cx, cy) = (gx + dx, gy + dy);
+                                if cx >= 0 && cy >= 0 && cx < w && cy < h
+                                    && !is_solid(cx, cy) && !is_solid(cx, cy - 1)
+                                {
+                                    standable[(cy * w + cx) as usize] = true;
+                                }
+                            }
+                            dx += 1;
+                        }
+                    }
                     if pl.id == 0x6f && pl.subtype >= 0x80 {
                         // Mark the whole rectangular chain
                         // path (guest group origins/corners,
@@ -3085,6 +3150,7 @@ impl NavField {
         }
         // BFS from nearest standable to goal.
         let mut dist = vec![-1i32; n];
+        let mut parent = vec![-1i32; n];
         let mut queue: Vec<(i32, i32)> = Vec::new();
         let (ggx, ggy) = (goal.0.div_euclid(16), goal.1.div_euclid(16));
         let mut best: Option<(i32, i32, i32)> = None;
@@ -3119,11 +3185,53 @@ impl NavField {
             head += 1;
             let d = dist[(gy * w + gx) as usize];
             let visit = |nx: i32, ny: i32, cost: i32,
-                             dist: &mut Vec<i32>, queue: &mut Vec<(i32, i32)>| {
-                if stand(standable_ref(&standable), nx, ny) {
+                             dist: &mut Vec<i32>, queue: &mut Vec<(i32, i32)>,
+                             parent: &mut Vec<i32>| {
+                // v76: mechanism/jump edges must not leak
+                // through solid walls (fan link crossed
+                // SLZ1 x3844 wall y532-1012, jump crossed
+                // LZ2 x2800 column, both probe-solid).
+                // Sample the straight segment body+head;
+                // teleporter cost24 is exempt (tube travel
+                // is not a straight line).
+                let mut clear = true;
+                // Shallow edges: head cell only (straight
+                // segment body clips slope terrain, MZ3
+                // 4264,728->4688,796 went nav-unreachable).
+                // Mechanism edges (cost6-8, dy>2: hspring/
+                // fan/spring/bumper/seesaw/elevator):
+                // body+head (hspring link crossed SLZ3
+                // x2824 wall diagonally dy4). Deep falls
+                // arc out over ledges, exempt.
+                let shallow = cost >= 4 && cost != 24
+                    && (ny - gy).abs() <= 2;
+                let mech = (6..=8).contains(&cost)
+                    && (ny - gy).abs() > 2;
+                // v76: walk step dy+-2 (cost1) linked
+                // standable cells through floors (MZ2
+                // 1031,1361 nav8 to chamber1030,1489
+                // through floor1384). Body+head sample.
+                let walk = cost == 1 && (ny - gy).abs() > 1;
+                if shallow || mech || walk {
+                    let steps = (nx - gx).abs().max((ny - gy).abs());
+                    let mut t = 1;
+                    while t < steps {
+                        let sx = gx + (nx - gx) * t / steps;
+                        let sy = gy + (ny - gy) * t / steps;
+                        if is_solid(sx, sy - 1)
+                            || ((mech || walk) && is_solid(sx, sy))
+                        {
+                            clear = false;
+                            break;
+                        }
+                        t += 1;
+                    }
+                }
+                if clear && stand(standable_ref(&standable), nx, ny) {
                     let idx = (ny * w + nx) as usize;
                     if dist[idx] < 0 || dist[idx] > d + cost {
                         dist[idx] = d + cost;
+                        parent[idx] = gy * w + gx;
                         queue.push((nx, ny));
                     }
                 }
@@ -3131,7 +3239,7 @@ impl NavField {
             // Walk / step.
             for dx in [-1i32, 1] {
                 for dy in [-2i32, -1, 0, 1, 2] {
-                    visit(gx + dx, gy + dy, 1, &mut dist, &mut queue);
+                    visit(gx + dx, gy + dy, 1, &mut dist, &mut queue, &mut parent);
                 }
             }
             // Fall predecessors: standable cells above that
@@ -3149,7 +3257,7 @@ impl NavField {
                         break;
                     }
                     if stand(&standable, gx + dx, fy) {
-                        visit(gx + dx, fy, 2 + dx.abs(), &mut dist, &mut queue);
+                        visit(gx + dx, fy, 2 + dx.abs(), &mut dist, &mut queue, &mut parent);
                         break;
                     }
                     fy -= 1;
@@ -3175,15 +3283,82 @@ impl NavField {
                             14
                         };
                         let (nx, ny) = (gx + dx, gy + dy);
+                        // v76: dense arc sampling (quarter
+                        // samples missed MZ2 column x1546
+                        // top1320 under band1288 and SLZ1
+                        // wall x3846; nav leaked over both).
+                        let mut arc_clear = true;
+                        if dx.abs() <= dx_max && stand(&standable, nx, ny) {
+                            let step = if dx > 0 { 1 } else { -1 };
+                            let mut sx = gx;
+                            while sx != nx {
+                                sx += step;
+                                if is_solid(sx, gy.min(ny) - 3)
+                                    || is_solid(sx, gy.min(ny) - 2)
+                                {
+                                    arc_clear = false;
+                                    break;
+                                }
+                            }
+                        }
                         if dx.abs() <= dx_max
                             && stand(&standable, nx, ny)
+                            && arc_clear
                             && !is_solid(gx, gy - 2)
                             && !is_solid(nx, ny - 2)
-                            && !is_solid(gx + dx / 4, gy.min(ny) - 3)
-                            && !is_solid(gx + dx / 2, gy.min(ny) - 3)
-                            && !is_solid(gx + 3 * dx / 4, gy.min(ny) - 3)
                         {
-                            visit(nx, ny, 3 + dx.abs(), &mut dist, &mut queue);
+                            visit(nx, ny, 3 + dx.abs(), &mut dist, &mut queue, &mut parent);
+                        }
+                        dy += 1;
+                    }
+                }
+                dx += 1;
+            }
+            // v70 ramp launch: SLZ girder layers are
+            // 108-148px apart (1276->1132 etc), above the
+            // 80px jump edge, so nav distance was
+            // discontinuous (1276 slab d638 vs 1132 d146)
+            // and the planner preferred wall pins / the
+            // east-lower trap over the correct slab.
+            // A running ramp lip + jump gains the layer;
+            // model as a predecessor 6-10 cells below and
+            // 6-14 across, with the rising arc sampled at
+            // quarters (head+body cells clear) so the edge
+            // cannot leak straight through a slab.
+            // v85: ramp edge dx<=10/dy<=8. dx14/dy10
+            // leaked over MZ1 wall3957 (dx224,dy112),
+            // LZ1 $61/button, SBZ1 plateau8181 and
+            // MZ3 shaft (dy160) -- rises no ramp+jump
+            // (apex ~96) can make; SLZ layers are
+            // 108-148px with dx<=160.
+            let mut dx = -10i32;
+            while dx <= 10 {
+                if dx.abs() >= 6 {
+                    let mut dy = 6i32;
+                    while dy <= 8 {
+                        let (nx, ny) = (gx + dx, gy + dy);
+                        if stand(&standable, nx, ny)
+                            && !is_solid(gx, gy - 2)
+                            && !is_solid(nx, ny - 2)
+                        {
+                            let mut clear = true;
+                            let mut t = 1i32;
+                            while t < 4 {
+                                let sx = gx + dx * t / 4;
+                                // Head cell along the arc
+                                // from predecessor (ny-1)
+                                // to this cell (gy-1).
+                                let hy = gy - 1 + dy * (4 - t) / 4;
+                                if is_solid(sx, hy)
+                                    || is_solid(sx, hy + 1)
+                                {
+                                    clear = false;
+                                }
+                                t += 1;
+                            }
+                            if clear {
+                                visit(nx, ny, 12 + dx.abs(), &mut dist, &mut queue, &mut parent);
+                            }
                         }
                         dy += 1;
                     }
@@ -3198,7 +3373,7 @@ impl NavField {
                     while tx <= sx + 2 {
                         let mut ty = sy - 3;
                         while ty <= sy {
-                            visit(tx, ty, 6, &mut dist, &mut queue);
+                            visit(tx, ty, 6, &mut dist, &mut queue, &mut parent);
                             ty += 1;
                         }
                         tx += 1;
@@ -3217,7 +3392,7 @@ impl NavField {
                     while tx <= sx + 2 {
                         let mut ty = sy - 2;
                         while ty <= sy + 2 {
-                            visit(tx, ty, 8, &mut dist, &mut queue);
+                            visit(tx, ty, 8, &mut dist, &mut queue, &mut parent);
                             ty += 1;
                         }
                         tx += 1;
@@ -3234,7 +3409,7 @@ impl NavField {
                     while tx <= sx + 2 {
                         let mut ty = sy - 3;
                         while ty <= sy {
-                            visit(tx, ty, 6, &mut dist, &mut queue);
+                            visit(tx, ty, 6, &mut dist, &mut queue, &mut parent);
                             ty += 1;
                         }
                         tx += 1;
@@ -3249,7 +3424,7 @@ impl NavField {
                     while tx <= sx + 2 {
                         let mut ty = sy - 3;
                         while ty <= sy {
-                            visit(tx, ty, 6, &mut dist, &mut queue);
+                            visit(tx, ty, 6, &mut dist, &mut queue, &mut parent);
                             ty += 1;
                         }
                         tx += 1;
@@ -3266,7 +3441,7 @@ impl NavField {
                     while tx <= sx + 2 {
                         let mut ty = sy - 3;
                         while ty <= sy + 3 {
-                            visit(tx, ty, 6, &mut dist, &mut queue);
+                            visit(tx, ty, 6, &mut dist, &mut queue, &mut parent);
                             ty += 1;
                         }
                         tx += 1;
@@ -3292,7 +3467,7 @@ impl NavField {
                             cy += 1;
                         }
                         if clear {
-                            visit(gx, ty, 8, &mut dist, &mut queue);
+                            visit(gx, ty, 8, &mut dist, &mut queue, &mut parent);
                         }
                         ty += 1;
                     }
@@ -3313,7 +3488,7 @@ impl NavField {
                     while dx <= 2 {
                         let mut dy = -2;
                         while dy <= 2 {
-                            visit(tx0 + dx, ty0 + dy, 24, &mut dist, &mut queue);
+                            visit(tx0 + dx, ty0 + dy, 24, &mut dist, &mut queue, &mut parent);
                             dy += 1;
                         }
                         dx += 1;
@@ -3321,7 +3496,7 @@ impl NavField {
                 }
             }
         }
-        NavField { w, h, dist, standable }
+        NavField { w, h, dist, standable, parent }
     }
 
     // Distance in cells from (px,py) to goal, searching a
@@ -3350,29 +3525,18 @@ impl NavField {
             }
         }
         if let Some((cx, cy, _)) = best { gx = cx; gy = cy; } else { return out; }
-        for _ in 0..4000 {
-            let d = self.dist[(gy * self.w + gx) as usize];
+        // v76: follow BFS parents toward the goal (edges
+        // may jump >3 cells: springs/elevators/tubes).
+        for _ in 0..8000 {
+            let idx = (gy * self.w + gx) as usize;
+            let d = self.dist[idx];
             out.push((gx * 16 + 8, gy * 16 + 8, d));
             if d <= 0 { break; }
-            let mut nxt: Option<(i32, i32, i32)> = None;
-            for dy in -3..=3 {
-                for dx in -3..=3 {
-                    if dx == 0 && dy == 0 { continue; }
-                    let (cx, cy) = (gx + dx, gy + dy);
-                    if cx < 0 || cy < 0 || cx >= self.w || cy >= self.h { continue; }
-                    let idx = (cy * self.w + cx) as usize;
-                    if self.standable[idx] && self.dist[idx] >= 0 && self.dist[idx] < d {
-                        let score = self.dist[idx] * 4 + dx.abs() + dy.abs();
-                        if nxt.map(|n| score < n.2).unwrap_or(true) {
-                            nxt = Some((cx, cy, score));
-                        }
-                    }
-                }
-            }
-            match nxt {
-                Some((cx, cy, _)) => { gx = cx; gy = cy; }
-                None => break,
-            }
+            let p = self.parent[idx];
+            if p < 0 { break; }
+            let (nx, ny) = (p % self.w, p / self.w);
+            if nx == gx && ny == gy { break; }
+            gx = nx; gy = ny;
         }
         out
     }
@@ -3658,7 +3822,7 @@ pub fn run_planner(args: &Args, mut sonic: Sonic) {
                             }
                         }
                         8 => dir_bit | B_D,
-                        _ => 0,
+            _ => 0,
                     };
                     // Keep autopilot frame counter in sync
                     // even for fixed macros (its stall timers
@@ -4013,6 +4177,2952 @@ fn apply_macro(st: &mut RollState, kind: u8, param: i32, dir_bit: u8, seg: u32) 
                     0
                 }
             }
+            // v77 momentum gap macros (dev-only):
+            // 23 back-run-jump: opposite for param/3,
+            // then dir, jump (hold28) at param.
+            // 24 slope-launch: hold dir, jump at
+            // param with long hold, air-steer dir.
+            // 25 spindash: charge param frames (down,
+            // tap jump), release dir, jump 12f later.
+            // 26 roll-jump long hold at param.
+            23 | 24 | 26 => {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 28;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if kind == 23 && (t as i32) < param / 3 {
+                    if dir_bit == B_R { B_L } else { B_R }
+                } else if kind == 26 && (t as i32) < param {
+                    dir_bit | B_D
+                } else {
+                    dir_bit
+                }
+            }
+            25 => {
+                if (t as i32) < param {
+                    if t % 4 == 0 { B_D | B_B } else { B_D }
+                } else {
+                    if t as i32 >= param + 12 && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                        jumped = true;
+                        jump_hold = 24;
+                    }
+                    if jump_hold > 0 {
+                        jump_hold -= 1;
+                        dir_bit | B_B
+                    } else {
+                        dir_bit
+                    }
+                }
+            }
+            // v80 mechanism macros (dev-only):
+            // 27 push-then-stand: hold dir (push $33 /
+            // walk onto $32), jump at param onto the
+            // block/button, then neutral stand (button
+            // held / $31 rises / $52 trigger).
+            // 28 drop-reverse: opposite param/2, neutral
+            // drop, then dir with jump (LZ1/LZ2 lower
+            // chamber entry, SBZ1 shaft drop).
+            // 29 wait-then-push: neutral param (button/
+            // door/$52 phase), then sustained dir push
+            // with no jump (through opened gate).
+            27 => {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 18;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if jumped && !st.sonic.player.airborne {
+                    0
+                } else if jumped {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            28 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 24;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param / 2 {
+                    opp
+                } else if (t as i32) < param {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            29 => if (t as i32) < param { 0 } else { dir_bit },
+            // v81 mechanism macros (dev-only):
+            // 30 push-jump-stand-east: sustained dir
+            // push ($33 onto $32 MZ1/MZ3), jump at
+            // param onto block/button, neutral stand
+            // while $31 rises, then dir again.
+            // 31 spring-steer-drop: dir into spring
+            // (LZ2 $41 west launch), opposite air
+            // steer, neutral drop, dir on landing.
+            // 32 ride-wait-jump: neutral ride param
+            // ($52/$30/$61/$53/$6D phase), jump dir.
+            // 33 drop-under: opposite param, neutral
+            // drop, sustained dir under wall/pit
+            // (LZ1 lamp pit, SBZ1 west, MZ1 $30 west).
+            30 => {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 22;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if jumped && !st.sonic.player.airborne && (t as i32) < param + 70 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            31 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if (t as i32) < param {
+                    dir_bit
+                } else if st.sonic.player.airborne && (t as i32) < param + 36 {
+                    opp
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            32 => {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            33 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 40 && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 20;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    opp
+                } else if (t as i32) < param + 40 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v82 mechanism macros (dev-only):
+            // 34 climb-step: dir run, jump at param,
+            // opposite air-steer briefly (land on
+            // $2f/$31 step above wall MZ1 3936,920,
+            // $46 steps MZ3 1424,1408), then dir.
+            // 35 spoke-ride: wait param ($57 spoke /
+            // $56 LZ1 3920,896 phase), jump dir long
+            // hold, neutral ride, dir on landing.
+            // 36 waypoint-ride: neutral param ($6f
+            // SBZ1 7040,1536 / $53 / $63 conveyor
+            // carry), tap dir, neutral, jump dir.
+            // 37 spring-rebound: opposite run-up
+            // param, dir jump, opposite air steer
+            // (LZ2 west spring1528,496 rebound east,
+            // LZ1 lamp pit, SBZ1 upper6752).
+            34 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) < param + 14 { dir_bit | B_B } else { opp | B_B }
+                } else if jumped && st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            35 => {
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 28;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            36 => {
+                if t as i32 >= param + 50 && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 24;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if (t as i32) < param + 10 {
+                    dir_bit
+                } else if (t as i32) < param + 50 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            37 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 24;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) < param + 12 { dir_bit | B_B } else { opp | B_B }
+                } else if (t as i32) < param {
+                    opp
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            // v83 mechanism macros (dev-only):
+            // 38 gate-wait-hop: wait param, short hop
+            // dir, neutral settle, long dir jump
+            // ($57/$61 LZ1, $52 MZ3 shaft phase).
+            // 39 wall-steer-hop: dir run jump at param,
+            // opp steer, land, dir (MZ1 $2f3936,920
+            // climb, SBZ1 $53 steps).
+            // 40 drop-catch: opp param, neutral drop,
+            // dir catch jump (LZ1 lamp pit east,
+            // LZ2 $0C south, SBZ1 upper6752).
+            // 41 ride-exit: neutral param ($6f/$53/
+            // conveyor carry), opp tap, long dir jump.
+            38 => {
+                if t as i32 >= param + 50 && jump_hold == 0 && !st.sonic.player.airborne {
+                    jump_hold = 28;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if (t as i32) < param + 12 {
+                    dir_bit | B_B
+                } else if (t as i32) < param + 50 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            39 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) < param + 10 { dir_bit | B_B } else { opp | B_B }
+                } else if jumped && st.sonic.player.airborne {
+                    opp
+                } else if jumped && (t as i32) < param + 80 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            40 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 60 && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    opp
+                } else if (t as i32) < param + 60 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            41 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 30 && jump_hold == 0 && !st.sonic.player.airborne && !jumped {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if (t as i32) < param + 30 {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            // v84 mechanism macros (dev-only):
+            // 42 double-hop climb: dir run, hop at
+            // param onto step, neutral settle on
+            // landing, second long dir jump (MZ1
+            // $2f3936,920->$46 4112,976, MZ3 $52
+            // 1296,1464->$46 1424,1408 shaft).
+            // 43 bounce-steer: wait param, neutral
+            // jump, late dir air-steer, neutral
+            // drop, dir (LZ1 $57 3920,896 spoke /
+            // $61 4176,816 flipper bounce).
+            // 44 roll-drop-catch: roll dir param,
+            // neutral drop, opp catch, dir jump
+            // (LZ2 spring1525 south $0C1224,1056,
+            // SBZ1 $53 7520,1384 collapsing east).
+            // 45 stand-phase-exit: neutral param
+            // (button4336,616 / $0C / key8080,780
+            // phase), dir tap, neutral hold, long
+            // dir jump exit.
+            42 => {
+                if t as i32 >= param + 64 && jump_hold == 0 && !st.sonic.player.airborne {
+                    jump_hold = 30;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    dir_bit
+                } else if jumped && !st.sonic.player.airborne
+                    && (t as i32) < param + 64
+                {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            43 => {
+                if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) < param + 14 { B_B } else { dir_bit | B_B }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            44 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 70 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 35 {
+                    0
+                } else if (t as i32) < param + 70 {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            45 => {
+                if t as i32 >= param + 80 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if (t as i32) < param + 12 {
+                    dir_bit
+                } else if (t as i32) < param + 80 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v85 mechanism macros (dev-only):
+            // 46 momentum-gap: opp back-run param,
+            // dir build, roll, late long dir jump
+            // (LZ2 gap1280-1536, MZ1 upper gap
+            // 3600-3968, SBZ1 slope-plateau8181).
+            // 47 spoke-ride-exit: neutral param
+            // (spoke phase), dir jump, neutral
+            // air, dir (LZ1 $57 3920,896->$61).
+            // 48 collapsing-run: dir run, jump at
+            // param, dir throughout, second jump
+            // on landing (SBZ1 $53 7520,1384 east,
+            // MZ3 upper floor east).
+            // 49 upper-floor-hop: dir run param,
+            // short hop, dir run, long jump
+            // (MZ1 $2f3520,744, MZ3 $52/$46 east).
+            46 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 90 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    opp
+                } else if (t as i32) < param + 55 {
+                    dir_bit
+                } else if (t as i32) < param + 90 {
+                    dir_bit | B_D
+                } else {
+                    dir_bit
+                }
+            }
+            47 => {
+                if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 28;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            48 => {
+                if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne
+                {
+                    jump_hold = 24;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else {
+                    dir_bit
+                }
+            }
+            49 => {
+                if t as i32 >= param + 70 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 30;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 12;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else {
+                    dir_bit
+                }
+            }
+            // v86 mechanism macros (dev-only):
+            // 50 gap-roll-launch: opp param, dir
+            // roll build, jump, neutral air steer
+            // (MZ1 gap384, LZ2 west gap, SBZ1 slope).
+            // 51 spoke-button: wait param, dir jump,
+            // opp air brake, dir land (LZ1 $57->$61
+            // ->button4336, MZ3 $52->$46).
+            // 52 west-spring-rebound: dir param,
+            // neutral jump, opp steer, dir (LZ2
+            // spring1528 west launch, SBZ1 upper).
+            // 53 plateau-climb: short hop, dir run,
+            // long jump, repeat hop (SBZ1 wall8181,
+            // MZ1 band752, MZ3 shaft1195).
+            50 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 80 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 32;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    opp
+                } else if (t as i32) < param + 45 {
+                    dir_bit
+                } else if (t as i32) < param + 80 {
+                    dir_bit | B_D
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            51 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            52 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 22;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    B_B
+                } else if (t as i32) < param {
+                    dir_bit
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            53 => {
+                if t as i32 >= param + 60 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 28;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 10;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else {
+                    dir_bit
+                }
+            }
+            // v87 mechanism macros (dev-only):
+            // 54 band-gap: opp back-run, dir run+roll,
+            // late long jump, dir air (MZ1 elite3253,716
+            // nav14 gap384 band752, LZ2 spring gap).
+            // 55 spoke-climb: stand param, opp short hop,
+            // dir long jump, opp air brake (LZ1 trace
+            // 3893,896 $57->$61, MZ3 $52->$46).
+            // 56 spring-under: dir, roll, neutral jump,
+            // opp steer, dir land (LZ2 spring1517 nav45,
+            // SBZ1 wall8181 trace1177 climb).
+            // 57 shaft-stand: dir tap, neutral stand
+            // param, dir long jump, neutral air, dir
+            // (MZ3 ckpt833 shaft1195, LZ1 button4336).
+            54 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 95 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 34;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param / 2 {
+                    opp
+                } else if (t as i32) < param + 60 {
+                    dir_bit
+                } else if (t as i32) < param + 95 {
+                    dir_bit | B_D
+                } else {
+                    dir_bit
+                }
+            }
+            55 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 55 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 30;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 10;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) >= param + 55 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            56 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 35 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    B_B
+                } else if (t as i32) < param {
+                    dir_bit
+                } else if (t as i32) < param + 35 {
+                    dir_bit | B_D
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            57 => {
+                if t as i32 >= param + 20 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 32;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 20 {
+                    dir_bit
+                } else if (t as i32) < param + 20 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v88 mechanism macros (dev-only):
+            // 58 climb-ledge: opp back-run, dir run,
+            // short hop, dir run, late long jump
+            // (SBZ1 reached8175,907 ->8213,744 ledge,
+            // MZ1 elite3253,716 gap384 band752).
+            // 59 pit-cross: stand param, dir roll,
+            // neutral jump, opp air brake, dir land
+            // (LZ1 ckpt3891 trace3892,881 lamp pit).
+            // 60 spring-east: dir tap, neutral stand,
+            // dir long jump, repeat hop on landing
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 61 shaft-east: opp tap, dir run, jump,
+            // neutral air, dir repeat hop (MZ3
+            // ckpt833 shaft1195 ->1768,1448).
+            58 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 85 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 34;
+                } else if t as i32 >= param + 40 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 9;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param / 2 {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            59 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 30 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 28;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    B_B
+                } else if (t as i32) < param {
+                    0
+                } else if (t as i32) < param + 30 {
+                    dir_bit | B_D
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            60 => {
+                if t as i32 >= param + 70 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 24;
+                } else if t as i32 >= param + 15 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 32;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 15 {
+                    dir_bit
+                } else if (t as i32) < param + 15 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            61 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 75 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 28;
+                } else if t as i32 >= param + 25 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 12 {
+                    opp
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v89 mechanism macros (dev-only):
+            // 62 gap-ride: stand param, dir short hop,
+            // neutral ride, dir long jump, repeat hop
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 63 lamp-climb: opp tap, neutral stand,
+            // dir jump, opp air brake, dir repeat
+            // (LZ1 ckpt3891 trace3892,881 lamp pit).
+            // 64 spring-arc: dir roll, neutral long
+            // jump, dir late air, repeat on landing
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 65 ledge-stand: dir run, short hop,
+            // neutral stand param, dir long jump
+            // (MZ3 ckpt833 shaft1195, SBZ1 final
+            // 8181,953 ledge).
+            62 => {
+                if t as i32 >= param + 110 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 30;
+                } else if t as i32 >= param + 45 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 34;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jump_hold = 8;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else if (t as i32) < param + 45 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            63 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 90 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 26;
+                } else if t as i32 >= param + 20 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 32;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 10 {
+                    opp
+                } else if (t as i32) < param + 20 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            64 => {
+                if t as i32 >= param + 80 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 22;
+                } else if t as i32 >= param + 25 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 36;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    B_B
+                } else if (t as i32) < param + 25 {
+                    dir_bit | B_D
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            65 => {
+                if t as i32 >= param + 70 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 34;
+                } else if t as i32 >= 30 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 10;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 30 {
+                    dir_bit
+                } else if (t as i32) < param + 70 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v90 mechanism macros (dev-only):
+            // 66 band-stand: opp run-up, dir run,
+            // neutral stand, dir long jump, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 67 spoke-drop: stand param, dir jump,
+            // neutral drop, opp late jump, dir
+            // (LZ1 ckpt3891 trace3892,881 lamp pit,
+            // MZ3 ckpt833 shaft1195).
+            // 68 spring-late: dir roll, stand param,
+            // dir long jump, neutral, repeat jump
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 69 shaft-ledge: dir run, short hop,
+            // opp tap, neutral stand, dir jump
+            // (MZ3 shaft1195, SBZ1 final8181,953).
+            66 => {
+                if t as i32 >= param + 125 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 30;
+                } else if t as i32 >= param + 55 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 36;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    if dir_bit == B_R { B_L } else { B_R }
+                } else if (t as i32) < param + 55 {
+                    dir_bit
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            67 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 115 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 24;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) >= param + 115 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            68 => {
+                if t as i32 >= param + 105 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 26;
+                } else if t as i32 >= param + 30 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 38;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 30 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 30 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            69 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 85 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 32;
+                } else if t as i32 >= 25 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 12;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 25 {
+                    dir_bit
+                } else if (t as i32) < 45 {
+                    opp
+                } else if (t as i32) < param + 85 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v91 mechanism macros (dev-only):
+            // 70 ride-stand: stand param, dir jump,
+            // neutral ride, repeat jump on landing
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 71 button-drop: dir run, neutral drop
+            // param, opp jump, dir repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1 button).
+            // 72 spring-early: dir roll, early dir
+            // jump, opp air brake, repeat jump
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 73 shaft-hop: opp tap, stand param,
+            // dir long jump, neutral, repeat
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            70 => {
+                if t as i32 >= param + 140 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 32;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else if (t as i32) < param + 140 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            71 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 130 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 28;
+                } else if t as i32 >= param + 15 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 26;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 130 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 15 {
+                    dir_bit
+                } else if (t as i32) < param + 15 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            72 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 95 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 30;
+                } else if t as i32 >= param + 20 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 34;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 20 {
+                    dir_bit | B_D
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            73 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 120 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 30;
+                } else if t as i32 >= param + 12 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 34;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 12 {
+                    opp
+                } else if (t as i32) < param + 12 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v92 mechanism macros (dev-only):
+            // 74 gap-wait: opp run-up, stand param,
+            // dir long jump, neutral air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 75 pit-stand: dir hop, stand param,
+            // opp jump, dir repeat (LZ1 ckpt3891
+            // pad4341,595 deaths1, MZ3 shaft1195).
+            // 76 spring-roll: dir roll, stand param,
+            // early dir jump, opp brake, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 77 ledge-hop: stand param, dir jump,
+            // opp tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            74 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 150 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 34;
+                } else if t as i32 >= param + 40 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 36;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 40 {
+                    opp
+                } else if (t as i32) < param + 40 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            75 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 140 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 30;
+                } else if t as i32 >= param + 18 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 28;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 140 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 18 {
+                    dir_bit
+                } else if (t as i32) < param + 18 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            76 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 105 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 32;
+                } else if t as i32 >= param + 28 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 36;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 28 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 28 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            77 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 130 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 32;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 34;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 20 && (t as i32) < param + 130 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v93 mechanism macros (dev-only):
+            // 78 band-wait: opp run-up, stand param,
+            // dir long jump, neutral air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 79 lamp-stand: dir hop, stand param,
+            // opp jump, dir repeat (LZ1 ckpt3891
+            // pad4341,595 deaths1, MZ3 shaft1195).
+            // 80 spring-hop: dir roll, stand param,
+            // early dir jump, opp brake, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 81 shaft-stand2: stand param, dir jump,
+            // opp tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            78 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 160 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 36;
+                } else if t as i32 >= param + 45 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 38;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 45 {
+                    opp
+                } else if (t as i32) < param + 45 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            79 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 150 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 32;
+                } else if t as i32 >= param + 20 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 30;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 150 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 20 {
+                    dir_bit
+                } else if (t as i32) < param + 20 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            80 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 115 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 34;
+                } else if t as i32 >= param + 30 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 38;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 30 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 30 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            81 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 140 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 34;
+                } else if t as i32 >= param + 0 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 36;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 22 && (t as i32) < param + 140 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+
+            // v94 mechanism macros (dev-only):
+            // 82 gap-stand2: opp run-up, stand param,
+            // dir long jump, neutral air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 83 button-stand: dir hop, stand param,
+            // opp jump, dir repeat (LZ1 ckpt3891
+            // pad4341,595 deaths1, MZ3 shaft1195).
+            // 84 spring-stand: dir roll, stand param,
+            // early dir jump, opp brake, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 85 shaft-wait: stand param, dir jump,
+            // opp tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            82 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 175 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 38;
+                } else if t as i32 >= param + 50 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 40;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 50 {
+                    opp
+                } else if (t as i32) < param + 50 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            83 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 165 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 34;
+                } else if t as i32 >= param + 22 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 32;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 165 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 22 {
+                    dir_bit
+                } else if (t as i32) < param + 22 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            84 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 125 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 36;
+                } else if t as i32 >= param + 32 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 40;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 32 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 32 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            85 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 155 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 36;
+                } else if t as i32 >= param + 0 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 38;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 24 && (t as i32) < param + 155 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 0 {
+                    0
+                } else if (t as i32) < param + 0 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v95 mechanism macros (dev-only):
+            // 86 gap-stand3: opp run-up, stand param,
+            // dir long jump, dir air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 87 button-stand2: dir hop, stand param,
+            // opp jump, neutral, dir repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 88 spring-stand2: dir roll, stand param,
+            // dir jump, opp air, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 89 shaft-wait2: stand param, dir jump,
+            // opp tap air, dir ground, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            86 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 185 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 38;
+                } else if t as i32 >= param + 55 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 42;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 55 {
+                    opp
+                } else if (t as i32) < param + 55 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            87 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 175 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 36;
+                } else if t as i32 >= param + 26 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 34;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 175 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 26 {
+                    dir_bit
+                } else if (t as i32) < param + 26 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            88 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 135 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 38;
+                } else if t as i32 >= param + 36 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 42;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 36 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 36 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            89 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 165 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 38;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 40;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 28 && (t as i32) < param + 165 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v96 mechanism macros (dev-only):
+            // 90 gap-stand4: opp run-up, stand param,
+            // dir long jump, opp air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 91 button-stand3: dir hop, stand param,
+            // opp jump, neutral, dir repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 92 spring-stand3: dir roll, stand param,
+            // dir jump, opp air, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 93 shaft-wait3: stand param, dir jump,
+            // opp tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            90 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 195 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 40;
+                } else if t as i32 >= param + 60 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 44;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 60 {
+                    opp
+                } else if (t as i32) < param + 60 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            91 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 185 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 38;
+                } else if t as i32 >= param + 30 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 36;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 185 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 30 {
+                    dir_bit
+                } else if (t as i32) < param + 30 {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            92 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 145 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 40;
+                } else if t as i32 >= param + 40 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 44;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 40 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 40 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            93 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 175 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 40;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 42;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 32 && (t as i32) < param + 175 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v97 mechanism macros (dev-only):
+            // 94 gap-stand5: opp run-up, stand param,
+            // dir long jump, dir air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 95 button-stand4: dir run, stand param,
+            // opp jump, dir, repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 96 spring-stand4: dir roll, stand param,
+            // dir jump, neutral air, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 97 shaft-wait4: stand param, opp jump,
+            // dir tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            94 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 205 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 42;
+                } else if t as i32 >= param + 65 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 46;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 65 {
+                    opp
+                } else if (t as i32) < param + 65 {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            95 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 195 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 40;
+                } else if t as i32 >= param + 35 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 38;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 195 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 35 {
+                    dir_bit
+                } else if (t as i32) < param + 35 {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            96 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 155 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 42;
+                } else if t as i32 >= param + 45 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 46;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 45 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 45 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            97 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 185 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 42;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 44;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 36 && (t as i32) < param + 185 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v98 mechanism macros (dev-only; 99 is
+            // autopilot kind, skipped):
+            // 98 gap-stand6: opp run-up, stand param,
+            // dir long jump, opp air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 100 button-stand5: dir run, stand param,
+            // opp jump, dir, repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 101 spring-stand5: dir roll, stand param,
+            // dir jump, neutral air, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 102 shaft-wait5: stand param, opp jump,
+            // dir tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            98 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 215 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 44;
+                } else if t as i32 >= param + 70 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 48;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 70 {
+                    opp
+                } else if (t as i32) < param + 70 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            100 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 205 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 42;
+                } else if t as i32 >= param + 40 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 40;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 205 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 40 {
+                    dir_bit
+                } else if (t as i32) < param + 40 {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            101 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 165 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 44;
+                } else if t as i32 >= param + 50 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 48;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 50 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 50 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            102 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 195 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 44;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 46;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 38 && (t as i32) < param + 195 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v99 mechanism macros (dev-only):
+            // 103 gap-stand7: opp run-up, stand param,
+            // dir long jump, opp air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 104 button-stand6: dir run, stand param,
+            // opp jump, dir, repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 105 spring-stand6: dir roll, stand param,
+            // dir jump, neutral air, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 106 shaft-wait6: stand param, opp jump,
+            // dir tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            103 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 225 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 44;
+                } else if t as i32 >= param + 75 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 48;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 75 {
+                    opp
+                } else if (t as i32) < param + 75 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            104 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 215 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 42;
+                } else if t as i32 >= param + 45 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 40;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 215 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 45 {
+                    dir_bit
+                } else if (t as i32) < param + 45 {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            105 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 175 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 44;
+                } else if t as i32 >= param + 55 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 48;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 55 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 55 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            106 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 205 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 44;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 46;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 40 && (t as i32) < param + 205 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v100 mechanism macros (dev-only):
+            // 107 gap-stand8: opp run-up, stand param,
+            // dir long jump, opp air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 108 button-stand7: dir run, stand param,
+            // opp jump, dir, repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 109 spring-stand7: dir roll, stand param,
+            // dir jump, neutral air, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 110 shaft-wait7: stand param, opp jump,
+            // dir tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            107 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 235 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 46;
+                } else if t as i32 >= param + 80 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 50;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 80 {
+                    opp
+                } else if (t as i32) < param + 80 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            108 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 225 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 44;
+                } else if t as i32 >= param + 50 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 42;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 225 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 50 {
+                    dir_bit
+                } else if (t as i32) < param + 50 {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            109 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 185 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 46;
+                } else if t as i32 >= param + 60 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 50;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 60 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 60 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            110 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 215 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 46;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 48;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 42 && (t as i32) < param + 215 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            // v101 mechanism macros (dev-only):
+            // 111 gap-stand9: opp run-up, stand param,
+            // dir long jump, opp air, repeat
+            // (MZ1 3253,716 nav14 gap384 band752,
+            // SBZ1 8175,907 ->8213,744).
+            // 112 button-stand8: dir run, stand param,
+            // opp jump, dir, repeat (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 113 spring-stand8: dir roll, stand param,
+            // dir jump, neutral air, repeat
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 114 shaft-wait8: stand param, opp jump,
+            // dir tap air, neutral, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            111 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 245 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 48;
+                } else if t as i32 >= param + 85 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 52;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 85 {
+                    opp
+                } else if (t as i32) < param + 85 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            112 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 235 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 46;
+                } else if t as i32 >= param + 55 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 44;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 235 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 55 {
+                    dir_bit
+                } else if (t as i32) < param + 55 {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            113 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 195 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 48;
+                } else if t as i32 >= param + 65 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 52;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 65 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 65 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            114 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 225 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 48;
+                } else if t as i32 >= param && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 50;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 44 && (t as i32) < param + 225 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+
+            // v102 mechanism macros (dev-only):
+            // 115 gap-ride10: opp run-up, stand param,
+            // dir walk (ride $2f), late jump, opp air
+            // (MZ1 3253,716 nav14 gap384 $2f3296/3520,744,
+            // SBZ1 8175,907 ->8213,744).
+            // 116 button-ride9: dir run, stand param,
+            // opp jump, dir walk, late jump (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 117 spring-ride9: dir roll, stand param,
+            // dir walk, late jump, neutral air
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 118 shaft-ride9: stand param, dir walk,
+            // opp jump, dir air, repeat jump
+            // (MZ3 ckpt833 shaft1195 pad986,1260).
+            115 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 330 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 50;
+                } else if t as i32 >= param + 170 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 54;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 70 {
+                    opp
+                } else if (t as i32) < param + 70 {
+                    0
+                } else if st.sonic.player.airborne {
+                    opp
+                } else {
+                    dir_bit
+                }
+            }
+            116 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 310 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 48;
+                } else if t as i32 >= param + 60 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 46;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 310 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 60 {
+                    dir_bit
+                } else if (t as i32) < param + 60 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            117 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 270 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 50;
+                } else if t as i32 >= param + 150 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 54;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 70 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 70 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            118 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 300 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 50;
+                } else if t as i32 >= param + 90 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 52;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 138 && (t as i32) < param + 300 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+
+            // v103 mechanism macros (dev-only, seg-scale
+            // params 0..32 so they actually enter p5 at
+            // seg 4..60; v102 k>=55 mostly never did):
+            // 119 gap-ride11: opp step, stand param,
+            // dir walk (ride $2f), jump param+22, dir
+            // air, repeat jump param+48 (MZ1 3253,716
+            // nav14 gap384 $2f3296/3520,744, SBZ1
+            // 8175,907 ->8213,744).
+            // 120 button-ride10: dir run, stand param,
+            // opp jump param+10, dir walk (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 121 spring-ride10: dir roll, stand param,
+            // dir walk, jump param+20, neutral air
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 122 shaft-ride10: stand param, dir walk,
+            // opp jump param+12, dir air, repeat jump
+            // param+44 (MZ3 ckpt833 shaft1195
+            // pad986,1260).
+            119 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 48 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 16;
+                } else if t as i32 >= param + 22 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 18;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 5 {
+                    opp
+                } else if (t as i32) < param + 5 {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+            120 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 42 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 16;
+                } else if t as i32 >= param + 10 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 14;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 42 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 8 {
+                    dir_bit
+                } else if (t as i32) < param + 8 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            121 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 46 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 16;
+                } else if t as i32 >= param + 20 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 18;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 10 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 10 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            122 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 44 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 16;
+                } else if t as i32 >= param + 12 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 28 && (t as i32) < param + 44 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else if st.sonic.player.airborne {
+                    dir_bit
+                } else {
+                    dir_bit
+                }
+            }
+
+            // v104 mechanism macros (dev-only, seg-scale
+            // params 1..38, timings offset +2 vs v103):
+            // 123 gap-ride12: opp step, stand param,
+            // dir walk (ride $2f), jump param+24, dir
+            // air, repeat jump param+52 (MZ1 3253,716
+            // nav14 gap384, SBZ1 8175,907 ->8213,744).
+            // 124 button-ride11: dir run, stand param,
+            // opp jump param+12, dir walk (LZ1
+            // ckpt3891 pad4341,595 deaths1).
+            // 125 spring-ride11: dir roll, stand param,
+            // dir walk, jump param+22, neutral air
+            // (LZ2 spring1517 nav45 ->1700,480).
+            // 126 shaft-ride11: stand param, dir walk,
+            // opp jump param+14, dir air, repeat jump
+            // param+48 (MZ3 ckpt833 shaft1195 nav94).
+            123 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 52 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 24 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 20;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 6 {
+                    opp
+                } else if (t as i32) < param + 6 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            124 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 46 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 12 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 46 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 9 {
+                    dir_bit
+                } else if (t as i32) < param + 9 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            125 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 50 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 22 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 20;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 11 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 11 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            126 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 48 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 14 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 18;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 31 && (t as i32) < param + 48 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+
+            // v105 mechanism macros (dev-only, seg-fit
+            // timings: v104 repeat jumps at param+48..52
+            // never fired in seg<=45 lanes; compressed so
+            // first+repeat jumps land inside seg 4..60):
+            // 127 gap-ride13: opp step, stand param,
+            // dir walk (ride $2f), jump param+10, dir
+            // air, repeat jump param+22 (MZ1 3253,716
+            // nav14 gap384, SBZ1 8175,907 ->8213,744).
+            // 128 button-ride12: dir run, stand param,
+            // opp jump param+8, dir walk, repeat
+            // param+20 (LZ1 ckpt3891 pad4341 deaths1).
+            // 129 spring-ride12: dir roll, stand param,
+            // dir walk, jump param+12, neutral air,
+            // repeat param+24 (LZ2 spring1517 nav45).
+            // 130 shaft-ride12: stand param, dir walk,
+            // opp jump param+7, dir air, repeat jump
+            // param+19 (MZ3 ckpt833 shaft1195 nav94).
+            127 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 22 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 10 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 20;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 3 {
+                    opp
+                } else if (t as i32) < param + 3 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            128 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 20 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 8 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 20 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 5 {
+                    dir_bit
+                } else if (t as i32) < param + 5 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            129 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 24 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 12 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 20;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 6 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 6 {
+                    0
+                } else if st.sonic.player.airborne {
+                    let _ = opp;
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            130 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 19 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 18;
+                } else if t as i32 >= param + 7 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 18;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) >= param + 13 && (t as i32) < param + 19 {
+                        dir_bit | B_B
+                    } else {
+                        opp | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+
+
+            // v106 mechanism macros (dev-only, lane-fit:
+            // chain lanes seg4/10/14/20, VOFF4 seg6/8/12/30;
+            // v105 repeat param+19..24 unreachable in most
+            // lanes, compressed to param+12..15):
+            // 131 gap-ride14: dir step, neutral ride param,
+            // jump param+4, repeat param+13 (MZ1 3253,716
+            // nav14 gap384, SBZ1 8175,907 ->8213,744).
+            // 132 button-ride13: neutral param, opp jump
+            // param+3, dir walk, repeat param+12 (LZ1
+            // ckpt3891 pad4341 deaths1).
+            // 133 spring-ride13: dir roll, neutral param,
+            // dir jump param+6, opp air, repeat param+15
+            // (LZ2 spring1517 nav45).
+            // 134 shaft-ride13: opp step, neutral param,
+            // dir jump param+5, neutral air, repeat
+            // param+14 (MZ3 ckpt833 shaft1195 nav94/108).
+            131 => {
+                if t as i32 >= param + 13 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 14;
+                } else if t as i32 >= param + 4 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    dir_bit | B_B
+                } else if (t as i32) < 2 {
+                    dir_bit
+                } else if (t as i32) < param + 2 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            132 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 12 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 14;
+                } else if t as i32 >= param + 3 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 12;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if jumped && (t as i32) < param + 12 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < param {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            133 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 15 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 14;
+                } else if t as i32 >= param + 6 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 16;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) < param + 15 {
+                        opp | B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 4 {
+                    dir_bit | B_D
+                } else if (t as i32) < param + 4 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+            134 => {
+                let opp = if dir_bit == B_R { B_L } else { B_R };
+                if t as i32 >= param + 14 && jump_hold == 0
+                    && !st.sonic.player.airborne && jumped
+                {
+                    jump_hold = 14;
+                } else if t as i32 >= param + 5 && jump_hold == 0
+                    && !st.sonic.player.airborne && !jumped
+                {
+                    jumped = true;
+                    jump_hold = 15;
+                }
+                if jump_hold > 0 {
+                    jump_hold -= 1;
+                    if (t as i32) < param + 14 {
+                        B_B
+                    } else {
+                        dir_bit | B_B
+                    }
+                } else if (t as i32) < 3 {
+                    opp
+                } else if (t as i32) < param + 3 {
+                    0
+                } else {
+                    dir_bit
+                }
+            }
+
             _ => 0,
         };
         if kind != 0 && kind != 1 && kind != 99 {
@@ -4573,6 +7683,20 @@ pub fn run_planner3(args: &Args, mut sonic: Sonic) {
         }
         let spd = (sonic.player.gsp.abs().min(4096) as f64) / 256.0;
         pr -= spd * 16.0;
+        // v70: SLZ girder ramps need carried speed; a
+        // fast grounded state on a slope / a launched
+        // airborne state is progress even when nav/euclid
+        // momentarily worsen, else ramp lineages are
+        // pruned at the layer wall.
+        if !sonic.player.airborne && sonic.player.gsp.abs() > 1024 {
+            pr -= (sonic.player.gsp.abs() - 1024) as f64 * 0.35;
+            if sonic.player.angle != 0 {
+                pr -= 350.0;
+            }
+        }
+        if sonic.player.airborne && sonic.player.yvel < -1024 {
+            pr -= (-sonic.player.yvel - 1024) as f64 * 0.25;
+        }
         if sonic.player.airborne && sonic.player.yvel > 1024 {
             pr += (sonic.player.yvel - 1024) as f64 / 6.0;
         }
@@ -5134,6 +8258,20 @@ pub fn run_planner4(args: &Args, mut sonic: Sonic) {
         }
         let spd = (sonic.player.gsp.abs().min(4096) as f64) / 256.0;
         pr -= spd * 16.0;
+        // v70: SLZ girder ramps need carried speed; a
+        // fast grounded state on a slope / a launched
+        // airborne state is progress even when nav/euclid
+        // momentarily worsen, else ramp lineages are
+        // pruned at the layer wall.
+        if !sonic.player.airborne && sonic.player.gsp.abs() > 1024 {
+            pr -= (sonic.player.gsp.abs() - 1024) as f64 * 0.35;
+            if sonic.player.angle != 0 {
+                pr -= 350.0;
+            }
+        }
+        if sonic.player.airborne && sonic.player.yvel < -1024 {
+            pr -= (-sonic.player.yvel - 1024) as f64 * 0.25;
+        }
         if sonic.player.airborne && sonic.player.yvel > 1024 {
             pr += (sonic.player.yvel - 1024) as f64 / 6.0;
         }
@@ -5609,13 +8747,32 @@ fn p5_macros(seg: u32) -> Vec<(u8, i32, u8)> {
     }
     // Wait-then-move / wait-then-jump: seesaw/platform
     // phase alignment without drifting off the gate.
-    for k in [3, 6, 10, 14, 20, 28] {
+    // v68: long waits for $0C door (60f half-period) and
+    // $58 circular ball (102-512f/rev) phase alignment;
+    // only reachable on long-seg lanes. v72: waits to
+    // 300f for the $5D fan cycle (on 180f / off 120f,
+    // first expiry off) at LZ2/LZ3/SLZ1 walls.
+    for k in [
+        3, 6, 10, 14, 20, 28, 36, 48, 60, 75, 90, 110, 130, 150, 180,
+        210, 240, 300,
+    ] {
         if k < s {
             v.push((16, k, B_R));
             v.push((16, k, B_L));
             v.push((17, k, B_R));
             v.push((17, k, B_L));
             v.push((17, k, 0));
+        }
+    }
+    // v75: enemy-phase waits (patrol stop59, Roller
+    // stop120, Bomb fuse143, BallHog 15f): wait-then-
+    // move/jump at phase-aligned offsets, long lanes.
+    for k in [15, 24, 32, 44, 59, 72, 96, 120, 143] {
+        if k < s {
+            v.push((16, k, B_R));
+            v.push((16, k, B_L));
+            v.push((17, k, B_R));
+            v.push((17, k, B_L));
         }
     }
     // replan-a ride macros (jump/move then neutral).
@@ -5641,8 +8798,526 @@ fn p5_macros(seg: u32) -> Vec<(u8, i32, u8)> {
             v.push((22, k, B_L));
         }
     }
+    // v70: roll/run-up then jump at varied offsets
+    // (SLZ ramp lip launch timing).
+    for k in [10, 20, 30] {
+        if k < s {
+            v.push((6, k, B_R));
+            v.push((6, k, B_L));
+            v.push((9, k, B_R));
+            v.push((9, k, B_L));
+        }
+    }
+    // v77: momentum gap macros (MZ3/SLZ1/LZ2/LZ3
+    // gates are run-up/slope/spindash jumps; short
+    // hops fell into wrong-branch chambers).
+    for k in [6, 12, 20, 30, 45] {
+        if k < s {
+            v.push((23, k, B_R));
+            v.push((23, k, B_L));
+            v.push((24, k, B_R));
+            v.push((24, k, B_L));
+            v.push((26, k, B_R));
+            v.push((26, k, B_L));
+        }
+    }
+    for k in [8, 16, 28] {
+        if k + 12 < s {
+            v.push((25, k, B_R));
+            v.push((25, k, B_L));
+        }
+    }
+    // v80: mechanism macros 27 push-then-stand /
+    // 28 drop-reverse / 29 wait-then-push at the
+    // exact-button/$52/stream walls (MZ1 $33->$32
+    // s$80, LZ1 $32 s03, LZ2 spring/drop, SBZ1
+    // $53/$6D, MZ3 $52/$46 shaft).
+    for k in [0, 6, 12, 20, 32, 48, 72] {
+        if k < s {
+            v.push((27, k, B_R));
+            v.push((27, k, B_L));
+            v.push((28, k, B_R));
+            v.push((28, k, B_L));
+            v.push((29, k, B_R));
+            v.push((29, k, B_L));
+        }
+    }
+    // v81: macros 30 push-jump-stand / 31 spring-
+    // steer-drop / 32 ride-wait-jump / 33 drop-under
+    // at MZ1 button/$30-west, LZ1 lamp pit, LZ2
+    // spring/$0C south, SBZ1 west-upper, MZ3 shaft.
+    for k in [0, 8, 16, 28, 44, 64, 96] {
+        if k < s {
+            v.push((30, k, B_R));
+            v.push((30, k, B_L));
+            v.push((31, k, B_R));
+            v.push((31, k, B_L));
+            v.push((32, k, B_R));
+            v.push((32, k, B_L));
+            v.push((33, k, B_R));
+            v.push((33, k, B_L));
+        }
+    }
+    // v82: macros 34 climb-step / 35 spoke-ride /
+    // 36 waypoint-ride / 37 spring-rebound at MZ1
+    // $31/$2f climb wall3957, LZ1 lamp/$57, LZ2
+    // spring1525/$0C south, SBZ1 west/upper/key,
+    // MZ3 shaft/east1406.
+    for k in [0, 6, 12, 20, 32, 48, 72, 110] {
+        if k < s {
+            v.push((34, k, B_R));
+            v.push((34, k, B_L));
+            v.push((35, k, B_R));
+            v.push((35, k, B_L));
+            v.push((36, k, B_R));
+            v.push((36, k, B_L));
+            v.push((37, k, B_R));
+            v.push((37, k, B_L));
+        }
+    }
+    // v83: macros 38 gate-wait-hop / 39 wall-steer-
+    // hop / 40 drop-catch / 41 ride-exit at MZ1
+    // $2f3936 climb, LZ1 $57/$61/button4336, LZ2
+    // spring1525/$0C1224, SBZ1 $53/key8080/upper
+    // 6752, MZ3 shaft1195/east1406.
+    for k in [0, 6, 14, 24, 40, 64, 96, 140] {
+        if k < s {
+            v.push((38, k, B_R));
+            v.push((38, k, B_L));
+            v.push((39, k, B_R));
+            v.push((39, k, B_L));
+            v.push((40, k, B_R));
+            v.push((40, k, B_L));
+            v.push((41, k, B_R));
+            v.push((41, k, B_L));
+        }
+    }
+    // v84: macros 42 double-hop climb / 43 bounce-
+    // steer / 44 roll-drop-catch / 45 stand-phase-
+    // exit at MZ1 $2f3936,920, LZ1 $57/$61/button,
+    // LZ2 spring1525/$0C1224, SBZ1 $53/key8080,
+    // MZ3 $52/$46 shaft.
+    for k in [0, 8, 18, 30, 48, 72, 110, 160] {
+        if k < s {
+            v.push((42, k, B_R));
+            v.push((42, k, B_L));
+            v.push((43, k, B_R));
+            v.push((43, k, B_L));
+            v.push((44, k, B_R));
+            v.push((44, k, B_L));
+            v.push((45, k, B_R));
+            v.push((45, k, B_L));
+        }
+    }
+    // v85: macros 46 momentum-gap / 47 spoke-ride-
+    // exit / 48 collapsing-run / 49 upper-floor-hop
+    // at MZ1 upper744, LZ1 $57 spoke, LZ2 spring
+    // gap1528, SBZ1 $53 collapsing/slope, MZ3
+    // upper1528 floor (wrong-branch ckpts dropped).
+    for k in [0, 10, 22, 38, 60, 90, 135, 200] {
+        if k < s {
+            v.push((46, k, B_R));
+            v.push((46, k, B_L));
+            v.push((47, k, B_R));
+            v.push((47, k, B_L));
+            v.push((48, k, B_R));
+            v.push((48, k, B_L));
+            v.push((49, k, B_R));
+            v.push((49, k, B_L));
+        }
+    }
+    // v86: macros 50 gap-roll-launch / 51 spoke-
+    // button / 52 west-spring-rebound / 53 plateau-
+    // climb at corrected nav: MZ1 upper3477,716
+    // gap384 band752 wall3957, LZ1 $57/$61/button
+    // 4336, LZ2 west spring1528 ($0C enclosed),
+    // SBZ1 ckpt7940,1320 wall8181 upper6752, MZ3
+    // ckpt833,1356 shaft1195 boss6168 capsule6656.
+    for k in [0, 12, 26, 44, 70, 105, 155, 230] {
+        if k < s {
+            v.push((50, k, B_R));
+            v.push((50, k, B_L));
+            v.push((51, k, B_R));
+            v.push((51, k, B_L));
+            v.push((52, k, B_R));
+            v.push((52, k, B_L));
+            v.push((53, k, B_R));
+            v.push((53, k, B_L));
+        }
+    }
+    // v87: macros 54 band-gap / 55 spoke-climb /
+    // 56 spring-under / 57 shaft-stand at MZ1
+    // elite3253,716 gap384, LZ1 trace3893,896,
+    // LZ2 spring1517, SBZ1 ckpt8148 wall8181
+    // trace1177, MZ3 ckpt833 shaft1195.
+    for k in [0, 14, 30, 50, 80, 120, 175, 260] {
+        if k < s {
+            v.push((54, k, B_R));
+            v.push((54, k, B_L));
+            v.push((55, k, B_R));
+            v.push((55, k, B_L));
+            v.push((56, k, B_R));
+            v.push((56, k, B_L));
+            v.push((57, k, B_R));
+            v.push((57, k, B_L));
+        }
+    }
+    // v88: macros 58 climb-ledge / 59 pit-cross /
+    // 60 spring-east / 61 shaft-east at MZ1
+    // elite3253 gap384, LZ1 ckpt3891 trace3892,881,
+    // LZ2 spring1517 nav45, SBZ1 reached8175,907
+    // seg202 ->8213,744/8800,840, MZ3 ckpt833
+    // shaft1195.
+    for k in [0, 16, 34, 56, 88, 132, 190, 280] {
+        if k < s {
+            v.push((58, k, B_R));
+            v.push((58, k, B_L));
+            v.push((59, k, B_R));
+            v.push((59, k, B_L));
+            v.push((60, k, B_R));
+            v.push((60, k, B_L));
+            v.push((61, k, B_R));
+            v.push((61, k, B_L));
+        }
+    }
+    // v89: macros 62 gap-ride / 63 lamp-climb /
+    // 64 spring-arc / 65 ledge-stand at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // trace3892,881, LZ2 spring1517 nav45, SBZ1
+    // ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,953, MZ3 ckpt833 shaft1195.
+    for k in [0, 18, 38, 62, 96, 145, 210, 310] {
+        if k < s {
+            v.push((62, k, B_R));
+            v.push((62, k, B_L));
+            v.push((63, k, B_R));
+            v.push((63, k, B_L));
+            v.push((64, k, B_R));
+            v.push((64, k, B_L));
+            v.push((65, k, B_R));
+            v.push((65, k, B_L));
+        }
+    }
+    // v90: macros 66 band-stand / 67 spoke-drop /
+    // 68 spring-late / 69 shaft-ledge at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // trace3892,881, LZ2 spring1517 nav45, SBZ1
+    // ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,953, MZ3 ckpt833 shaft1195.
+    for k in [0, 20, 42, 68, 105, 160, 230, 340] {
+        if k < s {
+            v.push((66, k, B_R));
+            v.push((66, k, B_L));
+            v.push((67, k, B_R));
+            v.push((67, k, B_L));
+            v.push((68, k, B_R));
+            v.push((68, k, B_L));
+            v.push((69, k, B_R));
+            v.push((69, k, B_L));
+        }
+    }
+    // v91: macros 70 ride-stand / 71 button-drop /
+    // 72 spring-early / 73 shaft-hop at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 22, 45, 72, 112, 170, 245, 360] {
+        if k < s {
+            v.push((70, k, B_R));
+            v.push((70, k, B_L));
+            v.push((71, k, B_R));
+            v.push((71, k, B_L));
+            v.push((72, k, B_R));
+            v.push((72, k, B_L));
+            v.push((73, k, B_R));
+            v.push((73, k, B_L));
+        }
+    }
+    // v92: macros 74 gap-wait / 75 pit-stand /
+    // 76 spring-roll / 77 ledge-hop at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 24, 48, 78, 120, 182, 262, 385] {
+        if k < s {
+            v.push((74, k, B_R));
+            v.push((74, k, B_L));
+            v.push((75, k, B_R));
+            v.push((75, k, B_L));
+            v.push((76, k, B_R));
+            v.push((76, k, B_L));
+            v.push((77, k, B_R));
+            v.push((77, k, B_L));
+        }
+    }
+    // v93: macros 78 band-wait / 79 lamp-stand /
+    // 80 spring-hop / 81 shaft-stand2 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 26, 52, 85, 130, 198, 285, 420] {
+        if k < s {
+            v.push((78, k, B_R));
+            v.push((78, k, B_L));
+            v.push((79, k, B_R));
+            v.push((79, k, B_L));
+            v.push((80, k, B_R));
+            v.push((80, k, B_L));
+            v.push((81, k, B_R));
+            v.push((81, k, B_L));
+        }
+    }
+    // v94: macros 82 gap-stand2 / 83 button-stand /
+    // 84 spring-stand / 85 shaft-wait at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 28, 56, 92, 140, 212, 305, 450] {
+        if k < s {
+            v.push((82, k, B_R));
+            v.push((82, k, B_L));
+            v.push((83, k, B_R));
+            v.push((83, k, B_L));
+            v.push((84, k, B_R));
+            v.push((84, k, B_L));
+            v.push((85, k, B_R));
+            v.push((85, k, B_L));
+        }
+    }
+    // v95: macros 86 gap-stand3 / 87 button-stand2 /
+    // 88 spring-stand2 / 89 shaft-wait2 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 30, 60, 98, 150, 225, 320, 475] {
+        if k < s {
+            v.push((86, k, B_R));
+            v.push((86, k, B_L));
+            v.push((87, k, B_R));
+            v.push((87, k, B_L));
+            v.push((88, k, B_R));
+            v.push((88, k, B_L));
+            v.push((89, k, B_R));
+            v.push((89, k, B_L));
+        }
+    }
+    // v96: macros 90 gap-stand4 / 91 button-stand3 /
+    // 92 spring-stand3 / 93 shaft-wait3 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 32, 64, 104, 160, 240, 340, 500] {
+        if k < s {
+            v.push((90, k, B_R));
+            v.push((90, k, B_L));
+            v.push((91, k, B_R));
+            v.push((91, k, B_L));
+            v.push((92, k, B_R));
+            v.push((92, k, B_L));
+            v.push((93, k, B_R));
+            v.push((93, k, B_L));
+        }
+    }
+    // v97: macros 94 gap-stand5 / 95 button-stand4 /
+    // 96 spring-stand4 / 97 shaft-wait4 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 34, 68, 110, 170, 255, 360, 525] {
+        if k < s {
+            v.push((94, k, B_R));
+            v.push((94, k, B_L));
+            v.push((95, k, B_R));
+            v.push((95, k, B_L));
+            v.push((96, k, B_R));
+            v.push((96, k, B_L));
+            v.push((97, k, B_R));
+            v.push((97, k, B_L));
+        }
+    }
+
+    // v98: macros 98 gap-stand6 / 100 button-stand5 /
+    // 101 spring-stand5 / 102 shaft-wait5 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 36, 72, 116, 180, 270, 380, 550] {
+        if k < s {
+            v.push((98, k, B_R));
+            v.push((98, k, B_L));
+            v.push((100, k, B_R));
+            v.push((100, k, B_L));
+            v.push((101, k, B_R));
+            v.push((101, k, B_L));
+            v.push((102, k, B_R));
+            v.push((102, k, B_L));
+        }
+    }
+    // v99: macros 103 gap-stand7 / 104 button-stand6 /
+    // 105 spring-stand6 / 106 shaft-wait6 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 38, 76, 122, 190, 285, 400, 575] {
+        if k < s {
+            v.push((103, k, B_R));
+            v.push((103, k, B_L));
+            v.push((104, k, B_R));
+            v.push((104, k, B_L));
+            v.push((105, k, B_R));
+            v.push((105, k, B_L));
+            v.push((106, k, B_R));
+            v.push((106, k, B_L));
+        }
+    }
+    // v100: macros 107 gap-stand8 / 108 button-stand7 /
+    // 109 spring-stand7 / 110 shaft-wait7 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 40, 80, 128, 200, 300, 420, 600] {
+        if k < s {
+            v.push((107, k, B_R));
+            v.push((107, k, B_L));
+            v.push((108, k, B_R));
+            v.push((108, k, B_L));
+            v.push((109, k, B_R));
+            v.push((109, k, B_L));
+            v.push((110, k, B_R));
+            v.push((110, k, B_L));
+        }
+    }
+
+    // v101: macros 111 gap-stand9 / 112 button-stand8 /
+    // 113 spring-stand8 / 114 shaft-wait8 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 42, 84, 134, 210, 315, 440, 630] {
+        if k < s {
+            v.push((111, k, B_R));
+            v.push((111, k, B_L));
+            v.push((112, k, B_R));
+            v.push((112, k, B_L));
+            v.push((113, k, B_R));
+            v.push((113, k, B_L));
+            v.push((114, k, B_R));
+            v.push((114, k, B_L));
+        }
+    }
+
+    // v102: macros 115 gap-ride10 / 116 button-ride9 /
+    // 117 spring-ride9 / 118 shaft-ride9 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    for k in [0, 55, 110, 175, 270, 400, 560, 800] {
+        if k < s {
+            v.push((115, k, B_R));
+            v.push((115, k, B_L));
+            v.push((116, k, B_R));
+            v.push((116, k, B_L));
+            v.push((117, k, B_R));
+            v.push((117, k, B_L));
+            v.push((118, k, B_R));
+            v.push((118, k, B_L));
+        }
+    }
+    // v103: macros 119 gap-ride11 / 120 button-ride10 /
+    // 121 spring-ride10 / 122 shaft-ride10 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195.
+    // Seg-scale params (seg 4..60 in chain103).
+    for k in [0, 2, 4, 7, 11, 16, 23, 32] {
+        if k < s {
+            v.push((119, k, B_R));
+            v.push((119, k, B_L));
+            v.push((120, k, B_R));
+            v.push((120, k, B_L));
+            v.push((121, k, B_R));
+            v.push((121, k, B_L));
+            v.push((122, k, B_R));
+            v.push((122, k, B_L));
+        }
+    }
+
+    // v104: macros 123 gap-ride12 / 124 button-ride11 /
+    // 125 spring-ride11 / 126 shaft-ride11 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195 nav94.
+    // Seg-scale params (seg 4..60 in chain104).
+    for k in [1, 3, 5, 8, 12, 18, 26, 38] {
+        if k < s {
+            v.push((123, k, B_R));
+            v.push((123, k, B_L));
+            v.push((124, k, B_R));
+            v.push((124, k, B_L));
+            v.push((125, k, B_R));
+            v.push((125, k, B_L));
+            v.push((126, k, B_R));
+            v.push((126, k, B_L));
+        }
+    }
+    // v105: macros 127 gap-ride13 / 128 button-ride12 /
+    // 129 spring-ride12 / 130 shaft-ride12 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195 nav94.
+    // Seg-fit params (seg 4..60 in chain105).
+    for k in [0, 1, 3, 6, 10, 15, 22, 32] {
+        if k < s {
+            v.push((127, k, B_R));
+            v.push((127, k, B_L));
+            v.push((128, k, B_R));
+            v.push((128, k, B_L));
+            v.push((129, k, B_R));
+            v.push((129, k, B_L));
+            v.push((130, k, B_R));
+            v.push((130, k, B_L));
+        }
+    }
+
+
+    // v106: macros 131 gap-ride14 / 132 button-ride13 /
+    // 133 spring-ride13 / 134 shaft-ride13 at MZ1
+    // 3253,716 nav14 gap384, LZ1 ckpt3891
+    // pad4341,595 deaths1, LZ2 spring1517 nav45,
+    // SBZ1 ckpt8175,907 seg202 ->8213,744/8800,840
+    // final8181,950, MZ3 ckpt833 shaft1195 nav94/108.
+    // Lane-fit params (seg4..30 with VOFF4 lanes).
+    for k in [0, 1, 2, 4, 7, 11, 16] {
+        if k < s {
+            v.push((131, k, B_R));
+            v.push((131, k, B_L));
+            v.push((132, k, B_R));
+            v.push((132, k, B_L));
+            v.push((133, k, B_R));
+            v.push((133, k, B_L));
+            v.push((134, k, B_R));
+            v.push((134, k, B_L));
+        }
+    }
+
     v
 }
+
 
 struct P5Elite {
     node: usize,
@@ -5853,6 +9528,21 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
             root_boss_min
         );
     }
+    if !args.nav_probe.is_empty() {
+        // v69 dev audit: nav distance of candidate route
+        // points to the segment goal (heuristic only).
+        for part in args.nav_probe.split(';') {
+            let mut it = part.split(',');
+            if let (Some(x), Some(y)) = (it.next(), it.next()) {
+                if let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) {
+                    println!("navprobe {},{} dist {:?} player ({},{}) goal {:?}",
+                        x, y, navs[navs.len() - 1].dist_at(x, y),
+                        sonic.player.x_px(), sonic.player.y_px(), nav_goal);
+                }
+            }
+        }
+        return;
+    }
     if args.nav_path {
         let path = navs[navs.len() - 1].path_from(sonic.player.x_px(), sonic.player.y_px());
         println!("navpath: {} points goal {:?} player ({},{})", path.len(), nav_goal, sonic.player.x_px(), sonic.player.y_px());
@@ -5942,7 +9632,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
     let mut frontier: Vec<(f64, usize)> = vec![(0.0, 0)];
     let mut cell_visits: std::collections::HashMap<(i32, i32), u32> =
         std::collections::HashMap::new();
-    let mut visited: std::collections::HashMap<(i32, i32, u8, u8, i32, i32, u8, u8), u32> =
+    let mut visited: std::collections::HashMap<(i32, i32, u8, u8, i32, i32, u8, u32), u32> =
         std::collections::HashMap::new();
     let mut expansions: u64 = 0;
     let mut generated: u64 = 0;
@@ -6040,7 +9730,14 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
         // states actually nearer the waypoint win.
         let euclid = (((target.0 - px) as f64).powi(2)
             + ((target.1 - py) as f64).powi(2)).sqrt();
-        pr += euclid * 1.5;
+        // v76: when nav reaches the target, euclid at
+        // full weight trapped the frontier on the wrong
+        // side of walls (MZ2 upper 1140,1217 euclid274
+        // nav62 beat west-under 716,1327 euclid~500
+        // nav35; SLZ1 wall3804,977 nav136). Nav is the
+        // route; euclid only breaks ties / covers leaks.
+        let nav_ok = navs[wi].dist_at(px, py).is_some();
+        pr += euclid * if nav_ok { 0.35 } else { 1.5 };
         pr -= wp_idx as f64 * 1200.0;
         pr -= px as f64 * 0.08;
         if py < 0 {
@@ -6101,6 +9798,31 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
         // like a dead end to nav (gradient only 24 cells
         // through the tube) and were pruned at x1939,
         // 1px short of the s0 trigger.
+        // v68: $0C flapping door (period subtype*60, solid
+        // frame0 west only) and $58 spiked ball (osc/circular
+        // hurt) are timing gates: waiting for the open/safe
+        // phase looks like stagnation, so reward grounded
+        // staging near them (outside the $58 hurt box) or
+        // the wait lineage is pruned before the phase turns.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive && (o.id == 0x0c || o.id == 0x58) {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 192 && !sonic.player.airborne {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if o.id == 0x0c {
+                            pr -= 800.0 * prox + 150.0;
+                            if o.frame != 0 {
+                                pr -= 400.0 * prox; // open phase
+                            }
+                        } else if dx > 40 {
+                            pr -= 450.0 * prox + 80.0;
+                        }
+                    }
+                }
+            }
+        }
         for idx in 0..128 {
             if let Some(o) = sonic.objects.get(idx) {
                 if o.alive && o.id == 0x72 && sonic.teleport.is_none() {
@@ -6128,6 +9850,904 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                         pr -= 350.0 * prox;
                         if sonic.player.on_object && dx < 80 && dy < 96 {
                             pr -= 700.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v69: SBZ3 $61 steps + $57 spoke / $52 block, SLZ3 $5B staircase, $59
+        // elevator, $53 collapsing floor, $5E seesaw and
+        // $5D fan are the route mechanisms at the two
+        // remaining walls. Generic proximity (350) was
+        // swamped by nav/euclid terms, so lineages that
+        // climbed onto a step / waited for the staircase
+        // or elevator / rode fan wind looked like
+        // regression and were pruned. Reward standing on,
+        // landing above, or staging near them.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive
+                    && matches!(o.id, 0x61 | 0x5b | 0x53 | 0x59 | 0x5e | 0x5d | 0x57 | 0x52 | 0x18 | 0x63 | 0x5f) // v73 conveyor/falling-plat/SLZ-plat
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        pr -= 650.0 * prox + 100.0;
+                        if sonic.player.on_object && dx < 96 && dy < 128 {
+                            pr -= 900.0;
+                        } else if sonic.player.airborne
+                            && py < o.y_px() && dx < 96 && dy < 192
+                        {
+                            pr -= 450.0 * prox; // landing above
+                        } else if !sonic.player.airborne && dy < 96 {
+                            pr -= 350.0 * prox; // grounded staging
+                        }
+                    }
+                }
+            }
+        }
+        // v75: patrol enemies exact (v73 Motobug, v74
+        // Yadrin/Roller/Bomb/Batbrain/BallHog): phase
+        // variants (walk/stop59, roll trigger/stop120,
+        // fuse143, hang/swoop, ball15f) look like
+        // stagnation or regression while waiting/bouncing,
+        // and lineages were pruned at MZ/SLZ/LZ walls.
+        // Reward airborne bounce approach above an enemy,
+        // grounded staging outside the hurt box (wait for
+        // phase), and rolling toward it; penalise grounded
+        // non-rolling contact-range states (hurt imminent).
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive
+                    && matches!(o.id, 0x40 | 0x50 | 0x43 | 0x5f | 0x55 | 0x1e | 0x20 | 0x60 | 0x78 | 0x41 | 0x42 | 0x44 | 0x14 | 0x1f | 0x22 | 0x2b | 0x2c | 0x2d)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 192 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 550.0 * prox + 80.0; // bounce approach
+                        } else if sonic.player.rolling && dy < 64 {
+                            pr -= 450.0 * prox + 60.0; // roll kill
+                        } else if !sonic.player.airborne && (40..192).contains(&dx) && dy < 96 {
+                            pr -= 380.0 * prox + 60.0; // phase staging
+                        } else if !sonic.player.airborne && dx < 32 && dy < 40
+                            && sonic.player.invincible_timer == 0 && !sonic.player.shield
+                        {
+                            pr += 350.0; // hurt imminent, no cover
+                        }
+                    }
+                }
+            }
+        }
+        // v72: $5D fan timing gate (exact sign/band in
+        // v71): waiting out the off phase or staging
+        // in the wind band looks like regression, and
+        // the push is position-only (no velocity), so
+        // grounded/airborne lineages in the band were
+        // pruned at LZ2/LZ3/SLZ1. Reward staging near
+        // a fan, extra when off (wait lineage) or in
+        // the facing band while on (ride lineage).
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive && o.id == 0x5d {
+                    let dx = px - o.x_px();
+                    let dy = py - o.y_px();
+                    if dx.abs() < 256 && dy.abs() < 192 {
+                        let prox = 1.0 - (dx.abs() as f64) / 256.0;
+                        pr -= 650.0 * prox + 100.0;
+                        let d = if o.render_flip_x { dx } else { -dx };
+                        if o.extra[0] != 0 {
+                            if !sonic.player.airborne {
+                                pr -= 500.0 * prox; // wait out off phase
+                            }
+                        } else if (-80..160).contains(&d)
+                            && (-96..16).contains(&dy)
+                        {
+                            pr -= 700.0 * prox; // in wind band
+                        }
+                    }
+                }
+            }
+        }
+        // v76: MZ gate mechanisms. $32 button press /
+        // $30 button platform lowered (extra[4] 144->0)
+        // / $31 block sunk are progress that looks like
+        // westward regression (MZ2 gate1621,845 button
+        // 1551,856 platform1600,920; MZ3 lift1392,1052).
+        // $41 horizontal spring approach (LZ2 spring
+        // 1528,496 wall1517,506) and $60 orbit / $5a
+        // moving block staging (SLZ1 wall3829,716,
+        // SLZ3 seesaw1216,496) likewise.
+        if sonic.objects.buttons_mask() != 0 {
+            pr -= 900.0;
+        }
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if o.alive
+                    && matches!(o.id, 0x32 | 0x30 | 0x31 | 0x41 | 0x60 | 0x5a | 0x62)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        pr -= 650.0 * prox + 100.0;
+                        if sonic.player.on_object && dx < 96 && dy < 128 {
+                            pr -= 900.0;
+                        } else if !sonic.player.airborne && dy < 96 {
+                            pr -= 400.0 * prox;
+                        }
+                        if o.id == 0x30 && o.extra[4] < 144 {
+                            pr -= 800.0;
+                        }
+                        if o.id == 0x41 && sonic.player.airborne
+                            && dx < 96 && dy < 96
+                        {
+                            pr -= 500.0 * prox;
+                        }
+                    }
+                }
+            }
+        }
+        // v80: exact-button/$52/stream staging.
+        // $33 pushed onto a >=$80 $32 (MZ1 button
+        // 2768,1016 s$80 -> $31@2656,892 raised) and
+        // $52 standing/trigger (MZ3 shaft1296,1464
+        // s01, SBZ1 $52 s$39) look like westward
+        // regression; reward $33-$32 alignment,
+        // player on the push side, $31 raised
+        // (offset xvel below travel), $52/$61/$56
+        // standing or landing-above, $53/$6D SBZ
+        // staging. Buttons mask already rewarded.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                let dx = (o.x_px() - px).abs();
+                let dy = (o.y_px() - py).abs();
+                if o.id == 0x33 && dx < 320 && dy < 256 {
+                    // alignment to nearest button
+                    let mut best = 9999i32;
+                    for j in 0..128 {
+                        if let Some(b) = sonic.objects.get(j) {
+                            if b.alive && b.id == 0x32 {
+                                let d = (b.x_px() - o.x_px()).abs()
+                                    + (b.y_px() - o.y_px()).abs();
+                                if d < best { best = d; }
+                            }
+                        }
+                    }
+                    if best < 320 {
+                        pr -= 900.0 * (1.0 - best as f64 / 320.0) + 120.0;
+                        if best <= 24 { pr -= 900.0; } // block on button
+                    }
+                    if !sonic.player.airborne && dy < 64 && dx < 64 {
+                        pr -= 500.0; // push side contact
+                    }
+                    if o.standing { pr -= 700.0; }
+                }
+                if matches!(o.id, 0x52 | 0x61 | 0x56 | 0x53 | 0x6d | 0x64)
+                    && dx < 256 && dy < 256
+                {
+                    let prox = 1.0 - (dx as f64) / 256.0;
+                    pr -= 700.0 * prox + 100.0;
+                    if o.standing || (sonic.player.on_object && dx < 96 && dy < 128) {
+                        pr -= 1000.0;
+                    } else if sonic.player.airborne && py < o.y_px() && dx < 96 {
+                        pr -= 500.0 * prox; // landing above
+                    } else if !sonic.player.airborne && dy < 96 {
+                        pr -= 400.0 * prox; // grounded staging
+                    }
+                }
+                if o.id == 0x31 && dx < 320 && dy < 320 {
+                    // raised = offset below travel
+                    if o.xvel < (o.extra[4] as i32) << 8 {
+                        pr -= 700.0;
+                    }
+                    if o.standing { pr -= 800.0; }
+                }
+                if o.id == 0x32 && o.standing {
+                    pr -= 1000.0; // standing on button
+                }
+            }
+        }
+        // v81: west/south mechanism staging that nav
+        // penalises (MZ1 button2768/$31 via $30 west
+        // nav240 vs ckpt211, LZ2 $0C1224 south nav301
+        // vs spring250, SBZ1 upper6752 nav137 vs wall
+        // 118, LZ1 lamp3896 pit, MZ3 $46 shaft step).
+        // Reward $41 spring approach/launch, $0C open
+        // phase, $30/$64/$65/$6F/$71 standing or
+        // landing, $46 step standing, grounded west
+        // of a $32/$33 pair (push side).
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                let dx = (o.x_px() - px).abs();
+                let dy = (o.y_px() - py).abs();
+                if o.id == 0x41 && dx < 224 && dy < 160 {
+                    let prox = 1.0 - (dx as f64) / 224.0;
+                    pr -= 800.0 * prox + 120.0;
+                    if sonic.player.airborne && dx < 128 {
+                        pr -= 600.0 * prox; // launched / steer
+                    } else if !sonic.player.airborne && dy < 64 {
+                        pr -= 500.0 * prox; // spring approach
+                    }
+                }
+                if o.id == 0x0c && dx < 256 && dy < 192 {
+                    let prox = 1.0 - (dx as f64) / 256.0;
+                    pr -= 900.0 * prox + 150.0;
+                    if o.frame != 0 { pr -= 700.0 * prox; }
+                    if !sonic.player.airborne && dy < 96 {
+                        pr -= 400.0 * prox;
+                    }
+                }
+                if matches!(o.id, 0x30 | 0x64 | 0x65 | 0x6f | 0x71 | 0x46)
+                    && dx < 256 && dy < 256
+                {
+                    let prox = 1.0 - (dx as f64) / 256.0;
+                    pr -= 650.0 * prox + 80.0;
+                    if o.standing || (sonic.player.on_object && dx < 96 && dy < 128) {
+                        pr -= 1000.0;
+                    } else if sonic.player.airborne && py < o.y_px() && dx < 96 {
+                        pr -= 500.0 * prox;
+                    }
+                }
+                if o.id == 0x33 && !sonic.player.airborne
+                    && px < o.x_px() && dx < 96 && dy < 64
+                {
+                    pr -= 700.0; // west push side ($33->$32)
+                }
+            }
+        }
+        // v82: climb/spoke/waypoint staging. $2f
+        // platform above MZ1 wall3957,852 (3936,920
+        // s20) / upper chain2848,744, $57 spoke +
+        // $63 conveyor LZ1/LZ2, $70/$6e/$6a SBZ1
+        // upper6752/key8080 route, $51 MZ3 shaft
+        // blocks, $16 LZ cork: standing/landing on
+        // them looks like nav regression (west/up)
+        // and lineages were pruned at the walls.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x2f | 0x57 | 0x63 | 0x70 | 0x6e | 0x6a | 0x51 | 0x16)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        pr -= 700.0 * prox + 90.0;
+                        if o.standing
+                            || (sonic.player.on_object && dx < 96 && dy < 128)
+                        {
+                            pr -= 1100.0;
+                        } else if sonic.player.airborne
+                            && py < o.y_px() && dx < 112
+                        {
+                            pr -= 550.0 * prox; // landing above
+                        } else if !sonic.player.airborne && dy < 96 {
+                            pr -= 400.0 * prox; // grounded staging
+                        }
+                    }
+                }
+            }
+        }
+        // v83: gate approach staging. $62 harpoon
+        // (LZ1/LZ2), $54 fireball (MZ1/MZ3 climb),
+        // $1e key (SBZ1 8080,780), $79 lamp (LZ1
+        // 3896 pit), $36 spikes: waiting/bouncing
+        // near them looks like stagnation and gate
+        // lineages were pruned at the walls.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x62 | 0x54 | 0x1e | 0x79 | 0x36)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 550.0 * prox + 80.0; // bounce/landing above
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 450.0 * prox + 60.0; // grounded staging
+                        } else if o.standing {
+                            pr -= 800.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v84: bounce/phase staging. $26 monitor
+        // (MZ1 3952,861 bounce above wall3957),
+        // $22/$13 MZ lava/fireball gates, $78
+        // caterkiller / $55 batbrain bounce timing
+        // on MZ1/MZ3/SBZ1 climbs: landing above or
+        // staging outside hurt box was pruned as
+        // stagnation at the five walls.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x26 | 0x22 | 0x13 | 0x78 | 0x55)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 600.0 * prox + 80.0; // bounce/landing above
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 450.0 * prox + 60.0; // grounded staging
+                        } else if o.standing {
+                            pr -= 800.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v85: upper-route staging. $15 swinging /
+        // $18 platform / $5a circling / $60 orbinaut
+        // gates on MZ1 upper744, LZ1 spoke exit,
+        // SBZ1 slope, MZ3 upper1528: staging/riding
+        // was pruned at the five walls.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x15 | 0x18 | 0x5a | 0x60)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 600.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 450.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 800.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v86: corrected-nav staging. $65/$64 LZ
+        // bubble/door, $6d SBZ1 saw, $4c MZ3 block:
+        // staging/riding at MZ1 band752, LZ1 button,
+        // LZ2 west spring, SBZ1 wall8181, MZ3 shaft
+        // was pruned as nav regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x65 | 0x64 | 0x6d | 0x4c)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 600.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 450.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 800.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v87: wall-climb staging. $2a/$69/$6b/$6c
+        // SBZ1 wall8181 climb (8176,780 nav39 vs
+        // 8181,1177 nav130), MZ1 band752, LZ1/LZ2
+        // spoke/spring, MZ3 shaft: staging/landing
+        // was pruned as nav regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x2a | 0x69 | 0x6b | 0x6c)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v88: ledge/pit staging. $2c/$2d LZ
+        // gates, $51 MZ3 blocks, $6e SBZ1 sparks:
+        // staging/landing at MZ1 gap384, LZ1 lamp
+        // pit, LZ2 spring1517, SBZ1 ledge8213,744,
+        // MZ3 shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x2c | 0x2d | 0x51 | 0x6e)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v89: gap/lamp staging. $63 LZ falls,
+        // $25 rings, $7d signpost, $3e capsule:
+        // staging/landing at MZ1 gap384, LZ1 lamp
+        // pit, LZ2 spring1517, SBZ1 ledge8213,744,
+        // MZ3 shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x63 | 0x25 | 0x7d | 0x3e)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v90: band/shaft staging. $0d signpost,
+        // $4b giant ring, $13 MZ bats, $22 MZ
+        // buzz: staging/landing at MZ1 gap384,
+        // LZ1 lamp pit, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was
+        // pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x0d | 0x4b | 0x13 | 0x22)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v91: ride/button staging. $54 MZ fire,
+        // $1e SBZ, $60 LZ, $4c MZ3: staging/
+        // landing at MZ1 gap384, LZ1 button4336,
+        // LZ2 spring1517, SBZ1 ledge8213,744,
+        // MZ3 shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x54 | 0x1e | 0x60 | 0x4c)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v92: gap/pit staging. $47/$58/$66/$67:
+        // staging/landing at MZ1 gap384, LZ1
+        // button4336, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was
+        // pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x47 | 0x58 | 0x66 | 0x67)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v93: band/lamp staging. $68/$41/$79/$73:
+        // staging/landing at MZ1 gap384, LZ1
+        // button4336, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was
+        // pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x68 | 0x41 | 0x79 | 0x73)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v94: gap/button staging. $71/$30/$31/$53:
+        // staging/landing at MZ1 gap384, LZ1
+        // button4336, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was
+        // pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x71 | 0x30 | 0x31 | 0x53)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v95: core mechanism staging. $32/$33/$52/$61:
+        // button/block/oscillator/girder staging or
+        // landing at MZ1 gap384, LZ1 button4336,
+        // LZ2 spring1517, SBZ1 ledge8213,744,
+        // MZ3 shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x32 | 0x33 | 0x52 | 0x61)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v96: travel/spoke/spring/shaft staging.
+        // $2f/$57/$41/$46: travel-platform, spoke,
+        // spring and shaft-step staging or landing
+        // at MZ1 gap384, LZ1 button4336, LZ2
+        // spring1517, SBZ1 ledge8213,744, MZ3
+        // shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x2f | 0x57 | 0x41 | 0x46)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v97: girder/spring/collapsing/oscillator
+        // staging. $61/$41/$53/$52: girder, spring,
+        // collapsing-platform and oscillator staging
+        // or landing at MZ1 gap384, LZ1 button4336,
+        // LZ2 spring1517, SBZ1 ledge8213,744, MZ3
+        // shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x61 | 0x41 | 0x53 | 0x52)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v98: spoke/button/oscillator/girder
+        // staging. $57/$33/$52/$61: spoke, button,
+        // oscillator and girder staging or landing
+        // at MZ1 gap384, LZ1 button4336, LZ2
+        // spring1517, SBZ1 ledge8213,744, MZ3
+        // shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x57 | 0x33 | 0x52 | 0x61)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v99: spring/oscillator/girder/spoke
+        // staging. $41/$52/$61/$57: spring,
+        // oscillator, girder and spoke staging or
+        // landing at MZ1 gap384, LZ1 button4336,
+        // LZ2 spring1517, SBZ1 ledge8213,744, MZ3
+        // shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x41 | 0x52 | 0x61 | 0x57)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v100: button/girder/spoke/spring
+        // staging. $33/$61/$57/$41: button, girder,
+        // spoke and spring staging or landing
+        // at MZ1 gap384, LZ1 button4336, LZ2
+        // spring1517, SBZ1 ledge8213,744, MZ3
+        // shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x33 | 0x61 | 0x57 | 0x41)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v101: travel/shaft/collapsing/button
+        // staging. $2f/$46/$53/$32: travel-platform,
+        // shaft-step, collapsing-platform and button
+        // staging or landing at MZ1 gap384, LZ1
+        // button4336, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was pruned
+        // as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x2f | 0x46 | 0x53 | 0x32)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 256 && dy < 256 {
+                        let prox = 1.0 - (dx as f64) / 256.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 112 {
+                            pr -= 650.0 * prox + 80.0;
+                        } else if !sonic.player.airborne && (40..224).contains(&dx) && dy < 128 {
+                            pr -= 500.0 * prox + 60.0;
+                        } else if o.standing {
+                            pr -= 900.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v102: spoke/button/shaft/collapsing
+        // staging. $57/$33/$46/$53: spoke, button,
+        // shaft-step and collapsing-platform
+        // staging or landing at MZ1 gap384, LZ1
+        // button4336, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was pruned
+        // as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x57 | 0x33 | 0x46 | 0x53)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 272 && dy < 272 {
+                        let prox = 1.0 - (dx as f64) / 272.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 120 {
+                            pr -= 675.0 * prox + 85.0;
+                        } else if !sonic.player.airborne && (40..240).contains(&dx) && dy < 136 {
+                            pr -= 525.0 * prox + 65.0;
+                        } else if o.standing {
+                            pr -= 925.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v103: button/spring/platform/girder
+        // staging. $32/$41/$2f/$61: button, spring,
+        // travel-platform and girder staging or
+        // landing at MZ1 gap384, LZ1 button4336,
+        // LZ2 spring1517, SBZ1 ledge8213,744, MZ3
+        // shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x32 | 0x41 | 0x2f | 0x61)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 288 && dy < 288 {
+                        let prox = 1.0 - (dx as f64) / 288.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 128 {
+                            pr -= 700.0 * prox + 90.0;
+                        } else if !sonic.player.airborne && (40..256).contains(&dx) && dy < 144 {
+                            pr -= 550.0 * prox + 70.0;
+                        } else if o.standing {
+                            pr -= 950.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // v104: collapsing/oscillator/spoke/button
+        // staging. $46/$53/$57/$33: collapsing-platform,
+        // oscillator, spoke and button staging or
+        // landing at MZ1 gap384, LZ1 button4336,
+        // LZ2 spring1517, SBZ1 ledge8213,744, MZ3
+        // shaft1195 was pruned as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x46 | 0x53 | 0x57 | 0x33)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 296 && dy < 296 {
+                        let prox = 1.0 - (dx as f64) / 296.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 132 {
+                            pr -= 720.0 * prox + 95.0;
+                        } else if !sonic.player.airborne && (42..262).contains(&dx) && dy < 148 {
+                            pr -= 560.0 * prox + 75.0;
+                        } else if o.standing {
+                            pr -= 970.0;
+                        }
+                    }
+                }
+            }
+        }
+        // v105: oscillator/platform/button/collapsing
+        // staging. $52/$2f/$32/$53: oscillator,
+        // travel-platform, button and collapsing-
+        // platform staging or landing at MZ1 gap384,
+        // LZ1 button4336, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was pruned
+        // as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x52 | 0x2f | 0x32 | 0x53)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 304 && dy < 304 {
+                        let prox = 1.0 - (dx as f64) / 304.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 136 {
+                            pr -= 740.0 * prox + 100.0;
+                        } else if !sonic.player.airborne && (44..270).contains(&dx) && dy < 152 {
+                            pr -= 580.0 * prox + 80.0;
+                        } else if o.standing {
+                            pr -= 990.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // v106: button/girder/spoke/shaft staging.
+        // $33/$61/$57/$46: button, girder, spoke and
+        // shaft-step staging or landing at MZ1 gap384,
+        // LZ1 button4336, LZ2 spring1517, SBZ1
+        // ledge8213,744, MZ3 shaft1195 was pruned
+        // as regression.
+        for idx in 0..128 {
+            if let Some(o) = sonic.objects.get(idx) {
+                if !o.alive { continue; }
+                if matches!(o.id, 0x33 | 0x61 | 0x57 | 0x46)
+                {
+                    let dx = (o.x_px() - px).abs();
+                    let dy = (o.y_px() - py).abs();
+                    if dx < 312 && dy < 312 {
+                        let prox = 1.0 - (dx as f64) / 312.0;
+                        if sonic.player.airborne && py < o.y_px() && dx < 140 {
+                            pr -= 760.0 * prox + 105.0;
+                        } else if !sonic.player.airborne && (46..278).contains(&dx) && dy < 156 {
+                            pr -= 600.0 * prox + 85.0;
+                        } else if o.standing {
+                            pr -= 1010.0;
                         }
                     }
                 }
@@ -6186,6 +10806,20 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
         }
         let spd = (sonic.player.gsp.abs().min(4096) as f64) / 256.0;
         pr -= spd * 16.0;
+        // v70: SLZ girder ramps need carried speed; a
+        // fast grounded state on a slope / a launched
+        // airborne state is progress even when nav/euclid
+        // momentarily worsen, else ramp lineages are
+        // pruned at the layer wall.
+        if !sonic.player.airborne && sonic.player.gsp.abs() > 1024 {
+            pr -= (sonic.player.gsp.abs() - 1024) as f64 * 0.35;
+            if sonic.player.angle != 0 {
+                pr -= 350.0;
+            }
+        }
+        if sonic.player.airborne && sonic.player.yvel < -1024 {
+            pr -= (-sonic.player.yvel - 1024) as f64 * 0.25;
+        }
         if sonic.player.airborne && sonic.player.yvel > 1024 {
             pr += (sonic.player.yvel - 1024) as f64 / 6.0;
         }
@@ -6557,7 +11191,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                     for idx in 0..128 {
                         if let Some(o) = st.sonic.objects.get(idx) {
                             if o.alive
-                                && matches!(o.id, 0x5e | 0x59 | 0x69 | 0x6c | 0x70 | 0x5b | 0x52 | 0x5a | 0x2f | 0x30 | 0x31 | 0x32 | 0x66 | 0x6f | 0x6b | 0x67 | 0x15 | 0x53 | 0x33 | 0x46 | 0x56 | 0x57 | 0x5d | 0x61 | 0x63 | 0x68 | 0x71)
+                                && matches!(o.id, 0x18 | 0x5f | 0x5e | 0x59 | 0x69 | 0x6c | 0x70 | 0x5b | 0x52 | 0x5a | 0x2f | 0x30 | 0x31 | 0x32 | 0x66 | 0x6f | 0x6b | 0x67 | 0x15 | 0x53 | 0x33 | 0x46 | 0x56 | 0x57 | 0x64 | 0x6d | 0x5d | 0x61 | 0x63 | 0x68 | 0x71 | 0x58 | 0x0c | 0x47 | 0x41 | 0x65 | 0x6e | 0x6a | 0x51 | 0x16 | 0x13 | 0x62 | 0x54 | 0x1e | 0x79 | 0x36 | 0x26 | 0x22 | 0x78 | 0x55 | 0x60 | 0x4c | 0x2a | 0x2c | 0x2d | 0x25 | 0x7d | 0x3e | 0x0d | 0x4b)
                                 && (o.x_px() - px).abs() < 288
                                 && (o.y_px() - py).abs() < 288
                             {
@@ -6575,7 +11209,18 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                                     ^ ((o.extra[4] / 16) as u8).wrapping_mul(17)
                                     ^ (o.extra[5] as u8).wrapping_mul(19)
                                     ^ ((o.y_px() / 32) as u8).wrapping_mul(23)
-                                    ^ ((o.x_px() / 32) as u8).wrapping_mul(29);
+                                    ^ ((o.x_px() / 32) as u8).wrapping_mul(29)
+                                    // v69: finer mechanism phase
+                                    // ($59 elevator / $5B step /
+                                    // $61 sink / $53 fall travel
+                                    // in 8px steps, timer/frame)
+                                    // so phase variants at a
+                                    // step/elevator/seesaw gate
+                                    // are not pruned as dupes.
+                                    ^ ((o.y_px() / 8) as u8).wrapping_mul(41)
+                                    ^ ((o.x_px() / 8) as u8).wrapping_mul(43)
+                                    ^ ((o.timer / 8) as u8).wrapping_mul(47)
+                                    ^ o.frame.wrapping_mul(53);
                             }
                         }
                     }
@@ -6588,10 +11233,82 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                     // replan-b: SS maze angle + emerald/rings
                     // are critical state; same pos/vel at a
                     // different rotation has a different future.
+                    // v72: $5D fan phase finer than the
+                    // generic timer/8: on/off flag +
+                    // timer/2 + subtype, so wait/ride
+                    // variants inside one 8f bucket at a
+                    // fan gate are not pruned as dupes.
+                    for idx in 0..128 {
+                        if let Some(o) = st.sonic.objects.get(idx) {
+                            if o.alive
+                                && o.id == 0x5d
+                                && (o.x_px() - px).abs() < 288
+                                && (o.y_px() - py).abs() < 288
+                            {
+                                sig ^= ((o.timer / 2) as u8)
+                                    .wrapping_mul(67)
+                                    ^ (o.extra[0] as u8).wrapping_mul(71)
+                                    ^ o.subtype.wrapping_mul(73);
+                            }
+                        }
+                    }
+                    // v75: enemy phase signature. Patrol
+                    // exact timers (Motobug/Yadrin stop59,
+                    // Roller stop120, Bomb fuse143/wait179,
+                    // Batbrain hang/swoop, BallHog 15f ball)
+                    // mean same player cell at a different
+                    // enemy phase has a different future;
+                    // without this, wait/bounce variants
+                    // were pruned as duplicates (v74 walls).
+                    // FNV-style u32 over nearby enemies:
+                    // id, routine/routine2, frame, timer/4,
+                    // extra[0..4]/4, pos/4, vel sign.
+                    let mut esig: u32 = 0x811c9dc5;
+                    for idx in 0..128 {
+                        if let Some(o) = st.sonic.objects.get(idx) {
+                            if o.alive
+                                && matches!(o.id, 0x40 | 0x50 | 0x43 | 0x5f | 0x55 | 0x1e | 0x20 | 0x60 | 0x78 | 0x41 | 0x42 | 0x44 | 0x14 | 0x1f | 0x22 | 0x2b | 0x2c | 0x2d | 0x58)
+                                && (o.x_px() - px).abs() < 320
+                                && (o.y_px() - py).abs() < 320
+                            {
+                                let vals = [
+                                    o.id as u32,
+                                    o.routine as u32,
+                                    o.routine2 as u32,
+                                    o.frame as u32,
+                                    (o.timer / 4) as u32,
+                                    (o.extra[0] / 4) as u32,
+                                    (o.extra[1] / 4) as u32,
+                                    (o.extra[2] / 4) as u32,
+                                    (o.extra[3] / 4) as u32,
+                                    (o.x_px() / 4) as u32,
+                                    (o.y_px() / 4) as u32,
+                                    o.xvel.signum() as u32,
+                                    o.yvel.signum() as u32,
+                                    o.subtype as u32,
+                                ];
+                                for v in vals {
+                                    esig ^= v.wrapping_add(0x9e3779b9);
+                                    esig = esig.wrapping_mul(0x01000193);
+                                    esig ^= esig >> 13;
+                                }
+                            }
+                        }
+                    }
+                    // hurt/invincible phase also changes
+                    // the future at an enemy gate.
+                    esig ^= (st.sonic.player.hurt_timer / 8) as u32;
+                    esig ^= ((st.sonic.player.invincible_timer / 30) as u32) << 8;
+                    // v70: ramp speed/angle variants at
+                    // the same cell are not dupes (SLZ
+                    // girder layer climb needs gsp).
+                    sig ^= ((st.sonic.player.gsp / 512).clamp(-6, 6) as u8)
+                        .wrapping_mul(59)
+                        ^ (st.sonic.player.angle / 32).wrapping_mul(61);
                     sig ^= (st.sonic.objects.buttons_mask() & 0xff) as u8;
                     sig ^= ((st.sonic.objects.buttons_mask() >> 8) & 0xff) as u8;
                     if st.sonic.player.underwater {
-                        sig ^= (st.sonic.player.drown_timer / 240) as u8;
+                        sig ^= (st.sonic.player.drown_timer / 60) as u8; // v73 water timing finer
                     }
                     if let Some(stt) = &st.sonic.teleport {
                         sig ^= 0x72u8
@@ -6627,7 +11344,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
                         (kvx / 512).clamp(-4, 4),
                         (kvy / 512).clamp(-4, 4),
                         ((frames % 128) / 32) as u8,
-                        sig ^ (st.sonic.flow.mode.wrapping_mul(37)),
+                        ((sig ^ (st.sonic.flow.mode.wrapping_mul(37))) as u32) << 16 ^ esig,
                     );
                     let c = visited.entry(key).or_insert(0);
                     if *c >= args.plan_visit_cap {

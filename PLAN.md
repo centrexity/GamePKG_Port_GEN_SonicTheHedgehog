@@ -2774,3 +2774,2480 @@ over 10 ms. Status: `phase-v17/acts/STATUS.md`.
 **Honest completeness: 19/19 acts, still not complete
 overall** — level demos not full-length, residual
 object approximations, no signed package, local only.
+
+## Phase v18 — demo sync, GHZ full, MZ/SYZ open, act regression (2026-12-23, local only)
+
+Exact-state step-align (x,y,vx,vy,gsp in capture pf+-4)
+traced first small divergences, guest fixes capture-evidenced
+in `phase-v18/demo/STATUS.md` fixes1-20: $56 no pre-land,
+lock direction-held no friction, $3B rock SidePush, spring
+feet-trigger/push order, adjacent full-block ceil dist0,
+ceiling-quadrant slope skip, running slope top-speed cap,
+air vy integration cap-4032, osc delay2, falling wall
+gsp=yvel, pre-land direction-held, hurt y-5, landing
+dist0 rules, jump Y rounding, $2F span/carry/osc_prev,
+spring fraction, ceiling sensors x+-w, bumper CalcAngle
++ conditional lock, slope slip angle$20, lock timing,
+steep lock move/post-move adjustments.
+
+Demo results pf1994:
+- GHZ FULL exact final port=capture7385.96,812.23
+  v1260,-2688 g4360 r39 maxx7385.96; exact scan only
+  transient pf1189-1191 nonexact, reconverges.
+- MZ exact->pf1073, next pf1074 position offset31 raw,
+  angle transition pf1094 late, first err>24 pf1149,
+  final port2796.64,716.75 v248,0 g248 r2 maxx3272.15
+  vs cap3349.43,1004.69 v252,0 g252 r14 maxx3957.16.
+- SYZ exact->pf896, next pf897 idle-boundary drag/demo
+  offset unresolved, first err>24 pf1032, final
+  port2023.39,587.29 v516,144 g516 r3 maxx2023.39 vs
+  cap2840.14,866.77 v1536,1048 g1536 r23 maxx2840.14.
+Demos are NOT all full-length; only GHZ claimed.
+
+REGRESSIONS: act replay screen
+`phase-v18/demo/replay-screen-v18.txt` only FZ completed
+of 19 acts + SYZ2-giant; prior records invalidated, no
+replans done in v18. Cargo test release 180 passed,
+2 failed (slope/scripted playthrough). Hostcheck0.
+Boot600740e966b/ec379659, demo0-60069450e7a/2de12b61.
+GHZ1 frametimes3600f x3 mean1.890-1.916ms worst6.028ms
+zero>10ms. SS demo/pixel not rerun v18.
+**Honest completeness: not complete; GHZ demo full,
+MZ/SYZ demos open, acts regressed, local only.**
+
+## Phase v19 — restore green, acts 9/19 (2026-12-23, local only)
+
+Audit of v18 fixes1-20: all capture-evidenced with pf
+citations, all kept including narrow hypotheses (subtype3
+osc_prev/carry, steep lock +10, prev-velocity move,
+conditional bumper lock, spring fraction) — each has
+exact-scan evidence; reverting would lose MZ pf1073 /
+SYZ pf896. Act invalidation was records planned under
+old physics, not guest regressions, except one boundary
+bug: slope slip range was $20<=$E0 inclusive; $E0 is the
+flat-quadrant boundary (land() $E0-$1F), so 45-degree
+up-slopes wrongly repelled at low gsp. Fixed to <$E0
+(capture MZ $20 slip unchanged) + 4 unit tests (slip
+boundary/lock, vy cap -4032, ceiling-quadrant slope
+skip, bumper lock). Tests: 186 lib + 1 bin pass release
+and dev-tools (was 180+2 fail). Hostcheck 0.
+
+Demo batch rerun once: GHZ FULL exact final=cap
+7385.96,812.23 v1260,-2688 g4360 r39 (transient
+pf1189-1191), MZ exact->pf1073 err>24 pf1149 final
+2796.64,716.75 r2 vs cap3349.43,1004.69 r14, SYZ
+exact->pf896 err>24 pf1032 final 2023.39,587.29 r3 vs
+cap2840.14,866.77 r23. Unchanged from v18; MZ/SYZ
+demos still not full-length, no cheap progress taken.
+
+Acts: initial screen only FZ. Replan queues (300 s
+planner lanes, 4 parallel, segment prefixes from old
+records / lane records / back-truncations, gate
+waypoints; `phase-v19/acts/queue*.sh`, logs there).
+Replay-verified complete deaths 0, 9/19: GHZ1 1814,
+GHZ2 1593, GHZ3 2453 boss0, MZ1 2226, SYZ1 2966,
+SYZ3 3487 boss0, LZ2 1803, SBZ3 4518, FZ 1026
+(`replay-screen-v19.txt`, records `complete-*.rle`).
+Incomplete best_x: MZ2 west route player1330,1130
+(best1653), MZ3 5621 boss8 (lower trap; route upper
+5504,680), SYZ2 6173, LZ1 5365, LZ3 5877, SLZ1 8126,
+SLZ2 6901, SLZ3 2805, SBZ1 8181, SBZ2 1940. SYZ2
+giant: SS entered rings78, no exit/emerald yet.
+Planner traps: max-x elite / lane-end prefixes can be
+dead states (frontier exhausted in 1 expansion);
+back-truncation + route waypoints unlocked MZ1/SYZ1/
+SYZ3/SBZ3. More lanes needed; not claimed complete.
+
+Verification (`phase-v19/verify/final-verify.log`):
+tests both features 186+1, hostcheck 0, rom-check
+19/19 PLC189/189 music19/19 SFX49/49 DAC3/3, boot600
+x2 740e966b/ec379659, demo0-600 69450e7a/2de12b61,
+SS demo3 GOAL f1365 rings44 exit f1463, SS120
+dc2d8ab2 SS600 f0c1153b boot240 8d5233a5 (pixel pins
+unchanged), GHZ1 heavy frametimes 3600f x3 mean
+2.040-2.059 ms, runs2-3 zero>10ms worst8.435, run1
+2 non-repeating spikes worst39.063 (host contention).
+Guest greps clean, no deps/build.rs, ROM MD5 verified,
+not in source. Local only, no git/push.
+**Honest completeness: not complete; tests green, GHZ
+demo full, MZ/SYZ demos open, acts 9/19, push-ready
+as a green checkpoint only if 9/19 is acceptable.**
+
+## Phase v20 — acts restore 14/19 + giant emerald (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug; SBZ2 teleporter trigger
+verified in replay, planner lineage pruning was the issue).
+Planner queues 1-6 (`phase-v20/acts/queue*.sh`, 300 s lanes,
+4 parallel): segment prefixes / back-truncations (-400/
+-1000/-1500) / elite prefixes from v19 records + v17 MZ2
+west segment, route waypoints, segment targets, diversified
+seg/beam/hweight/noise/visit-cap/novelty (v19 repeated one
+parameter set). Checkpointed each completion in
+`phase-v20/acts/complete-*.rle`, screen
+`replay-screen-v20.txt`.
+
+Replay-verified complete deaths 0, 14/19: GHZ1 1814,
+GHZ2 1593, GHZ3 2453 boss0, MZ1 2226, MZ3 3356 boss0,
+SYZ1 2966, SYZ2 4153, SYZ3 3487 boss0, LZ2 1803,
+LZ3 7620 (boss auto-defeat timer + capsule switch),
+SLZ2 2427, SLZ3 2594 boss0, SBZ3 4518, FZ 1026.
+SYZ2 giant: entered f4439 rings78, emerald won, exited
+f5513 (`complete-syz2-giant.rle`).
+Incomplete best: MZ2 west route player1219,1361
+(best_x1653), LZ1 6962,1402 (below signpost 6736,232),
+SLZ1 8152,1598 (signpost 8288,576 upper/elevator),
+SBZ1 8181,1262 (signpost 8800,840), SBZ2 post-teleport
+1824,402 (teleporter $72@1940,1680 triggers to 1940,396;
+upper route east not yet planned through).
+
+Verification (`phase-v20/verify/final-verify.log`):
+tests both features 186+1, hostcheck 0, rom-check
+19/19 PLC189/189 music19/19 SFX49/49 DAC3/3, boot600
+x2 740e966b/ec379659, demo0-600 69450e7a/2de12b61,
+GHZ demo final pf1994 port=cap 7385.96,812.23 r39
+(MZ/SYZ finals unchanged, not full-length), SS demo3
+GOAL f1365 rings44 exit f1463, SS120 dc2d8ab2 SS600
+f0c1153b boot240 8d5233a5 (pixel pins unchanged),
+GHZ1 heavy frametimes 3600f x3 mean 2.078-2.244 ms,
+run1 zero>10ms worst5.945, runs2-3 non-repeating host
+spikes worst45.375. ROM MD5 verified, not in source.
+Local only, no git/push.
+**Honest completeness: not complete; tests green, GHZ
+demo full, MZ/SYZ demos open, acts 14/19 + giant
+emerald, push-ready as a green checkpoint only if
+14/19 is acceptable.**
+
+## Phase v21 — acts restore 15/19 (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug). Planner batches
+1-10 (`phase-v21/acts/batch*.sh`, 240 s lanes, 4
+parallel, diversified seg/beam/hweight/noise/visit-cap/
+novelty/frontier, elite + back-truncation + old-route
+segment prefixes, route waypoints, segment targets,
+checkpoint per completion; queue1 exec SIGTERM in
+batch B, rerun as individual batches).
+
+SBZ2 COMPLETE replay-verified deaths 0, frame 4757,
+signpost (7907,1363) rings 5 (`complete-sbz2.rle`),
+via teleporter chain segment targets: 1940,396 ->
+west 148,400 -> 1940,912 -> 2196,400 -> east
+3061,1088 -> 4500,912 -> 3988,1420 -> 4756,1680 ->
+signpost 7904,1444. Neutral pad extensions trigger
+teleporters at 4500,912 / 4756,1680 mouths.
+
+Replay-verified complete deaths 0, 15/19 + SYZ2
+giant-ring emerald: GHZ1/2/3, MZ1, MZ3, SYZ1/2/3,
+LZ2, LZ3, SLZ2, SLZ3, SBZ2, SBZ3, FZ
+(`phase-v21/acts/replay-screen-v21.txt`).
+Incomplete walls: MZ2 bottom-east pinned
+1525,1294-1361 (best_x1653); LZ1 climb 5660,1184
+(signpost 6736,232); SLZ1 elite 7711,1258, elevator
+7752,744 not ridden, best_x8191 low (signpost
+8288,576); SBZ1 upper slope column 8181,878-912
+(signpost 8800,840; slope 7693,1022 reached).
+
+Verification (`phase-v21/verify/final-verify.log`):
+tests both features 186+1, hostcheck 0, rom-check
+19/19 PLC189/189 music19/19 SFX49/49 DAC3/3, boot600
+x2 740e966b/ec379659, demo0-600 69450e7a/2de12b61,
+SS demo3 GOAL f1365 rings44 exit f1463, SS120
+dc2d8ab2 SS600 f0c1153b boot240 8d5233a5 (pixel pins
+unchanged), GHZ demo full / MZ/SYZ finals unchanged
+not full-length, GHZ1 heavy frametimes 3600f x3 mean
+2.460-2.511 ms, run3 zero>10ms worst6.821, runs1-2
+non-repeating host spikes worst28.789. ROM MD5
+verified, not in source. Local only, no git/push.
+**Honest completeness: not complete; tests green, GHZ
+demo full, MZ/SYZ demos open, acts 15/19 + giant
+emerald, push-ready as a green checkpoint only if
+15/19 is acceptable.**
+
+## Phase v22 — acts restore 16/19 (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug). Planner batches
+1-7 (`phase-v22/acts/run.sh`, `run2.sh`, 240 s lanes,
+4 parallel detached, diversified seg/beam/hweight/
+noise/visit-cap/novelty/frontier, segment targets,
+waypoints, elites, back-truncations 200/600/1200,
+SLZ1 elevator wait/phase prefixes 60/120/180/360
+neutral frames, checkpoint per completion). First
+two launches failed instantly: plain-release binary
+lacks dev-tools planner; rebuilt `--features
+dev-tools` and relaunched. mz2-e/sbz1-e exit 137.
+
+SBZ1 COMPLETE replay-verified deaths 0, frame 3876,
+signpost (8800,808) rings 48 (`complete-sbz1.rle`),
+via slope prefix 7679,1022, waypoints 7693,1022 ->
+8200,768 -> 8800,840; segment-target lane sbz1-a
+reached 8385,748 upper past the 8181,878-912 column.
+
+Replay-verified complete deaths 0, 16/19 + SYZ2
+giant-ring emerald: GHZ1/2/3, MZ1, MZ3, SYZ1/2/3,
+LZ2, LZ3, SLZ2, SLZ3, SBZ1, SBZ2, SBZ3, FZ
+(`phase-v22/acts/replay-screen-v22.txt`).
+Incomplete: MZ2 best_x 1749, player 1749,1000
+(mz2-g; bottom-east wall 1525,1294-1361 bypassed
+upward, east of ~1750 open, signpost 6240,672);
+LZ1 best_x 5873, player 5873,1423 (lz1-a; climb
+to signpost 6736,232 open); SLZ1 best_x 8215 low
+(slz1-d), elevator 7752,744 still not ridden despite
+wait-phase prefixes, signpost 8288,576.
+
+Verification (`phase-v22/verify/final-verify.log`,
+single final run): tests both features 186+1,
+hostcheck 0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49, boot600 x2 740e966b/ec379659, demo0-600
+69450e7a/2de12b61, SS demo3 GOAL f1365 rings44
+exit f1463, SS120 dc2d8ab2 SS600 f0c1153b boot240
+8d5233a5 (pixel pins unchanged), GHZ demo full
+exact (guest unchanged since v19), MZ/SYZ demo
+finals unchanged not full-length, GHZ1 heavy
+frametimes 3600f x3 mean 2.466-2.499 ms, runs1-2
+zero>10ms worst8.536, run3 one 11.260 spike, zero
+reproducible >10 ms. ROM MD5 verified, not in
+source. Local only, no git/push.
+**Honest completeness: not complete; tests green,
+GHZ demo full, MZ/SYZ demos open, acts 16/19 +
+giant emerald, push-ready as a green checkpoint
+only if 16/19 is acceptable.**
+
+## Phase v23 — acts 3 checkpoint, still 16/19 (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug). Planner batches
+B1-B4 (`phase-v23/acts/run.sh`, 16 lanes, 240 s, 4
+parallel detached, diversified seg/beam/hweight/
+noise/visit-cap/novelty/frontier, segment targets,
+waypoints, elites, back-truncations 200/400/600/1200,
+checkpoint per completion). First launch failed
+instantly: plain-release binary lacks dev-tools
+planner; rebuilt `--features dev-tools`, relaunched.
+
+No new completion. Replay-verified complete deaths 0,
+16/19 + SYZ2 giant-ring emerald: GHZ1/2/3, MZ1, MZ3,
+SYZ1/2/3, LZ2, LZ3, SLZ2, SLZ3, SBZ1, SBZ2, SBZ3, FZ
+(`phase-v23/acts/replay-screen-v23.txt`).
+Incomplete: MZ2 pinned 1749,910-1004 (signpost
+6240,672; mz2-c frontier exhausted in 0.2 s at elite
+1749,958); LZ1 best_x 7002 low, player 7002,1411
+(lz1-c, past signpost x but signpost 6736,232 is
+upper; climb open); SLZ1 best 8214,1675 low,
+signpost 8288,576.
+
+SLZ1 elevator mechanism (ROM placements + guest
+$59/ROM $10AD2): elevators 5080,1512 s01;
+7384,872 s00; 7464,1640 s0c; 7720,1512 s00;
+7752,744 s03. s03 = wait-for-standing then DOWN
+128 px to ~872, boarded from above — not a lift to
+the signpost. v22 wait prefixes sat on a prefix
+replaying to 7723,1258 (low, below it), so they
+could never board. Upper approach is via 7384,872
+s00 up-elevator (+128 to ~744) then east; v23
+segment-targeted 7384,872 but low prefixes did not
+reach it. No guest bug evidenced.
+
+Verification (`phase-v23/verify/final-verify.log`,
+single final run): tests both features 186+1,
+hostcheck 0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot600 x2 740e966b/ec379659,
+demo0-600 69450e7a/2de12b61, SS demo3 GOAL f1365
+rings44 exit f1463, SS120 dc2d8ab2 SS600 f0c1153b
+boot240 8d5233a5 (pixel pins unchanged), GHZ demo
+full exact (guest unchanged since v19), MZ/SYZ demo
+finals unchanged not full-length, GHZ1 heavy
+frametimes 3600f x3 mean 2.453-2.501 ms, all runs
+zero>10ms worst6.808, zero reproducible >10 ms.
+ROM MD5 verified, not in source. Local only, no
+git/push.
+**Honest completeness: not complete; tests green,
+GHZ demo full, MZ/SYZ demos open, acts 16/19 +
+giant emerald, push-ready as a green checkpoint
+only if 16/19 is acceptable.**
+
+## Phase v24 — route prefixes, still 16/19 (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug). Segment chains from
+branch prefixes, not low elites (`phase-v24/acts/run*.sh`,
+16 lanes, 180 s, 4 parallel, diversified params, segment
+targets/waypoints, checkpoint per completion; first launch
+restart-killed, relaunched detached). Old completes diverge
+on current guest: MZ2 v17 pins 1653,1036 deaths1, LZ1 v13
+stalls 4069,976, SLZ1 v8 stalls 3293,1737 low. Branch
+prefixes: MZ2 west 618,1356 / old-head 795,1356; LZ1 elite
+head 4618,532 upper; SLZ1 elite head 2229,757 upper.
+
+No new completion. Replay-verified 16/19 + giant emerald
+(`phase-v24/acts/replay-screen-v24.txt`, deaths 0).
+Upper-route prefixes gained: MZ2 bottom-east wall
+1525,1361 (shaft wall x~1540; bottom corridor y1484 east
+then up floor gap x1572-1636, signpost 6240,672); LZ1
+5322,925 (climb via $61 5424,656 / 5872,304 to signpost
+6736,232 open); SLZ1 upper 3829,686 (next $5B staircase
+4880,752, monitors 5840,721, spring 6704,760, $59
+7384,872 s00 up+128, staircase 7696,624 / $59 7752,744
+s03 down, signpost 8288,576).
+
+Verification (`phase-v24/verify/final-verify.log`, single
+final run): tests both features 186+1, hostcheck 0,
+rom-check 19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+boot600 x2 740e966b/ec379659, demo0-600
+69450e7a/2de12b61, SS demo3 GOAL f1365 rings44 exit
+f1463, SS120 dc2d8ab2 SS600 f0c1153b boot240 8d5233a5
+(pixel pins unchanged), GHZ demo full exact (guest
+unchanged since v19), MZ/SYZ demo finals unchanged not
+full-length, GHZ1 heavy frametimes 3600f x3 mean
+2.037-2.050 ms, all runs zero>10ms worst3.539, zero
+reproducible >10 ms. ROM MD5 verified, not in source.
+Local only, no git/push.
+**Honest completeness: not complete; tests green, GHZ
+demo full, MZ/SYZ demos open, acts 16/19 + giant
+emerald, push-ready as a green checkpoint only if
+16/19 is acceptable.**
+
+## Phase v25 — SLZ1 complete, 17/19 (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug). Segment-by-segment
+chains from v24 prefixes (`phase-v25/acts/run1-8.sh`,
+4 parallel 180 s lanes, diversified seg/beam/hweight/
+noise/visit-cap/novelty/frontier, segment targets,
+checkpoint per completion; first launch failed instantly:
+plain-release binary lacks dev-tools planner, rebuilt).
+All three prefix endpoints are east-blocked (MZ2 wall
+x~1540, LZ1 door 5328, SLZ1 wall x~3836 y512-1006
+probed, floor y750 both sides). SLZ1 over-top route via
+west platforms y608-640 to floor y496: slz1-e 4029,402,
+slz1-g 5685,588, slz1-i 6915,593 (spring 6704,760),
+slz1-j COMPLETE replay frames 2243 best_x 8290 deaths 0
+player 8290,588 rings 35, checkpoint complete-slz1.rle.
+MZ2 upper elites 1307,1135 / wall 1525,1361, bottom
+drop (west x~618 then east under floor y1382) not taken;
+LZ1 door 5322,925 / switch-platform 4848,650 frontier
+exhausted, low-east 4844,769; no MZ2/LZ1 completion.
+
+Replay-verified 17/19 + giant emerald
+(`phase-v25/acts/replay-screen-v25.txt`, deaths 0):
+GHZ1/2/3, MZ1, MZ3, SYZ1/2/3, LZ2, LZ3, SLZ1/2/3,
+SBZ1, SBZ2, SBZ3, FZ. Incomplete MZ2 (signpost
+6240,672), LZ1 (signpost 6736,232).
+
+Verification (`phase-v25/verify/final-verify.log`,
+single final run): tests both features 186+1,
+hostcheck 0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot600 x2 740e966b/ec379659,
+demo0-600 69450e7a/2de12b61, SS demo3 GOAL f1365
+rings44 exit f1463, SS120 dc2d8ab2 SS600 f0c1153b
+boot240 8d5233a5 (pixel pins unchanged), GHZ demo
+full exact (guest unchanged since v19), MZ/SYZ demo
+finals unchanged not full-length, GHZ1 heavy
+frametimes 3600f x3 mean 2.038-2.080 ms, runs 1-2
+zero>10ms worst 8.746/4.113, run 3 one 23.717 ms
+non-repeating host spike, zero reproducible >10 ms.
+ROM MD5 verified, not in source. Local only, no
+git/push.
+**Honest completeness: not complete; tests green,
+GHZ demo full, MZ/SYZ demos open, acts 17/19 +
+giant emerald, push-ready as a green checkpoint
+only if 17/19 is acceptable.**
+
+## Phase v26 — MZ2/LZ1 checkpoint, still 17/19 (2026-12-23, local only)
+
+Guest unchanged. Segment planner batches 1-5
+(`phase-v26/acts/run1-5.sh`, 4 parallel 180 s lanes,
+checkpoint per completion). MZ2 west-drop forced
+(618,1356 target bottom y1493): not taken, elites east
+on floor y1361 / gap edge 725,1391; upper bypass segment
+gained instead: mz2-c 1653,1036, mz2-h 1743,1004
+best_x1749,958 east of wall x~1540 (signpost 6240,672);
+2020,1128 not reached, segment elites frontier-exhaust.
+LZ1 switch analysis: $62 (4848,640 / 4944,560 s01) has
+no guest update (unknown), $61 doors (5168/5424/5680,656
+s27) static solid with button-sliding not bound, $71
+invisible blocks static; $32 buttons are east of doors.
+Wait prefixes fall (4410,536 unstable), switch platform
+4848,650 not held, frontier exhausts at low-east
+~4850,769, door prefix 5322,925 frontier-exhausts in
+0.1 s. No guest fix guessed without ROM-behaviour
+evidence for $62/$61. No MZ2/LZ1 completion.
+
+Replay-verified 17/19 + giant emerald
+(`phase-v26/acts/replay-screen-v26.txt`, deaths 0).
+
+Verification (`phase-v26/verify/final-verify.log`, single
+final run): tests both features 186+1, hostcheck 0,
+rom-check 19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+boot600 x2 740e966b/ec379659, demo0-600
+69450e7a/2de12b61, SS demo3 GOAL f1365 rings44 exit
+f1463, SS120 dc2d8ab2 SS600 f0c1153b boot240 8d5233a5
+(pixel pins unchanged), GHZ demo full exact (guest
+unchanged since v19), MZ/SYZ demo finals unchanged not
+full-length, GHZ1 heavy frametimes 3600f x3 mean
+2.034-2.050 ms, runs1-2 zero>10ms worst5.555, run3 one
+24.887 ms non-repeating host spike, zero reproducible
+>10 ms. ROM MD5 verified, not in source. Local only,
+no git/push.
+**Honest completeness: not complete; tests green, GHZ
+demo full, MZ/SYZ demos open, acts 17/19 + giant
+emerald, push-ready as a green checkpoint only if
+17/19 is acceptable.**
+
+## Phase v27 — $62/$61 ROM-decode, acts 15/19 (2026-12-23, local only)
+
+ROM disassembly (m68k, `phase-v27/disasm-61-62.txt`;
+object index $D382 1-based): $61 code $11FD4,
+mappings $121C2 — size/frame table $11FE6
+(16,16)f0/(32,12)f1/(16,16)f2/(16,16)f3, low-nibble
+dispatch $120AE: 0 static, 1/3 wait-standing 30f
+then 2/4, 2/6 fall (yvel+=8, floor stop), 4 rise
+(yvel-=8, ceiling stop), 5 push-then-fall, 7 float
+toward water level $FFF646 at <=2px/f; standing
+sink sin(angle)*4 for low not 0/7. LZ1 s27 doors
+are floating blocks that rise to the chamber
+ceiling; s13 wait-rise, s30 static. $62 code
+$121E8, mappings $12318 — harpoon launcher: period
+table $12202 (30..240 by subtype&$F; LZ1 s01=60f),
+child at y+8, xvel +-2px/f (flip=right, else
+left), hurt, frame toggle 8f, wall delete.
+Implemented both + ObjCtx water level + floor/
+ceiling/wall probes + 4 unit tests (190 lib).
+Harpoon sound $AE not bound.
+
+Screen of the 17 records: 15 OK + giant emerald;
+LZ2 and SBZ3 records invalidated by the corrected
+$61/$62 behaviour, LZ3 still complete. Planner
+batches 1-4 (LZ1/MZ2/LZ2/SBZ3, 180 s lanes) made
+no new completion: LZ1 best 4918 low, MZ2 stuck
+1743,1004 (2020,1128 not reached), LZ2 prefixes
+frontier-exhaust, SBZ3 best 4837.
+
+Verification (`phase-v27/verify/final-verify.log`,
+single final run): tests both features 190+1,
+hostcheck 0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot600 x2 740e966b/ec379659,
+demo0-600 69450e7a/2de12b61, SS demo3 GOAL f1365
+rings44 exit f1463, SS120 dc2d8ab2 SS600 f0c1153b
+boot240 8d5233a5 (pixel pins unchanged), GHZ demo
+hash unchanged / MZ/SYZ demo finals unchanged not
+full-length, GHZ1 heavy frametimes 3600f x3 mean
+2.003-2.064 ms, one 10.673 ms non-repeating spike,
+zero reproducible >10 ms. ROM MD5 verified, not in
+source. Local only, no git/push.
+**Honest completeness: not complete; tests green,
+GHZ demo full, MZ/SYZ demos open, acts 15/19 +
+giant emerald (LZ2/SBZ3 replans + LZ1/MZ2 open),
+push-ready as a guest-correct checkpoint only if
+15/19 is acceptable.**
+
+## Phase v28 — LZ2/SBZ3 restored, acts 17/19 (2026-12-23, local only)
+
+Guest unchanged. Diversified segment-chain planner
+batches 1-6 (`phase-v28/acts/run1-6.sh`, 4 parallel
+180 s lanes, checkpoint per completion; seg 2-16,
+truncated/elite prefixes). LZ2 completed batch1
+(frame 1831 replay, deaths 0, rings 26) from the
+invalid record's head-1550 prefix (2788,440),
+bypassing the trapped 2250,891 prefix. SBZ3
+completed batch4 (frame 4406, deaths 0, rings 2,
+zone-6 transition) via elites up to 3797,207 then
+a truncated chain to goal 3728,120; east best
+4837 was overshoot. LZ1 seg12 chain broke east-low
+past the floating doors to 5365,982 (5872,304 /
+signpost 6736,232 not reached; east-low endpoints
+frontier-exhaust). MZ2 still wall 1743,1004,
+target 2020,1128 not reached (bottom-corridor
+target also not taken; one lane OOM-killed).
+
+Replay-verified 17/19 + giant emerald
+(`phase-v28/acts/replay-screen-v28.txt`, deaths 0).
+
+Verification (`phase-v28/verify/final-verify.log`,
+single final run): tests both features 190+1,
+hostcheck 0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot600 x2 740e966b/ec379659,
+demo0-600 69450e7a/2de12b61, SS demo3 GOAL f1365
+rings44 exit f1463, SS120 dc2d8ab2 SS600 f0c1153b
+boot240 8d5233a5 (pixel pins unchanged), GHZ demo
+hash unchanged / MZ/SYZ demo finals unchanged not
+full-length, GHZ1 heavy frametimes 3600f x3 mean
+2.017-2.051 ms, worst 5.341 ms, zero frames
+>10 ms in all runs. ROM MD5 verified, not in
+source. Local only, no git/push.
+**Honest completeness: not complete; tests green,
+GHZ demo full, MZ/SYZ demos open, acts 17/19 +
+giant emerald (LZ1/MZ2 open), push-ready as a
+green checkpoint only if 17/19 is acceptable.**
+
+## Phase v29 — LZ1/MZ2 geometry audit, acts 17/19 (2026-12-23, local only)
+
+Guest unchanged. Route geometry audit
+(`phase-v29/{lz1,mz2}-placements.txt`, `probes.txt`):
+LZ1 $61 s27 float 5168,656/5424,656/5680,656 +
+5328,1072, $71 invisible 5168,560/5424,560/5680,560,
+$32 5520,440/5776,424, $61 s30 5808,368/5872,304.
+East-low 5365,982 is a pocket (wallR 11, floor 1014,
+shelf 902-926 above, exit west shaft only); upper
+route is floor-672 chunks, open 608-632, ceiling
+496-536 gap x5344-5464 to $32 5520,440 then
+5808,368/5872,304/signpost 6736,232. MZ2 correction
+(v17 route): button 1551,856 lowers $30@1600,1064,
+drop west, push $33 blocks, bottom corridor east
+under the gate, exit up to middle floor 2020,1128;
+wall 1743,1004 is not crossed eastward. Back-truncated
+elite prefixes (LZ1 4923,1133/4567,986/4754,766;
+MZ2 1454,1105/795,1107), segment-chain planner
+batches 1-3 (4 parallel 150-180 s lanes, checkpoint
+per completion; batch1 interrupted by runtime restart,
+mz2-a exit 137): no new completion. LZ1 upper trapped
+4846,741 / east-low pocket 5365,992; MZ2 wall
+1743,1004, bottom/$33-push not taken (1087,1138).
+
+Replay-verified 17/19 + giant emerald
+(`phase-v29/acts/replay-screen-v29.txt`, deaths 0).
+
+Verification (`phase-v29/verify/final-verify.log`,
+single final run): tests both features 190+1,
+hostcheck 0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot600 x2 740e966b/ec379659,
+demo0-600 69450e7a/2de12b61, SS demo3 GOAL f1365
+rings44 exit f1463, SS120 dc2d8ab2 SS600 f0c1153b
+boot240 8d5233a5 (pixel pins unchanged), GHZ demo
+hash unchanged / MZ/SYZ demo finals unchanged not
+full-length, GHZ1 heavy frametimes 3600f x3 mean
+2.022-2.069 ms, worst 13.137 ms run3 only (2 frames
+>10 ms, runs 1-2 zero, same hash), zero reproducible
+>10 ms. ROM MD5 verified, not in source. Local only,
+no git/push.
+**Honest completeness: not complete; tests green,
+GHZ demo full, MZ/SYZ demos open, acts 17/19 +
+giant emerald (LZ1/MZ2 open), push-ready as a
+green checkpoint only if 17/19 is acceptable.**
+
+## Phase v30 — LZ1+MZ2 complete, acts 19/19 (2026-12-23, local only)
+
+Guest unchanged. Forced ordered segment targets
+(`phase-v30/acts/chain.py`, one `--plan-target` at a
+time, stable grounded/on-object, checkpoint copy per
+waypoint replay-verified, back-trunc prefixes
+200/600/1200/2000, 2 variants/act 4 parallel 90 s
+lanes, retry once from back-truncations) plus pad-only
+scripted sweeps where planner macros could not hold a
+push/jump. LZ1: upper trapped 4846,741 / east-low
+pocket avoided; 4678,636 checkpoint, jump-east sweep
+to 5290,633, segment 5341,620, then east-upper to
+signpost. LZ1 COMPLETE replay frame 4557, signpost
+(6736,252), deaths 0, rings 0 (`complete-lz1.rle`).
+MZ2 v17 route: button 1548,835 checkpoint, $33
+1308,1164, pit 672,1356, hold-right push sweep to
+bottom corridor 821,1484, jump sweeps east under
+gate 1557,1484 -> 1717,1484, east-low 3629,1330
+(2020,1128 exit target bypassed east, not claimed),
+4162,1293 -> 5254,1164 -> 5702,1004 -> 6179,748,
+hold-right to signpost. MZ2 COMPLETE replay frame
+4552, signpost (6240,748), deaths 0, rings 4
+(`complete-mz2.rle`). Wall 1743,1004 never crossed.
+
+Replay-verified 19/19 + giant emerald
+(`phase-v30/acts/replay-screen-v30.txt`, deaths 0).
+
+Verification (`phase-v30/verify/final-verify.log`,
+single final run): tests both features 190+1,
+hostcheck 0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot600 x2 740e966b/ec379659,
+demo0-600 69450e7a/2de12b61, SS demo3 GOAL f1365
+rings44 exit f1463, SS120 dc2d8ab2 SS600 f0c1153b
+boot240 8d5233a5 (pixel pins unchanged), GHZ demo
+hash unchanged / MZ/SYZ demo finals unchanged not
+full-length, GHZ1 heavy frametimes 3600f x3 mean
+1.979-2.010 ms, worst 5.486 ms, zero frames
+>10 ms in all runs. ROM MD5 verified, not in
+source. Local only, no git/push.
+**Honest completeness: not complete overall; tests
+green, GHZ demo full, MZ/SYZ demos open, acts
+19/19 + giant emerald, push-ready as a green
+checkpoint.**
+
+## Phase v31 — MZ demo route restored, SYZ open, acts 18/19 (2026-12-23, local only)
+
+Step-sequence capture analysis (`phase-v31/STATUS.md`,
+`phase-v31/demo/`): removed v18 steep-slope lock extra
++10 gsp after move. Capture MZ pf1073 stored gsp668 is
+snapshot phase (gsp one step ahead of pos/vx465);
+physics 648+22 slope-12 friction=658 reconverges
+pf1098 g1250/pf1108 g1370, route maxx3957.99 r14
+final y1004.11 vs capture maxx3957.16 r14 y1004.69.
+Extra+10 poisoned ledge pf1146 (final y716 r2).
++1 unit test. Rejected: SYZ bumper-lock always/none/
+idle-expire, air-drag vy boundary (GHZ pf402 break),
+MZ prev-velocity removal, both steep hacks removed.
+
+Demos pf1994: GHZ FULL exact 7385.96,812.23 r39;
+MZ exact1072, err>24 pf1149, final3492.58,1004.11
+v432,0 g432 r14 maxx3957.99 vs cap3349.43,1004.69
+v252,0 g252 r14 maxx3957.16 (route/y/rings/maxx
+match, x overshoot143); SYZ exact896, err>24 pf1032,
+final2023.39,587.29 r3 vs cap2840.14,866.77 r23
+unchanged (pf897 idle drag unresolved).
+
+REGRESSION: act screen 18/19; SYZ2+giant records
+invalidated (deaths1, best4868/4684). Seven 90 s
+planner batches (back-truncations, upper targets)
+best6196,1408/6184,1371, x6235 death pit, no
+completion (`phase-v31/acts/`).
+
+Verification (`phase-v31/verify/final-verify.log`):
+tests191+1 both features, hostcheck0, rom-check
+19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+boot/demo hashes unchanged, SS GOAL1365/44/exit1463,
+pixel pins dc2d8ab2/f0c1153b/8d5233a5, frametimes
+mean1.998-2.051 ms, runs1/3 zero>10 ms, run2 one
+12.394 ms non-repeating spike. ROM MD5 verified.
+**Honest completeness: not complete; MZ demo route
+restored not exact, SYZ demo open, acts18/19, not a
+green push checkpoint. Local only, no git/push.**
+
+## Phase v32 — SYZ2+giant restored, acts 19/19+giant (2026-12-23, local only)
+
+Guest unchanged. Planner segment batches to lamppost
+6384,909 / mid-platform 5568,1004 from pre-drop
+prefixes all failed east-low (trap 6184,1400; nav
+field disconnected from the pocket, nav_start None).
+Elites showed the bumper-shaft climb (5365,990 r30;
+5365,867 r37); pad-only scripted sweeps from elites
+(`phase-v32/acts/sweep.py`, replay-verified per stage)
+restored both: SYZ2 COMPLETE frame 5945, signpost
+(10593,1469), deaths 0, rings 26; giant COMPLETE
+frame 6433, ss1, (10659,1385), deaths 0, rings 65.
+Replay screen 20/20 deaths 0: acts 19/19 + giant.
+
+Demo variants rejected (rerun each, guest reverted):
+MZ pf1132-49 on $2F subtype $21 platform — cap
+angle 0, friction -12, leaves dx53; port angle 6
+slope net -8, wide/sloped top held to dx78.
+Angle=0 on platform landing matched gsp pattern but
+final overshoot worsened (3495.97); + narrow/flat
+subtype $21 delayed err>24 to pf1227 but lost the
+route (final 3017.22,716.06 r7). SYZ pf897 apex
+drag is input-phase ambiguous (cap vx1197 idle no
+drag, port 1211-37=1174), no fix. Demos unchanged:
+GHZ full exact, MZ exact1072 err pf1149 final
+3492.58,1004.11 r14 maxx3957.99, SYZ exact896 err
+pf1032 final 2023.39,587.29 r3.
+
+Verification (`phase-v32/verify/final-verify.log`,
+single final run): tests191+1 both features,
+hostcheck0, rom-check 19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo hashes unchanged, SS
+GOAL1365/44/exit1463, pixel pins
+dc2d8ab2/f0c1153b/8d5233a5, frametimes mean
+2.013-2.094 ms worst 8.167 ms zero >10 ms all runs,
+act screen 20/20. ROM MD5 verified, not in source.
+**Honest completeness: not complete overall; tests
+green, GHZ demo full, MZ/SYZ demos open, acts
+19/19 + giant emerald, push-ready as a green
+checkpoint. Local only, no git/push.**
+
+## Phase v33 — $2F ROM decode, MZ err>24 pf1584, acts 16/19+giant (2026-12-23, local only)
+
+ROM-decoded $2F (`phase-v33/STATUS.md`): high nibble
+selects size entry (entry0 frame0 width64, entry1
+frame1 width64, entry2 frame2 width32), low nibble
+mover (0 static, 1-4 oscillators ranges32/48/64/96
+bit3 anti-phase, 5 sink counter+4/-2 sin>>4 max16).
+Heightmaps $B118/$B190/$B164 byte-verified, landing
+feet obj_y-h-1, standing obj_y-h, leave span
+width+11 exclusive, landing angle0/gsp=xvel, leave
+one ground step before airborne. Air-drag boundary
+vy-1024..-1 ROM-correct unchanged. Guest fixes in
+objects.rs/sonic.rs, $2F-scoped angle reset/leave,
++2 tests. Rejected: standing-top snap +1 (route
+lost), one-frame demo-input delay (GHZ/MZ/SYZ worse).
+
+Demos pf1994: GHZ FULL exact 7385.96,812.23 r39;
+MZ exact1072, err>24 pf1584 (was1149), final
+3492.54,1004.66 v432 g432 r14 maxx3957.72 vs cap
+3349.43,1004.69 v252 g252 r14 maxx3957.16
+(overshoot143, route/y/rings/maxx match); SYZ
+exact896 err>24 pf1032 final2023.39,587.29 r3
+unchanged.
+
+REGRESSION acts17/20: MZ1/2/3 records invalidated
+(best3957,765 / 1653,1036 / 1909,572), 4-lane 60s
+planner replan batches all failed (best3957,852 /
+1642,989 / 2037,658). 16/19+giant, deaths0.
+
+Verification (`phase-v33/verify/final-verify.log`,
+single final run): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged, frametimes mean1.991-2.060ms over10ms
+0/1/5 non-repeating host spikes, ROM MD5 verified.
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ acts open, not a green push checkpoint.
+Local only, no git/push.**
+
+## Phase v34 — MZ2 restored, acts 17/19+giant (2026-12-23, local only)
+
+Guest unchanged. Segment-chain replan known routes
+(`phase-v34/STATUS.md`, `acts/chain34.py` 4 lanes
+40 s/segment winner closest-to-target + pad-only
+`acts/sweep34.py` sweeps replay-verified): MZ2
+COMPLETE frame5918 signpost6243,682 deaths0 rings1
+(button1537,835, west1431,1100, bottom821,1484,
+east5237,1208, 5577,1004, 6172,678, hold-R).
+MZ1 BLOCKED wall3957,826-857 (upper4085,683,
+low-east4200,1000, momentum3650,571 chains +
+sweeps); MZ3 BLOCKED wall2037,653-684 (upper
+2800,650, low2200,1400, seesaw1800,1450 chains +
+sweeps). Screen18/20: 17/19+giant, deaths0.
+
+Demos: MZ pf1176 port jump vs cap pf1178, air
+vx+48 by pf1201, landing g940 vs880, err>8 pf1250
+err>24 pf1584, reconverges pf1747/1872, final
+overshoot143 from pf1947 wall3467,910; SYZ pf897
+cap held-right vx1197 vs port idle1174 (inputs
+~1f early). First-pair-duration load_demo variant
+rejected (GHZ7390.88 not exact, MZ err>8 pf492,
+SYZ final1973.72, SS broken), reverted. Demos
+unchanged: GHZ FULL exact, MZ exact1072 err pf1584
+final3492.54,1004.66 r14, SYZ exact896 err pf1032
+final2023.39,587.29 r3.
+
+Verification (`phase-v34/verify/final-verify.log`,
+single final run): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged, frametimes mean1.998-2.042ms worst
+7.432ms zero>10ms all runs, ROM MD5 verified,
+act screen18/20, exact GHZ1994/MZ1072/SYZ896.
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ1/MZ3 acts open, not a green push
+checkpoint. Local only, no git/push.**
+
+## Phase v35 — MZ1 wall crossed 4085,683, MZ3 lower mapped, acts 17/19+giant (2026-12-23, local only)
+
+Guest unchanged (side-hit guard tried+reverted
+unevidenced). Geometry audit (`phase-v35/audit/
+AUDIT.md`): MZ1 wall face3968 ledge y696, centre
+open y<=690, $15 sinking platforms2848-3520,744
+top~679 over slab736; east pillar x4102-4117
+y548-796, chamber y548-756, east floor y692
+x4454+. MZ3 pillar face2048 full height (upper
+target wrong), passage lower y~1450 to spikes
+2208,1492/$31@2352,1340/seesaws/lamppost3488,1772.
+Pad sweeps ~26k replays pin MZ1 3957/MZ3 2037.
+Chains parallel (`phase-v35/acts/chain35.py`):
+MZ1 3253,716 -> 3563,666 platform-top -> wall
+crossed 4051,674 -> 4085,683 f1104, east seg
+4743,680 FAILED fall back3957,852; MZ3 lower
+1525,1212, seg1850,1450 FAILED1499,1134.
+Screen18/20: 17/19+giant, deaths0. Demos
+unchanged GHZ FULL exact, MZ exact1072 err
+pf1584, SYZ exact896 err pf1032.
+
+Verification (`phase-v35/verify/final-verify.log`,
+single final run): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged, frametimes mean2.004-2.027ms worst
+6.665ms zero>10ms all runs, ROM MD5 verified,
+act screen18/20 (path bug in log, rerun file).
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ1 east/MZ3 lower acts open, not a green
+push checkpoint. Local only, no git/push.**
+
+## Phase v36 — MZ3 lower corridor reached, MZ1 east enclosed, acts 17/19+giant (2026-12-23, local only)
+
+Guest unchanged. Audit (`phase-v36/audit/AUDIT.md`):
+MZ1 ledge4085,683 chamber/pillar4102-4117
+y548-796/slab756-796 terrain-enclosed, east floor
+y692 x4454+ unreachable from ledge; plausible route
+west room/bottom corridor y~1350/east shaft x~4300
+unproven. MZ3 lower passage reached via west
+slope-drop. Chains parallel 2 lanes/act
+(`phase-v36/acts/chain36.py`) + pad sweeps, replay-
+verified deaths0: MZ1 ckpt4085,683 -> 3834,844
+f1224, then pin3841-3856,864-922; sweep LJrep west
+2090,716 alive, chain pins2572,912/2997,973. MZ3
+1525,1212 -> 1190,1212 -> 824,1233 -> 676,1356 ->
+lower corridor1290,1517 f3422, pin1355,1517 at
+$52@1296,1464/pit; sweep RJrep east1690,940 alive,
+chain2100,1450 FAILED1823,834. Screen18/20:
+17/19+giant, deaths0. Demos unchanged GHZ FULL
+exact, MZ exact1072 err pf1584, SYZ exact896 err
+pf1032.
+
+Verification (`phase-v36/verify/final-verify.log`,
+single final run): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged, frametimes mean2.024-2.074ms worst
+9.628ms zero>10ms all runs, ROM MD5 verified, act
+screen18/20 (exact-scan import bug in log, fixed
+in script; demo align included).
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ1 east/MZ3 lower-east acts open, not a green
+push checkpoint. Local only, no git/push.**
+
+## Phase v37 — MZ1 bottom entry / MZ3 pit crossing open, acts 17/19+giant (2026-12-23, local only)
+
+Guest unchanged. Audit (`phase-v37/audit/AUDIT.md`):
+MZ1 west-room floor gap2600-2728 -> slope -> bottom
+corridor y1326+ (lamppost2688,1356, lava row1328,
+monitors3664-3792,1201) -> east shaft4200-4364
+($52@4240,1032/4400,1112) -> 4743,680; $33 fallen
+2680,1102; east corridor3339,930 loops pin3957,826.
+MZ3 pit1292-1540, east floor1524 x1540-1796,
+spikes1824/1952, $52@1296,1464 s01 oscillator
+x1105-1199 only (ROM-consistent, no guest change).
+Chains parallel 2 lanes/act 45s/segment
+(`phase-v37/acts/chain37.py`) + pad sweeps
+(~700 replays), deaths0: MZ1 west2570,972 /
+east2882,950, drop2688,1350 FAILED2704,978/
+2887,939, pad pins2570,972/2965,1004; MZ3
+target1650,1500 pin1355,1517, upper1690,940
+pin1835,834, sweeps pit pin1653,1637-1724.
+Screen18/20: 17/19+giant, deaths0. Demos
+unchanged GHZ FULL exact, MZ exact1072 err
+pf1584, SYZ exact896 err pf1032.
+
+Verification (`phase-v37/verify/final-verify.log`,
+single final run): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged, frametimes mean1.996-2.055ms worst
+5.428ms zero>10ms all runs, ROM MD5 verified,
+act screen18/20 (exact-scan import bug in log,
+fixed in script; demo align included).
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ1 bottom/MZ3 lower-east acts open, not a
+green push checkpoint. Local only, no git/push.**
+
+## Phase v38 — MZ3 pit crossed to boss pin, MZ1 bottom open, acts 17/19+giant (2026-12-23, local only)
+
+Guest unchanged. Parallel segment chains
+(`phase-v38/acts/chain38.py`, 45 s/segment) + pad
+sweeps, deaths0: MZ3 pit crossed
+2402,1454 f3556 r13 (`mz3c-s0rv1.rle`), east
+5108,1885 -> 5059,1516 -> 5477,1516, boss pin
+5621,1445-1676 boss_min_hits8 (jump sweeps no
+hit), east-low6994,1917 trap. MZ1 slope/bottom
+targets FAILED pin2572,912/2704,978 ($33 top)/
+2888,938, push/roll sweeps deepest2965,1004.
+Screen18/20: 17/19+giant, deaths0. Demos
+unchanged GHZ FULL exact, MZ exact1072 err
+pf1584, SYZ exact896 err pf1032.
+
+Verification (`phase-v38/verify/final-verify.log`,
+single final run): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged, frametimes mean2.003-2.066ms worst
+5.881ms zero>10ms all runs, ROM MD5 verified,
+act screen18/20 (align/exact script-name bug in
+log, fixed and rerun after).
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ1 bottom/MZ3 boss acts open, not a green
+push checkpoint. Local only, no git/push.**
+
+## Phase v39 — MZ3 boss geometry audit, MZ1 bottom open, acts 17/19+giant (2026-12-23, local only)
+
+Guest unchanged. Boss audit (`phase-v39/audit/
+AUDIT.md`): MZ3 capsule6656,636 arena6144-6720
+base705, activation x>=5824, parked Eggman
+6784,609 st0, fight y593 dip641 x6216-6648, hit
+|dx|<28 |dy|<28. v38 pin5621,1445-1676 is below/
+west of arena, never activated, hits8 expected;
+upper route $2f5504,680 lamppost5696,616 lava
+6080/6304,760. East-low launch death7152,2118
+respawn lamppost is deaths1, not legit arrival.
+Parallel chains (`phase-v39/acts/chain39.py`,
+45 s/segment) + pad sweeps, deaths0: MZ3
+2402,1454 -> 2848,1356 -> lamppost3433,1772 ->
+east-low4579,1772 ckpte2, north/upper BLOCKED
+4341,1741/5493,1780/5621,1461, boss_min_hits8.
+MZ1 bottom BLOCKED pins2572,912-3211,926, $33
+top2704,978, sweeps deepest2965,1004. Screen
+18/20: 17/19+giant, deaths0. Demos unchanged
+GHZ FULL exact, MZ exact1072 err pf1584, SYZ
+exact896 err pf1032.
+
+Verification (`phase-v39/verify/final-verify.log`,
+single final run): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged, frametimes mean2.007-2.042ms worst
+5.997ms zero>10ms all runs, ROM MD5 verified,
+act screen18/20 (exact-scan import bug in log,
+fixed and rerun after).
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ1 bottom/MZ3 arena acts open, not a green
+push checkpoint. Local only, no git/push.**
+
+## Phase v40 — MZ3 COMPLETE via upper-mid, MZ1 bottom open, acts 18/19+giant (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug). Parallel segment chains
+(`phase-v40/acts/chain40.py`, 45 s/segment) + pad sweeps,
+deaths0, no cheats/warps: MZ3 north shaft from ckpt4579,1772
+via $71@4656,1344/$33@4880,1360 BLOCKED pins4613-5013,
+1678-1904; upper-mid branch from lamppost3433,1772 WORKED
+3770,1532 -> 3800,1196 -> 3635,1038 -> 3893,908 ->
+4013,844 -> 4274,908 -> 4610,908 -> 4809,885 -> 5185,678
+-> 5409,616 ($2F5504,680 area) -> 5587,552 (lamppost5696,616
+area) -> arena6150,684 -> 6357,716, legitimately crossing
+activation x5824 at y616-684. Iterative pad boss sweep
+(`boss40.py`) hits8->4->2->0: **MZ3 COMPLETE frame7308,
+capsule6651,632, deaths0, boss_min_hits0, rings7**
+(`phase-v40/acts/complete-mz3.rle`). MZ1 bottom still
+BLOCKED pins2570-3519,905-978 ($33 top2704,978 area),
+sweeps228+iterative990 deepest/east3509,1004, no bottom
+entry. Screen19/20: 18/19+giant, deaths0. Demos unchanged
+GHZ FULL exact, MZ exact1072 err pf1584, SYZ exact896 err
+pf1032.
+
+Verification (`phase-v40/verify/final-verify.log`, single
+final run): tests193+1 both features, hostcheck0, rom-check
+19/19 PLC189/189 music19/19 SFX49/49 DAC3/3, boot/demo/SS/
+pixel hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5),
+frametimes mean2.007-2.026ms, runs1-2 zero>10ms, run3 one
+10.161ms non-repeating spike, ROM MD5 verified, act screen
+19/20.
+**Honest completeness: not complete; MZ/SYZ demos open,
+MZ1 act open, not a green push checkpoint. Local only,
+no git/push.**
+
+## Phase v41 — MZ1 alternate branches/button audit, acts 18/19+giant (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug). Audit
+(`phase-v41/audit/AUDIT.md`): signpost6240,656;
+$31@2656,892 s80 button0 travel112 starts sunk
+y1004 top992 plugging west gap2600-2728, $33 fallen
+2680,1102, $32 button2768,1016 s80 bit0 top1014
+below walkway feet991 — never pressed in traced
+patterns, $31 stayed1004; ROM start-state/button
+reachability unproven, no guest change unevidenced.
+Parallel segment chains (`phase-v41/acts/chain41.py`
+btn/upper/east/west, 45s/segment) + pad sweeps
+(~11967 replays), deaths0, no cheats: btn2720,973
+drop BLOCKED2570-2701,905-978, upper BLOCKED
+4085,672-688, east BLOCKED3411,964, west BLOCKED
+3211,922, deepest3509,1004, no bottom1326+/east
+shaft4200-4364/4743,680. Screen19/20: 18/19+giant,
+deaths0. Demos unchanged GHZ FULL exact, MZ
+exact1072 err pf1584, SYZ exact896 err pf1032.
+
+Verification (`phase-v41/verify/final-verify.log`,
+single final run + align/exact rerun after
+script-name fix): tests193+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, boot/demo/SS/pixel hashes
+unchanged (dc2d8ab2/f0c1153b/8d5233a5), frametimes
+mean1.996-2.037ms worst8.059ms zero>10ms all runs,
+ROM MD5 verified, act screen19/20.
+**Honest completeness: not complete; MZ/SYZ demos
+open, MZ1 act open, not a green push checkpoint.
+Local only, no git/push.**
+
+## Phase v42 — MZ1 $31/$32 ROM decode + $33-button fix, acts 18/19+giant (2026-12-23, local only)
+
+ROM decode (`phase-v42/audit/AUDIT.md`, bytes direct, no source
+copied): $31 s$80 -> table $B694 pair (button0, subtype0), travel
+112, offset starts at travel (sunk y1004 top992); pressed byte
+$FFF7E0[0] rises 0.5px/f to y892, else sinks accel $70. $32
+2768,1016 s$80 -> bit0, top1014; subtype>=$80 calls $BE22, which
+scans object RAM for a $33 push block overlapping the button —
+pressed by $33, not only Sonic. Guest bug: Sonic-only press and
+$33 terrain-only floor probe fell through sunk $31 (2680,1102).
+Fix: s>=$80 button pressed by $33 centre |dx|<=16 dy-32..8
+(manager-filled ctx.push_blocks), $33 floor probe includes
+solid-object tops; +1 test
+`mz_button_32_s80_pressed_by_push_block_raises_31`, tests194+1.
+Guest trace: push $33 east on $31, falls onto button2771,997,
+$31 rises1004->892 frame3960, Sonic2759,972 deaths0. MAME
+level-select MZ1 + port inputs diverged (deaths/respawns),
+debug enable failed — no matched MAME RAM capture of push,
+honest gap. East $30-chain sweeps 3509,1004 -> 3765,972 ->
+3829,940 -> 3957,852/826 wall, planner BLOCKED east shaft
+4144,1084/4200,900 best elite3957,764; west drop is death
+shaft (bottom boundary832). Screen19/20: 18/19+giant deaths0,
+no invalidation. Demos unchanged GHZ FULL exact, MZ exact1072
+err pf1584, SYZ exact896 err pf1032.
+
+Verification (`phase-v42/verify/final-verify.log`, single final
+run): tests194+1 both features, hostcheck0, rom-check19/19
+PLC189/189 music19/19 SFX49/49 DAC3/3, boot/demo/SS/pixel
+hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5), frametimes
+mean2.027-2.067ms, runs1/3 zero>10ms, run2 two non-repeating
+spikes worst31.805ms, ROM MD5 verified, act screen19/20.
+**Honest completeness: not complete; MZ/SYZ demos open, MZ1
+act open (east shaft), not a green push checkpoint. Local
+only, no git/push.**
+
+## Phase v43 — MZ1 east shaft/upper route audit, acts 18/19+giant (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug fix). Route audit
+(`phase-v43/audit/AUDIT.md`): upper pin4085,683 east pillar4096
+top<=576, jump feet apex~602 short; $55 fireball4144,812 hurts
+Sonic at pin, knockback centre575 then falls through ledge/slab
+edge x4085.9 to death/lamppost2688,1356 — edge fall-through
+noted, not fixed without ROM/MAME evidence. Lower east ends
+$2F@3936,920 top870 Sonic3957,852, wall3968 top720 ledge696
+x3984-4056, jump feet apex~770 ~50px short. Shaft chamber
+$31@4144,1084 s11 travel160 / 4176,860 s23 travel120 /
+4288,828 s02 travel80, floor slab1024-1040 gap x4200-4344 to
+bottom $46 y1328 (bottom below chamber, no west entry).
+Parallel segment chains + pad sweeps (bottom3950,1296 /
+upper3520,700 / east4200,800,4400,760 / ledge4050,683,
+fireball-timing/roll-under/runup) all BLOCKED, best
+3840,751 and 3957,731, deaths0 in planner lanes, no cheats.
+Screen19/20: 18/19+giant deaths0, MZ1 incomplete signpost
+6240,656. Demos unchanged GHZ FULL exact pf1994, MZ exact1072
+err pf1584 final3492.54,1004.66, SYZ exact896 err pf1032.
+
+Verification (`phase-v43/verify/final-verify.log`, single final
+run): tests194+1 both features, hostcheck0, rom-check19/19
+PLC189/189 music19/19 SFX49/49 DAC3/3, boot/demo/SS/pixel
+hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5), frametimes
+mean2.053-2.093ms worst8.454ms zero>10ms all runs, ROM MD5
+verified, act screen19/20.
+**Honest completeness: not complete; MZ/SYZ demos open, MZ1
+act open (east wall/shaft), not a green push checkpoint. Local
+only, no git/push.**
+
+## Phase v44 — MZ1 wall/batbrain/bottom audit, acts 18/19+giant (2026-12-23, local only)
+
+Guest unchanged (no evidenced bug fix). Audit
+(`phase-v44/audit/AUDIT.md`): $55 is Batbrain, not fireball;
+4144/4208,812 swoop hurts pin4085,683 ~f1305/f1465, fall-through
+x4085.9 death — ledge696 ends x4056, sensors x4076/4094 straddle
+slope/pillar corner, geometrically consistent, not fixed. Pillar
+chunk$20 entry$4003 LRB-solid, west4096-4112/east4336-4352 bridge
+top496, jump apex centre~596-602 short; lower wall3968 top720 vs
+$2F3936 top870 apex feet~770, $2F3872 s23 osc64 top871-935 carry
+insufficient. Chamber $31 s11/s23/s02 + $71 top992 enclosed except
+slab gap4192-4344 to bottom. Upper $54/$2F y744-760 chain is
+already upper1103 route to pin; entry from risen $31 impossible.
+Batbrain bounce sweep648 pad replays best_x4085 none east; bottom
+drop sweep819 deaths0 best2690,1100 on $33, east sweep390/planner
+bot2 BLOCKED2696,1105 deaths east; chains bot/upper/east BLOCKED
+(east planner false-complete at pin). MAME matched attempt:
+level-select D6=MZ1 corrected (real zone2; v42 D5 was LZ3),
+upper1103 offset1130 aligns f200/230/370 within ~12px then
+diverges hurt x~950, no matched pin capture — honest gap.
+Screen19/20: 18/19+giant deaths0, MZ1 incomplete. Demos unchanged
+GHZ FULL exact pf1994, MZ exact1072 err pf1584, SYZ exact896 err
+pf1032.
+
+Verification (`phase-v44/verify/final-verify.log`, single final
+run + exact-scan rerun after import fix): tests194+1 both
+features, hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), frametimes mean2.020-2.050ms,
+run1 one 10.699ms non-repeating spike, runs2-3 zero>10ms,
+ROM MD5 verified, act screen19/20.
+**Honest completeness: not complete; MZ/SYZ demos open, MZ1
+act open (east wall/chamber), not a green push checkpoint. Local
+only, no git/push.**
+
+## Phase v45 — MZ1 DynScrResize bottom1280 fix, acts 18/19+giant (2026-12-23, local only)
+
+Guest fix evidenced: MZ1 bottom corridor (floor1266-1376,
+lamppost2688,1356) was below old latched death line
+832+288=1120 (east drop died2719,1123, lamppost respawn
+died again). ROM DynScrResize MZ1 handler $6FA2 byte-
+decoded (`phase-v45/audit/AUDIT.md`, probes.txt): entry0
+bottom464/544/832 by camx1792/3328, camy>=832 entry1;
+entry1 west-bottom camx<2704 top/bottom832/1280,
+camy>=880 entry2<->entry1, east camx>=2704/3584 entry2
+code stage-1; entry3 camx>=3696 bottom1280, >=5168
+528 (entry3 transition unreachable as decoded, honest
+gap). Chamber/pillar collision + $31 s11/s23/s02 lift
+sequence bottom-east mapped (gap4192-4352, east slot
+796-864). Fix `mz1_dyn()` + checkpoint_dyn save/restore,
++1 test tests195+1. Death ROM $13828 y>bottom+224 noted,
+guest +288 unchanged pending re-verify. Old ckpt-risen/
+drop prefixes invalidated (west return y927 resets
+stage, deaths4); low1600 3578,972 entry1 west sweep98
+best3338,1004, planner west/west-upper BLOCKED3467,
+east seg3868,906 then BLOCKED3957,852. Screen19/20:
+18/19+giant deaths0, MZ1 incomplete. Demos unchanged
+GHZ FULL exact pf1994, MZ exact1072 err pf1584, SYZ
+exact896 err pf1032.
+
+Verification (`phase-v45/verify/final-verify.log`, single
+final run): tests195+1 both features, hostcheck0,
+rom-check19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+SS/pixel hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5),
+frametimes mean2.075-2.095ms, run1 zero>10ms, runs2-3
+non-repeating spikes worst33.990ms, ROM MD5 verified,
+act screen19/20.
+**Honest completeness: not complete; MZ/SYZ demos open,
+MZ1 act open (west-low return/bottom-east), not a green
+push checkpoint. Local only, no git/push.**
+
+## Phase v46 — MZ1 COMPLETE bottom-east, acts 19/19+giant (2026-12-23, local only)
+
+West-low return solved pad-only: ckpt-low1600
+3578,972 hop-cycle sweep252 (207 deaths0) west room
+2570,972 past $30 chain3168-3552,920; push $33 onto
+$32 button2768,1019, ride $31 1004->892 (2641,861).
+Guest fix evidenced: ROM DynScrResize MZ1 entries
+$6FBA/$6FEA/$702E/$7050 re-decoded
+(`phase-v46/audit/AUDIT.md`): entry1 east camx>=2704/
+3584 stays entry1 (v45 returned entry0), entry2
+camy<880->entry1, camy>=1280->entry3, else stays
+entry2 bottom1280 (v45 returned entry1, entry3
+unreachable). `mz1_dyn()` corrected, test updated
+195+1. Planner segment chains + pad sweeps
+(`phase-v46/acts/chain46.py`): bottom-east4192,1113
+deaths0, gap4096-4224, $31 lifts s11 4153,1075 /
+$71 4196,973 / s23 4190,909 / s02 4283,877, east
+slot4452,780, signpost6241,668. **MZ1 COMPLETE
+frame4929 deaths0 rings8** (`complete-mz1.rle`).
+Screen20/20: 19/19+giant deaths0. Demos unchanged
+GHZ FULL exact pf1994, MZ exact1072 err pf1584, SYZ
+exact896 err pf1032.
+
+Verification (`phase-v46/verify/final-verify.log`,
+single final run): tests195+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), frametimes
+mean2.013-2.037ms zero>10ms all3 runs worst7.277ms,
+ROM MD5 verified, act screen20/20.
+**Honest completeness: acts 19/19+giant green; not
+complete overall — MZ/SYZ demos open, residual
+approximations, no signed package/catalog. Local
+only, no git/push.**
+
+## Phase v47 — demos audited, approximations closed, acts 19/19+giant (2026-12-23, local only)
+
+Demo audit (`phase-v47/audit/AUDIT.md`, exact-state
+wide offset): GHZ FULL exact1377/1796 last1994 final
+7385.96,812.23 r39; MZ exact409 last1072 err>24
+pf1584 final3492.54,1004.66 r14 vs capture
+3349.43,1004.69 overshoot143, jump pf1176 vs
+capture1178, slope pf1073 gsp snapshot-phase;
+SYZ exact590 last896 err>24 pf1032, pf897 idle-drag
+(capture air-accel+24+drag vx1197, port drag-only
+1174; demo right pair cum674-697, idle698).
+1-frame demo-input delay variant tested and
+rejected (SYZ exact+1f only, MZ last1072->757,
+GHZ final worse). Demos unchanged, MZ/SYZ open.
+
+Approximations ROM-decoded (bytes direct, m68k
+disassembly, no source copied) and closed: death
+target bottom+224 (ROM $13826 $F72E+$E0; was
+current+288); $4E lava wall ($F05E, MZ2 592,1472:
+child x-128, trigger |dx|<192 |dy|<96, chase
+xvel$180 to x1696, SolidObject d1$2B d2$18, hurt);
+$35 chain ($B1DC: $2F sink counter32 spawn x-64
+base+5 sfx$C8, +1px/f heightmap walk, static copy
+every 8px to +132, react$8B); harpoon sfx $AE
+($122D6) bound via ObjEvent::Sfx. $33 raft
+($BF90 MZ1 x[$A20,$AA1) y=$F7A4-28, $31 coupling)
+already modelled via solid-top floor probe (v42);
+slide flag/chunk behaviour already modelled.
++2 tests, tests197+1.
+
+$4E invalidated MZ2 record (wall catch death
+f2182@821,1484); jump splice f2080 + planner
+segment chain + hold-right replanned MZ2 COMPLETE
+frame5592 deaths0 rings4 (`phase-v47/acts/
+complete-mz2.rle`). Screen20/20: 19/19+giant
+deaths0.
+
+Verification (`phase-v47/verify/final-verify.log`,
+single final run): tests197+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44,
+frametimes mean2.014-2.078ms runs1-2 zero>10ms
+run3 two non-repeating spikes worst16.207ms,
+ROM MD5 verified, act screen20/20.
+**Honest completeness: acts 19/19+giant green;
+not complete overall — MZ/SYZ demos open, residual
+approximations, no signed package/catalog. Local
+only, no git/push.**
+
+## Phase v48 — ROM air/ground accel+drag order, demos unchanged, acts invalidated (2026-12-23, local only)
+
+ROM decode (`phase-v48/audit/AUDIT.md`, bytes direct, m68k
+disassembly, no source copied): demo input $3FD0 writes
+$F604/$F605, first pair D calls (init $F792=D-1), later
+pairs D+1; Sonic $12C58 copies $F604->$F602 if $F7CC==0,
+loop order VInt-wait -> demo -> objects (same-frame).
+First-pair-D variant tested/rejected (GHZ exact1377
+offset+1, MZ 409->362 last915, SYZ 590->589 last895;
+cf. v34/v47 rejections). SYZ pf897 idle-drag and MZ jump
+pf1176 vs capture1177 remain 1-step transition offsets,
+no global timing change evidenced. Demos unchanged:
+GHZ FULL exact1377/1796 last1994 final7385.96,812.23 r39,
+MZ exact409 last1072 err>24 pf1584 final3495.56,1004.72
+r14 vs capture3349.43,1004.69, SYZ exact590 last896
+err>24 pf1032 final2023.39,587.29 r3.
+
+Air $13248: only status bit4 (roll jump $13490/$137BA)
+blocks air accel; $3E control lock is ground/roll only
+($12EC4/$1316A), port air lock fixed. Left-then-Right
+sequential, add-then-clamp to +-top (clamp-down above
+top), drag after accel only -1024<=vy<0 vx-=vx>>5
+(SYZ 1211+24-38=1197). Ground $1307E/$130EA same
+sequential clamp-down; slope $134D4/$1350A no top cap
+(GHZ pinned1536 is accel clamp), rolling uphill delta>>2.
++2 tests, tests199+1.
+
+Acts: records exploited above-top speed holding toward
+motion; screen20 1/20 (FZ only) after air fix alone and
+with ground/slope bundle. Replan 19/19+giant required,
+not done in this credit-low batch.
+
+Verification (`phase-v48/verify/final-verify.log`, single
+final run after test-expectation fix): tests199+1 both
+features, hostcheck0, rom-check19/19 PLC189/189
+music19/19 SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44,
+frametimes mean2.029-2.049ms zero>10ms all3 runs worst
+6.473ms hash896e7456, ROM MD5 verified, act screen1/20,
+demo exact-wide as above.
+**Honest completeness: physics more ROM-accurate, demos
+GHZ exact / MZ+SYZ open, acts NOT green (1/20, replan
+required), residual approximations, no signed
+package/catalog. Local only, no git/push.**
+
+## Phase v49 — acts replan after v48 clamp fix, 6/20 (2026-12-23, local only)
+
+Guest unchanged (v48 ROM air/ground clamp fix kept).
+Planner segment chains (plan5, 2 param lanes/act, 2 acts
+parallel, checkpoint per segment/completion in
+`phase-v49/acts/`), targets from old-record trace route
+points + lampposts + historical known-route target lists
+(MZ/LZ/SLZ/SBZ) + signpost/capsule/giant goals; elite-accept
+(replay-verified deaths0 within 260px of target) and pad-only
+sweeps (hold/jump-repeat/boss jump-period patterns), no
+cheats/warps. Restored replay-verified deaths0: GHZ1
+frame2310 r50, GHZ2 frame1786 r25, GHZ3 frame4664 boss0
+r29 (boss jump-period sweep + capsule sweep), SYZ2
+frame3617 r49 (bumper-shaft segment 5365,867->6384,909),
+SLZ2 frame2533 r34, FZ frame1026 boss0 (kept). Screen
+6/20 (`acts/replay-screen-v49.txt`).
+Still blocked (best checkpoint/elite): MZ1 west-room/
+button entry (east wall3957,852 elites), MZ2 bottom drop
+900,1493 (pin798,1138), MZ3 pit 2488,1900 (pin2037,1281),
+SYZ1 east walls1973,392/560,928, SYZ3 boss approach
+(elites10905,1111 deaths>0 replay), LZ1 $61/$62 upper
+4853,669, LZ2 2000,700, LZ3 1700,1000 (fall2320,2142),
+SLZ1 over-wall3829,661, SLZ3 east wall2671,1641, SBZ1
+dead-state1265,1100, SBZ2 teleporter1940,912, SBZ3
+2480,242, giant (SYZ2 ckpt16 r48 at10511,1213, need
+>=50 rings at giant10688,1152; signpost completion is
+not giant, ss must be >=1).
+Verification (`phase-v49/verify/final-verify.log`, single
+final run): tests199+1 both features, hostcheck0,
+rom-check19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+SS/pixel hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5),
+SS GOAL1365 rings44, demos unchanged GHZ FULL exact1377/
+1796 last1994 final7385.96,812.23 r39, MZ exact409 last
+1072 err>24 pf1584 final3495.56,1004.72 r14, SYZ exact590
+last896 err>24 pf1032 final2023.39,587.29 r3, frametimes
+mean2.005-2.043ms runs2-3 zero>10ms run1 one24.086ms
+non-repeating spike hash896e7456, ROM MD5 verified, act
+screen6/20.
+**Honest completeness: acts NOT green (6/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v50 — acts replan, 11/20 (2026-12-24, local only)
+
+Guest unchanged (v48 ROM air/ground clamp fix kept).
+Planner segment chains (plan5, 2 param lanes/act, 2 acts
+parallel, checkpoint per segment/completion in
+`phase-v50/acts/`) + elite-accept + pad sweeps, no
+cheats/warps; rounds: v49-ckpt continuations, scratch
+chains, alternate-route targets, truncated prefixes.
+Restored replay-verified deaths0: giant frame3575 ss1
+r51 (rings-weight planner to ckpt17 10616,1218 r51 +
+jump sweep), LZ1 frame3770 r2 ($61/$62 chain to
+6613,236 + hold-R), SYZ1 frame2927 r18 (scratch chain
+8989,706 + hold-R), LZ2 frame2692 r8 (lower route
+4321,1004 + hold-R), SBZ1 frame4113 r1 (low route
+8742,844 + hold-R); kept GHZ1/2/3, SYZ2, SLZ2, FZ.
+Screen 11/20 (`acts/replay-screen-v50.txt`).
+Still blocked (best checkpoint/pin): MZ1 west-room
+2570,972 (east wall3957), MZ2 bottom1226,1484
+(pin1103,1138), MZ3 pit1600,1500 (pin1499,1211),
+SYZ3 pin5877,396, LZ3 fall2305,2124, SLZ1 wall
+3829,686, SLZ3 pin2805,946 (upper2641,1060), SBZ2
+tube-exit pin1824,402 (teleporter 1940,1680 ->
+1940,396; target1940,912 was wrong), SBZ3 pin
+4341,1181.
+Verification (`phase-v50/verify/final-verify.log`,
+single final run): tests199+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44,
+demos unchanged GHZ FULL exact1377/1796 last1994
+final7385.96,812.23 r39, MZ exact409 last1072 err>24
+pf1584 final3495.56,1004.72 r14, SYZ exact590 last896
+err>24 pf1032 final2023.39,587.29 r3, frametimes
+mean2.023-2.086ms zero>10ms all3 runs worst8.148ms
+hash896e7456, ROM MD5 verified, act screen11/20.
+**Honest completeness: acts NOT green (11/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v51 — acts replan, 13/20 (2026-12-24, local only)
+
+Guest unchanged (v48 ROM air/ground clamp fix kept).
+Planner segment chains (plan5, 2 param lanes/act, 2 acts
+parallel, 8 param variants, elite-accept, checkpoint per
+segment/completion in `phase-v51/acts/`) + pad sweeps /
+push sweeps / boss sweep, no cheats/warps; rounds: fine
+targets from v50 ckpts, route-corrected MZ button/west/
+pit routes (PLAN v17/v40/v46), elite200 continuations,
+targeted east/boss/push. Restored replay-verified
+deaths0: SLZ1 frame2785 r36 (elite4689,400 east chain
+to signpost8289,588), MZ2 frame4313 r0 (button/west/
+pit ckpt710,1356, pushRJrep sweep to3829,1204, east
+chain to6148,684 + hold-R signpost6241,682); kept
+GHZ1/2/3, SYZ1/2, LZ1/2, SLZ2, SBZ1, FZ, giant.
+Screen 13/20 (`acts/replay-screen-v51.txt`).
+Still blocked (best checkpoint/pin): MZ1 east3957,852
+(west2570,972 not entered), MZ3 pin2037,1276
+(upper-mid3433,1772 not reached), SYZ3 boss arena
+11693,1357 boss_min_hits8 (boss sweep hits8->3/4 then
+deaths), LZ3 7029,268 (signpost8400,187), SLZ3 pin
+2805,928, SBZ2 tube-exit1941,396 (east2400,600),
+SBZ3 pin4033,1071 (capsule3728,120).
+Verification (`phase-v51/verify/final-verify.log`,
+single final run): tests199+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44,
+demos unchanged GHZ FULL exact1377/1796 last1994
+final7385.96,812.23 r39, MZ exact409 last1072 err>24
+pf1584 final3495.56,1004.72 r14, SYZ exact590
+last896 err>24 pf1032 final2023.39,587.29 r3,
+frametimes mean1.997-2.041ms zero>10ms all3 runs
+worst4.570ms hash896e7456, ROM MD5 verified, act
+screen13/20.
+**Honest completeness: acts NOT green (13/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v52 — acts replan, 14/20 (2026-12-24, local only)
+
+Guest unchanged (v48 ROM air/ground clamp fix kept).
+Planner segment chains (plan5, 2 param lanes/act, 2 acts
+parallel, 8 param variants, elite-accept<=320, checkpoint
+per segment/completion in `phase-v52/acts/`) + pad sweeps
++ boss52 beam (deaths penalized, short stages), no
+cheats/warps; rounds: best-ckpt continuations, truncated
+prefixes, scratch chains, targeted MZ3/SYZ3. Restored
+replay-verified deaths0: LZ3 frame6202 r1 (boss52 from
+v51 sweep elite8944,252, capsule8408,184; boss auto-
+defeats, hits8); kept GHZ1/2/3, MZ2, SYZ1/2, LZ1/2,
+SLZ1/2, SBZ1, FZ, giant. Screen 14/20
+(`acts/replay-screen-v52.txt`). Note: first planner pass
+invalid (binary rebuilt without dev-tools by v51 verify);
+rebuilt `--features dev-tools` and reran all rounds.
+Still blocked (best checkpoint/pin): MZ1 east3957,857
+(west2570,972 not entered), MZ3 elite5621,1534 /
+5170,1179, pit5599,1443 (past pin2037,1276), SYZ3 boss
+arena11693,1357 hits8->3 deaths0 then deaths, SLZ3 pin
+2805,944, SBZ2 tube-exit1941,396, SBZ3 pin4033,1070.
+Verification (`phase-v52/verify/final-verify.log`, single
+final run): tests199+1 both features, hostcheck0,
+rom-check19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+SS/pixel hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5),
+SS GOAL1365 rings44, demos unchanged GHZ FULL exact1377/
+1796 last1994, MZ exact409 last1072 err pf1584, SYZ
+exact590 last896 err pf1032, frametimes mean2.047-2.071ms
+zero>10ms all3 runs worst7.309ms hash896e7456, ROM MD5
+verified, act screen14/20.
+**Honest completeness: acts NOT green (14/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v53 — acts replan, 15/20 (2026-12-24, local only)
+
+Guest unchanged (v48 ROM air/ground clamp fix kept).
+Planner segment chains (plan5, 2 param lanes/act, 2 acts
+parallel, 8 param variants, elite-accept<=320, checkpoint
+per segment/completion in `phase-v53/acts/`) + pad sweeps
++ boss53 beam (deaths penalized, short stages, wider grid)
++ capsule grids, no cheats/warps; rounds r1/r2/r4:
+best-ckpt continuations, truncated prefixes, targeted
+MZ1 button2771,997 / MZ3 pit-escape / low routes.
+Restored replay-verified deaths0: SYZ3 frame6975 r1
+(boss53 beam hits6/rings8 -> hits2, truncated-prefix
+retry boss dead hits0 frame6499, capsule grid west-jump
+to capsule11746,1305); kept GHZ1/2/3, MZ2, SYZ1/2,
+LZ1/2/3, SLZ1/2, SBZ1, FZ, giant. Screen 15/20
+(`acts/replay-screen-v53.txt`).
+Still blocked (best checkpoint/pin): MZ1 east3957,852
+(button2771,997 elite-accept only, west2570 not entered),
+MZ3 pit5599,1443 / 5359,1168 (east-low elite6094,1916),
+SLZ3 pin2805,944, SBZ2 tube-exit1941,396, SBZ3 pin
+4033,1070 (west3443,492 blocked).
+Verification (`phase-v53/verify/final-verify.log`, single
+final run): tests199+1 both features, hostcheck0,
+rom-check19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+SS/pixel hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5;
+dumps c9343681/02736f12/a653d549), SS GOAL1365 rings44,
+demos unchanged GHZ FULL exact1377/1796 last1994, MZ
+exact409 last1072 err pf1584, SYZ exact590 last896 err
+pf1032, frametimes mean2.045-2.104ms zero>10ms all3 runs
+worst7.844ms hash896e7456, ROM MD5 verified, act
+screen15/20.
+**Honest completeness: acts NOT green (15/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v54 — acts replan, 15/20 (2026-12-24, local only)
+
+Guest unchanged (v48 ROM air/ground clamp fix kept).
+Dev-tools rebuilt before planner. Planner segment chains
+(plan5, 2 param lanes/act, 2 acts parallel, 8 param
+variants, elite-accept<=320, checkpoint per segment/
+completion in `phase-v54/acts/`) + pad sweeps, no
+cheats/warps; rounds r1/r2/r4 + targeted MZ3/SLZ3 pair:
+best-ckpt continuations, truncated prefixes, finer east/
+west/button/low targets. No new completion; kept GHZ1/2/3,
+MZ2, SYZ1/2/3, LZ1/2/3, SLZ1/2, SBZ1, FZ, giant.
+Screen 15/20 (`acts/replay-screen-v54.txt`).
+Progress/blocked (best checkpoint/pin): MZ1 east3957,852
+(best_x4085,683 ckpt615, west/button2771,997 elite only),
+MZ3 5875,935 ckpt523 (past pit5599, blocked 6400,750),
+SLZ3 2988,815 ckpt601 (past pin2805, blocked 3400,900),
+SBZ2 tube-exit1941,396, SBZ3 west3445,1038 ckpt500
+(pin4033,1070, blocked 3443,700/550).
+Verification (`phase-v54/verify/final-verify.log`, single
+final run): tests199+1 both features, hostcheck0,
+rom-check19/19 PLC189/189 music19/19 SFX49/49 DAC3/3,
+SS/pixel hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5),
+SS GOAL1365 rings44, demos unchanged GHZ FULL exact1377/
+1796 last1994, MZ exact409 last1072 err pf1584, SYZ
+exact590 last896 err pf1032, frametimes mean2.003-2.033ms
+zero>10ms all3 runs worst4.737ms hash896e7456, ROM MD5
+verified, act screen15/20.
+**Honest completeness: acts NOT green (15/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v55 — acts replan, 15/20 (2026-12-24, local only)
+
+Guest unchanged (v48 ROM air/ground clamp fix kept).
+Dev-tools rebuilt before planner. Planner segment chains
+(plan5, 2 param lanes/act, 2 acts parallel, 8 param
+variants, elite-accept<=320, checkpoint per segment/
+completion in `phase-v55/acts/`) + pad sweeps, no
+cheats/warps; rounds r1/r2/r4 from best v54 checkpoints
++ truncated prefixes + west/low alternates. No new
+completion; kept GHZ1/2/3, MZ2, SYZ1/2/3, LZ1/2/3,
+SLZ1/2, SBZ1, FZ, giant. Screen 15/20
+(`acts/replay-screen-v55.txt`).
+Progress/blocked (best checkpoint/pin): MZ1 east3957,852
+(best_x4085,683 ckpt610/615, west/button2771,997 elite
+only, blocked 4452,780), MZ3 5877,912 ckpt531 (5875,935
+ckpt523, blocked 6250,800/6400,750), SLZ3 2988,815
+ckpt600/601 (blocked 3350,900/3400,900), SBZ2
+tube-exit1941,396 ckpt600, SBZ3 west3447,1041 ckpt601
+(3445,1038 ckpt500, blocked 3443,650/700).
+Verification (`phase-v55/verify/final-verify.log`, single
+final run): tests199+1 both features, hostcheck0,
+rom-check19/19 PLC189/189 music19/19 SFX49/49,
+SS/pixel hashes unchanged (dc2d8ab2/f0c1153b/8d5233a5),
+SS GOAL1365 rings44, demos unchanged GHZ FULL exact1377/
+1796 last1994, MZ exact409 last1072 err pf1584, SYZ
+exact590 last896 err pf1032, frametimes mean2.062-2.128ms
+hash896e7456, runs1/3 zero>10ms worst6.551/5.912ms,
+run2 host-spike cluster 9 frames>10ms worst15.070ms
+(non-repeating across runs, guest unchanged), ROM MD5
+verified, act screen15/20.
+**Honest completeness: acts NOT green (15/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v56 — route audit + acts replan, 16/20 (2026-12-24, local only)
+
+Guest unchanged (no evidenced bug; audit
+`phase-v56/audit/AUDIT.md` placements+probe: MZ1 east
+shaft $31 lifts 4144,1084/4176,860/4288,828 + $55
+4144,812 + $71 4208,1008, MZ3 lamppost5696,616/arena
+6144-6720/$54 6080,760, SLZ3 springs 2808,976/3120,504
+high route, SBZ2 teleporter2196,400 east of tube-exit
+1941,396 but terrain wallR11 blocks direct east, SBZ3
+$61 3664,784/3728,944 ride). Dev-tools rebuilt first.
+Planner segment chains (plan5, 2 param lanes/act, 2 acts
+parallel, 8 param variants, elite-accept<=320,
+checkpoint per segment/completion in `phase-v56/acts/`)
++ pad sweeps, rounds r1/r2 mechanism targets, no
+cheats/warps. Restored MZ1 COMPLETE frame3064 deaths0
+rings8 signpost6242,668 (tight shaft targets
+4176,860/4288,828/4452,780 -> ckpt523 6117,683 +
+hold-R sweep); kept GHZ1/2/3, MZ2, SYZ1/2/3, LZ1/2/3,
+SLZ1/2, SBZ1, FZ, giant. Screen 16/20
+(`acts/replay-screen-v56.txt`).
+Still blocked: MZ3 5877,912 (blocked arena6080,760),
+SLZ3 2988,815 (blocked spring3120,504), SBZ2 tube
+1941,396 (blocked teleporter2196,400), SBZ3 west
+3447,1041 (blocked $61 3664,784/3728,944).
+Verification (`phase-v56/verify/final-verify.log`,
+single final run): tests199+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44,
+demos unchanged GHZ FULL exact1377/1796 last1994,
+MZ exact409 last1072 err pf1584, SYZ exact590 last896
+err pf1032, frametimes mean2.040-2.052ms hash896e7456,
+runs1-2 zero>10ms, run3 one non-repeating 23.368ms
+host spike (guest unchanged), ROM MD5 verified, act
+screen16/20.
+**Honest completeness: acts NOT green (16/20, replan
+continuing), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local only,
+no git/push.**
+
+## Phase v57 — acts replan, 19/20 (2026-12-24, local only)
+
+Guest unchanged (no evidenced bug; audit
+`phase-v57/audit/AUDIT.md` placements+trace: MZ3 high
+route $13 5288,728/$2f 5504,680/lamppost5696,616,
+SLZ3 $60 2432,1088/side-spring2808,976/top-spring
+3120,504 then lamppost7928,716, SBZ3 east-low $61
+3824,1200/3728,944, SBZ2 $6e is electric spark not
+door, wall east of tube-exit1941,396 is terrain).
+Dev-tools rebuilt first (binary was non-dev after v56
+verify). Planner segment chains (plan5, 2 param
+lanes/act, 2 acts parallel, 8 param variants,
+elite-accept<=320, checkpoint per segment/completion
+in `phase-v57/acts/`) + pad sweeps + boss57 beam,
+rounds r1-r4 mechanism targets/truncated prefixes,
+no cheats/warps. Restored MZ3 COMPLETE frame7130
+deaths0 boss0 capsule6643,632 rings8 (high route to
+arena6605,684 + boss57), SLZ3 COMPLETE frame5474
+deaths0 boss0 capsule8705,664 rings18 (spring high
+route to arena8646,716 + boss57), SBZ3 COMPLETE
+frame4635 deaths0 rings45 ($61 chain from east-low);
+kept GHZ1/2/3, MZ1/2, SYZ1/2/3, LZ1/2/3, SLZ1/2,
+SBZ1, FZ, giant. Screen 19/20
+(`acts/replay-screen-v57.txt`).
+Still blocked: SBZ2 tube1941,396 (blocked
+teleporter2196,400; over-wall elite1887,303 and
+teleporter1940,912 routes blocked).
+Verification (`phase-v57/verify/final-verify.log`,
+single final run): tests199+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44,
+demos unchanged GHZ FULL exact1377/1796 last1994,
+MZ exact409 last1072 err pf1584, SYZ exact590
+last896 err pf1032, frametimes mean2.006-2.049ms
+hash896e7456, runs2-3 zero>10ms, run1 two
+non-repeating host spikes worst28.496ms (guest
+unchanged), ROM MD5 verified, act screen19/20.
+**Honest completeness: acts NOT green (19/20, SBZ2
+open), demos GHZ exact / MZ+SYZ open, residual
+approximations, no signed package/catalog. Local
+only, no git/push.**
+
+## Phase v58 — SBZ2 route audit + completion, 20/20 (2026-12-24, local only)
+
+Guest unchanged (no evidenced bug; audit
+`phase-v58/audit/AUDIT.md` placements+trace+teleporter
+table: 2196,400 is s02 teleporter DESTINATION
+1940,912->2196,400, east wall of tube-exit1941,396 is
+terrain by design, $6e sparks not doors; chain s00
+1940,1680->1940,396, WEST over $69 trapdoors to s01
+148,400->148,908, east to s02, east upper to
+4368,241, drop s04 4500,912->3988,1424, s05
+4756,1680->4756,1168, east signpost7904,1444).
+Dev-tools rebuilt first. Pad probes (wait120+LJrep
+west trapdoor timing deaths0 to 146,908; Rhop east
+through s02 to 3957,559) + planner segment chains
+(plan5, 2 param lanes/job, 2 jobs parallel, 8 param
+variants, elite-accept<=320, checkpoint per segment/
+completion in `phase-v58/acts/`) + pad sweeps, rounds
+r1 upper/lower + r2 drop-chain, no cheats/warps.
+Restored SBZ2 COMPLETE frame5079 deaths0 signpost
+7906,1457 rings1; kept other 19. Screen 20/20
+(`acts/replay-screen-v58.txt`).
+Verification (`phase-v58/verify/final-verify.log`,
+single final run): tests199+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44,
+demos unchanged GHZ FULL exact1377/1796 last1994,
+MZ exact409 last1072 err pf1584, SYZ exact590
+last896 err pf1032, frametimes mean2.017-2.078ms
+hash896e7456 zero>10ms all runs, ROM MD5 verified,
+act screen20/20.
+**Honest completeness: acts green 20/20, demos GHZ
+exact / MZ+SYZ open, residual approximations, no
+signed package/catalog. Local only, no git/push.**
+
+## Phase v59 — MZ + SYZ demo divergence audit (2026-12-24, local only)
+
+Frame-for-frame vs capture RAM (lag model: snapshot
+phase artefacts, logic 0/1/2 steps avg1, no dropped
+steps modelled). One ROM-evidenced guest fix: air
+angle rotation ROM $13588 signed-byte rotate toward
+0 by 2 with sign-crossing clamp to 0 (port rotated
+angle $80 down to $7E; ROM gives $82). Demos/acts/
+hashes unchanged by it.
+MZ: exact through pf1072 (409/1796), first err>24
+pf1584, final port3495.56,1004.72 r14 maxx3957.20
+vs capture3349.43,1004.69 r14 maxx3957.16. First
+exact-state break pf1073 is snapshot phase, proven:
+pf1072 both2194.039,517.465 v458,458 g648 ang$20;
+pf1073 pos/vel exact2195.855,518.281 v465,465 but
+capture g668 vs physics g658 (slope22-friction12
+idle locked); capture gsp stays port+10 to pf1094,
+reconverges pf1098 g1250/pf1107-1108 g1370. Extra
++10 was v18 hack, removed v31 (poisoned ledge
+pf1146) — do not re-add. Error median1-3.4px
+pf1100-1550, route/y/rings/maxx match; final x
+overshoot ~146 is late accumulation: pf1880-1912
+within0.375-0.875px, pf1913-1935 wall shaft at
+x3467, port vx lags capture72 (3 air-accel steps)
+during Left+button air move and repeatedly wall-
+hits vx0 from pf1935 while capture clears west;
+port then runs right, y/rings reconverge. No single
+ROM-evidenced step fix found; not tuned.
+SYZ: exact through pf896 (590/1796), first err>24
+pf1032, final port2023.39,587.29 r3 vs capture
+2840.14,866.77 r23. First sustained divergence
+pf897 proven 1-step input-phase ambiguity: stream
+Right pf873-896, idle pf897-919, capture held RAM
+Right->idle pf897, pf896 both1420.555,125.316
+vx1211 vy-56 g-1904 r13; pf897 capture vx1197 =
+1211+24-(1235>>5) (Right accel then drag), port
+vx1174 = 1211-(1211>>5) (idle drag only). Other
+idle apex drags match port (GHZ pf847 552->535,
+pf1497 1031->999) and other transitions align
+(SYZ pf656/pf776, MZ pf330/337/344), $F7C0-$F7CF
+all zero in captures, demo pressed=held already
+modelled (prev_bits=0), ROM air accel $13248 only
+roll-jump bit4 blocks (st02, bit4=0). Global timing
+shifts and bumper-lock variants already rejected
+v31/v32/v34/v47/v48 — do not re-try without new
+evidence. vx-23 grows, route lost pf1028-1032
+landing/jump (capture jumps pf1030, port lands
+pf1031 jumps pf1032, dy+20.6 sustained).
+Verification (`phase-v59/verify/final-verify.log`,
+single final run): tests199+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 rings44
+exit1463, GHZ FULL exact1377/1796 last1994 final
+7385.96,812.23 v1260,-2688 g4360 r39, MZ/SYZ as
+above, frametimes mean2.017-2.035ms worst6.169ms
+zero>10ms all runs hash896e7456, ROM MD5 verified,
+act screen20/20 deaths0 (`acts/replay-screen-v59.txt`).
+**Honest completeness: acts green 20/20, demos GHZ
+exact / MZ+SYZ open (divergences precisely recorded
+above, no evidenced fix), residual approximations,
+no signed package/catalog. Local only, no git/push.**
+
+## Phase v60 — MZ wall-shaft SolidObject bonk + approximations (2026-12-24, local only)
+
+MZ pf1913-1935 mechanism (audit
+`phase-v60/audit/AUDIT.md`): ground west run into
+terrain step (block top992 face3456) between $30
+pillars 3424/3552. Capture stops x3466.95, jumps
+west (air sensor x-10=3456 no hit pf1921), bonks
+under $30 pillar@3424,864 pf1934 (Sonic
+3455.8,938.8 hp12 vp12 -> y950.47 vy0), falls west
+under pillar, lands block y972.22. Port had no
+SolidObject bottom resolution: -0.375px offset
+pf1880-1914 makes pf1921 px3465 wall-hit vx0
+(vx lags72), pf1935 hp10 vp16 side-hits east to
+x3467.49 and repeatedly wall-hits; final overshoot
+~146px. ROM SolidObject $FAD0-$FBC8 ($30 d1=43
+d2=72/56 at $B490/$B4B6): min-penetration axis,
+tie vertical, below-centre vertical = underside
+bonk. Fix: BottomHit event + $30-scoped bonk
+(vp<=hp, below centre, vy<0) + unit test
+(capture pf1934 bonk push_y950, pf1723 side
+push_x3595). Generic all-solid axis/bonk
+invalidated 11/8 act records (port heights are
+not ROM d2 for several ids); $30-scoped keeps
+20/20. Bonk does not trigger in the port demo run
+(hp10<vp16), so demo numbers unchanged; pf1921 is
+offset amplification (ROM sensor10 and port
+sensor11 share integer threshold px<=face+9;
+PUSH_RADIUS10 experiment broke GHZ pf790/MZ
+pf646/SYZ pf637, reverted). No demo tuning.
+Approximations: $4C subtype0 zero placements
+(4x s01), $30 type3 zero placements (low1/2/4
+only), $6B SBZ-only no MZ placements — exact
+no-placement records. $52 type3/5 wall stop
+ROM-decoded ($FF40/$FF60 FindWall right at
+x+width,y via $14EDA, dist<0 stop) and
+implemented via caller probe, replacing 512px
+guard. $46 width closed: ROM d1=$1B=27 d2=$10,
+port stored width27 is d1. $6A/$6D/$57 exact col
+types recorded ($A2 subtype<3 / $A3 frame==$36 /
+$98, MZ zone col0) but React_Sizes entries not
+located; port sizes remain approximations.
+Button hold, shield/star, zone-art, SS late
+BG/anim (~2.6% capture-lag) unchanged.
+Verification (`phase-v60/verify/final-verify.log`,
+single final run): tests200+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3, SS/pixel hashes unchanged
+(dc2d8ab2/f0c1153b/8d5233a5), SS GOAL1365 r44
+exit1463, GHZ FULL exact1377/1796 last1994 final
+7385.96,812.23 v1260,-2688 g4360 r39, MZ exact409
+last1072 err>24 pf1584 final3495.56,1004.72 r14
+maxx3957.20 vs capture3349.43,1004.69 r14
+maxx3957.16, SYZ exact590 last896 err>24 pf1032
+final2023.39,587.29 r3 vs capture2840.14,866.77
+r23, frametimes mean2.028-2.103ms hash896e7456
+run1 zero>10ms, runs2/3 non-repeating host spikes
+16.516/29.454ms at different frames (zero
+reproducible >10ms), ROM MD5 verified, act
+screen20/20 deaths0.
+**Honest completeness: acts green 20/20, demos GHZ
+exact / MZ+SYZ open, residual approximations
+above, no signed package/catalog. Local only, no
+git/push.**
+
+## Phase v61 — React_Sizes, button/shield/harpoon, solid table (2026-12-24, local only)
+
+React_Sizes located ROM $1AE2E index (col&$3F)-1
+half-extents (Crab $06=16x16, Buzz $08=24x12,
+Chopper $09=12x16 validate; Crab port width15
+recorded, boundary unproven, unchanged).
+$6A col$A2 24x24, $6D col$A3 12x24 overlaps,
+$57 col$98 hurt 4x4 (solid 8x8 kept; LZ parent
+col$8B hurt discrepancy remains), $62 harpoon
+child col$98 4x4. Button ROM $BD7C: no hold
+timer, byte set only while stood/block-pressed,
+frame bit1 8f toggle subtype bit5; port
+ButtonHeld + 1 pipeline frame (was 60+180f).
+Shield/star anim $1434C patterns exact, phase
+spawn-age not global. Harpoon extra[7] wall
+probe clobbered by snap=0 in sonic.rs, fixed.
+Solid call-site scan (`phase-v61/audit/`): exact
+d1/d2 table d1=width+11 $30/$31/$32/$61/$6B/$71,
+d1=width $46/$51/$69/$6F/$70, d2=height;
+platform ids $52/$59/$6C/$63 no bonk. Un-scoping
+bonk invalidated MZ2/MZ3/LZ1/LZ3, stays $30.
+MZ -0.375px origin: wall-stop fraction residue
+port pf1837 x3467.141 vs capture pf1851
+x3467.516, divergent approach; no fix. SYZ
+pf897 unchanged. Zone-art variants + SS BG
+phase exact artifact records in audit.
+REGRESSION acts16/20: exact fixes invalidated
+SYZ3 ($57), SBZ1 ($6D), SBZ2 ($6A), SBZ3
+(harpoon wall); pad sweeps no completion,
+replan required. Demos unchanged GHZ FULL
+exact1377/1796 pf1994, MZ exact409 last1072
+err>24 pf1584 final3495.56,1004.72 r14 vs cap
+3349.43,1004.69 r14, SYZ exact590 last896
+err pf1032. Verification: tests201+1 both
+features, hostcheck0, rom-check19/19 PLC189/189
+music19/19 SFX49/49 DAC3/3 attribution125/125,
+hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365
+r44 exit1463, frametimes mean2.033-2.055ms
+hash896e7456 zero reproducible >10ms (host
+spikes runs2/3), ROM MD5 verified.
+**Honest: approximations closed above, acts
+16/20 replan open, MZ/SYZ demos open, residual
+zone-art/SS-BG/Crab-width/LZ-$57, no signed
+package/catalog. Local only, no git/push.**
+
+## Phase v62 — replan 4 regressed acts, 20/20 (2026-12-24, local only)
+
+Guest unchanged (no evidenced bug; exact v61
+React/harpoon sizes kept). Diagnosis of old records
+under new guest: SYZ3 $57 hit f3816 8550,1396
+r17->0, maxx9164, boss never engaged, stall
+7434,1031; SBZ1 $6D hits f440 1026,1120 / f671
+1055,1165, death f999 1283,1080; SBZ2 $6A hit
+f3378 4781,588, missed s04 4500,912 drop, stall
+5237,718; SBZ3 harpoon-shaft stall 3696,494 r45.
+All knockback/route divergence, not guest bugs.
+Dev-tools rebuilt first. Planner segment chains
+(plan5, 2 lanes/job, 2 jobs parallel, elite-accept
+<=320, checkpoint per segment in phase-v62/acts/)
+from pre-divergence prefixes + pad probes/sweeps/
+timing sweeps, no cheats/warps, bosses in-act.
+Restored deaths0: SYZ3 frame6169 capsule11759,1311
+boss0 r23 (east 8600/10136/11200, boss fight,
+full-speed gap jump east12528, LJrep west to
+capsule); SBZ1 frame3209 signpost8802,844 r35
+(low route 2807,1676/4800,1600/6400 overshoot
+8181,1247, upper finish 8200,768); SBZ2 frame5287
+signpost7906,1457 r8 (upper4368,241, s04 drop
+4421,908->3988,1424, s05 4756,1680->4756,1168,
+east signpost); SBZ3 frame4398 1568,363 r45
+(shaft 3728,700/400/200/120, FZ transition).
+Screen 20/20 (`acts/replay-screen-v62.txt`).
+Verification (`phase-v62/verify/final-verify.log`,
+single batched run): tests201+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3 attribution125/125, hashes
+dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44
+exit1463, demos unchanged GHZ FULL exact1377/1796
+pf1994, MZ exact409 last1072 err>24 pf1584 final
+3495.56,1004.72 r14 vs cap3349.43,1004.69 r14,
+SYZ exact590 last896 err>24 pf1032 final
+2023.39,587.29 r3 vs cap2840.14,866.77 r23,
+frametimes mean2.014-2.073ms hash896e7456
+zero>10ms all runs (worst9.380), ROM MD5 verified,
+act screen20/20 deaths0.
+**Honest completeness: acts green 20/20 under exact
+sizes, demos GHZ exact / MZ+SYZ open, residual
+zone-art/SS-BG/Crab-width/LZ-$57, no signed
+package/catalog. Local only, no git/push.**
+
+## Phase v63 — zone-art/Crab/$57 exact, demo+SS phase evidence (2026-12-24, local only)
+
+ROM-decoded all $FE10 zone branches $7000-$1C000
+(audit phase-v63/audit/AUDIT.md). Implemented
+exact zone art: $15 swinging (SLZ map$7C66
+gfx$43DC w32 h16 col$99; SBZ map$10AA0 gfx$0391
+col$86 routine$0C hazard-only no standing;
+subtype bit4 map$81AA gfx$43AA col$81), $18
+platform maps $813C/$8188 SYZ/$819A SLZ static
+subtype3, $32 button gfx $4513 MZ else $0513,
+$33 push gfx $43DE LZ / $C2B8 subtype!=0, $14
+lava ball gfx $0480 SLZ col$8B, $53 collapsing
+floor gfx $44E0 SLZ frame+2 / $43F5 SBZ, $56
+moving block gfx $43C4 LZ, $60 orbinaut gfx
+SBZ$0429/LZ$0467/else$2429, $6B sliding gfx
+$41F0 LZ, $78 caterkiller gfx $22B0 SBZ else
+$24FF. $36 spikes/$55 batbrain proven no zone
+variant. Label fixes: $79A4=$15, $E34C=$14,
+$102BA=$56.
+Crab width 15->16 exact: React $1ADE4 size table
+$1AE2E col$06=16x16, hit |dx|<=w+8, dx24 hits
+dx25 misses (unit-tested).
+$57 spoke exact: no Solid/Platform call in ROM;
+LZ hurt only centre radius0 col$8B 8x8, elsewhere
+every piece col$98 4x4, standing removed
+(unit-tested). Children copy parent col pre-LZ
+rewrite.
+Demo phase closed as capture-lag, no guest change:
+ROM loop $3AE2 demo player $3FD0 before
+ExecuteObjects $D338 always, no counter phase;
+held $F604 before Sonic copy $12C5E. Capture RAM
+probe (phase-v63/demo/phase-probe.txt): SYZ pf897
+capture state 1 step ahead (pf894 interval 2
+gravity steps, fe04+1 cnt-1, snapshot pre->post
+objects under lag); MZ pf1073 gsp+10 sustained
+same mechanism. Duplicate snapshots GHZ430 MZ430
+SYZ396. No timing change without mechanism.
+SS BG closed capture-lag artifact: port779/837/
+897/1197/1377 vs capture diff 0/0.053/0.776/
+2.642/2.697% BG-wide growing with accumulated
+lag; palette cycle per VInt vs deform per loop,
+port both per tick exact in real play (early pins
+100%). Matching lag would break real-play phase.
+Bonk stays $30-scoped (un-scope broke acts v61).
+REGRESSION acts14/20 deaths0: exact Crab/$57/$15
+invalidated GHZ1 SYZ1 SYZ3 LZ1 LZ2 LZ3 SBZ2 SBZ3
+records (12/20 screen); planner rounds r1-r12
+(plan5, 2 lanes/job, elite<=320, checkpoints
+phase-v63/acts/) restored GHZ1 frame2562 r41 and
+SYZ1 frame2778 r46. Remaining blocked: SYZ3
+4085,1326; LZ1 5365,922 wall; LZ2 2805,467;
+LZ3 2805,1037; SBZ2 6133,785 (drop/east);
+SBZ3 3728 shaft entry. Exact behaviour kept,
+no reverts; replan continues next phase.
+Verification (phase-v63/verify/final-verify.log,
+single batched run): tests202+1 both features,
+hostcheck0, rom-check19/19 PLC189/189 music19/19
+SFX49/49 DAC3/3 attribution125/125, SS dumps
+dc2d8ab2/f0c1153b boot240 8d5233a5, SS GOAL1365
+r44 exit1463, demos unchanged GHZ FULL exact1377/
+1796 pf1994, MZ exact409 last1072 err>24 pf1584
+final3495.56,1004.72 r14 vs cap3349.43,1004.69
+r14, SYZ exact590 last896 err>24 pf1032 final
+2023.39,587.29 r3 vs cap2840.14,866.77 r23,
+frametimes mean2.028-2.096ms hash896e7456 runs2/3
+zero>10ms worst6.957, run1 2 non-repeating host
+spikes worst27.848, ROM MD5 verified, act screen
+14/20 deaths0.
+**Honest completeness: zone-art/Crab/$57/demo-
+phase/SS-BG residuals closed, acts14/20 replan
+open, MZ/SYZ demos open (capture-lag accumulation,
+no ROM mechanism), bonk $30-scoped, $15 chain/
+$60 orbit children, $6B LZ $F7CB gate, $18 span
+w24 vs ROM w32, $33 frame table unmodelled, no
+signed package/catalog. Local only, no git/push.**
+
+## Phase v64 — unmodelled children exact, acts 12/20 (2026-12-24, local only)
+
+ROM-decoded + implemented (audit phase-v64/audit/
+AUDIT.md, placements all acts): $15 chain children
++ exact mover (angle $FE78 osc6, flipX 128-osc6,
+parent dist count*16+8, children count*16 step-16
+frame1/2 inert; port pendulum tri/len64 was wrong),
+$60 orbiting children (4 angles 0/64/128/192,
+radius16 sin/cos>>4, angle+-1, col$98 hurt4x4,
+throw at parent frame2+angle$40 xvel-/+512,
+proximity throw anim 15f/15f, subtype2 moving
+xvel-/+64, subtype0 stationary), $18 width32
+(was24) + exact mover table $7F5A (1/5 vert osc6,
+2/6 horiz osc6, 10 half, 11/12 osc3, 3 stand30f->
+4 fall, 7 button60f->8 slide, SLZ forced3 falling
+not static), $33 frame table $BEE6 (s0 w16 frame0,
+s$81 w64 frame1; port w1/16 frame3 misread).
+$6B LZ $F7CB gate: zero LZ placements, evidenced
+no-op, no code. Unit test chain_orbit_platform_v64;
+platform test subtype2 (1 is vertical).
+REGRESSION acts6/20 initially (exact behaviour
+invalidated records exploiting approximations);
+planner segment chains r1-r26 (plan5, 2 lanes/job,
+elite<=320, checkpoints phase-v64/acts/, boss
+oscillation segments GHZ3/SYZ3) restored GHZ2
+1894 r2, GHZ3 3306 boss0 r44, SYZ2 4682 r19,
+SYZ3 3503 boss0 r31, LZ1 4476 r9, SLZ2 2116 r10,
+SBZ2 5083 r7. Screen 12/20 deaths0
+(acts/replay-screen-v64.txt): passing GHZ1/2/3
+MZ1 SYZ1/2/3 LZ1 SLZ2 SBZ1/2 FZ. Blocked
+checkpoints: MZ2 1610,1100 (block/wall), MZ3
+5583,1471 pit, LZ2 2805,462 wall, LZ3 2622,1260/
+2805,1038 wall, SLZ1 3829,686 wall, SLZ3
+2173,830/2805,952 wall, SBZ3 2549,237 shaft
+entry, SYZ2-giant 5589,1260. Exact fixes kept,
+no reverts; replan continues next phase.
+Verification (phase-v64/verify/final-verify.log +
+test rerun): tests203+1 both features, hostcheck0,
+rom-check19/19 PLC189/189 music19/19 SFX49/49
+DAC3/3 attribution125/125, SS dumps dc2d8ab2/
+f0c1153b boot240 8d5233a5, SS GOAL1365 r44
+exit1463, demos unchanged GHZ FULL exact1377/
+1796 pf1994, MZ exact409 last1072 err>24 pf1584
+final3495.56,1004.72 r14 vs cap3349.43,1004.69
+r14, SYZ exact590 last896 err>24 pf1032 final
+2023.39,587.29 r3 vs cap2840.14,866.77 r23,
+frametimes mean2.060-2.071ms hash b6682bf5
+runs1/2 zero>10ms worst6.943, run3 one
+non-repeating 10.551ms host spike, ROM MD5
+verified, act screen12/20 deaths0.
+**Honest completeness: $15/$60/$18/$33 residuals
+closed, $6B gate no-op proven, acts12/20 replan
+open, MZ/SYZ demos open (capture-lag), bonk
+$30-scoped, no signed package/catalog. Local
+only, no git/push. Tree coherent, push-ready
+pending Jeffrey go-ahead.**
+
+## Phase v65 — replan 8 blocked acts, 15/20 (2026-12-24, local only)
+
+Guest unchanged from v64 exact ($15/$60/$18/$33/$6B
+kept, no reverts, no evidenced guest bug at walls;
+diagnosis ROM/capture-only). Planner segment chains
+r1-r33 + pad/wait probes from v64 checkpoints and old
+prefixes (phase-v65/acts, STATUS.md). Restored
+deaths0 in-act: LZ3 7343 boss8-auto-defeat r0 (lower
+route, capsule after 2700f boss timer), SLZ1 3627 r2
+(lower/elevator east, signpost pad), MZ3 6324 boss0
+r3 (upper entry via $31 platforms, boss oscillation).
+Screen 15/20 deaths0: GHZ1 2562 r41, GHZ2 1894 r2,
+GHZ3 3306 boss0 r44, MZ1 3064 r8, MZ3 6324 boss0 r3,
+SYZ1 2778 r46, SYZ2 4682 r19, SYZ3 3503 boss0 r31,
+LZ1 4476 r9, LZ3 7343 r0, SLZ1 3627 r2, SLZ2 2116
+r10, SBZ1 3209 r35, SBZ2 5083 r7, FZ 1026 boss0.
+Still blocked (mechanism walls, routes documented in
+phase-v65/STATUS.md): MZ2 gate column x1653 y835-1105
+(button 1551,856 pressed, $30 platform/raft entries
+tried), LZ2 wall x2805 y462-739 (buttons 2704,760/
+1272 pressed, deep tunnel 2629,1452, $57 spoke),
+SLZ3 wall x2805 y880 / upper x2533,568 (spring
+2808,976 west launch, seesaw 2624,1680), SBZ3 shaft
+entry 3850,1251 (east lower crossed via button
+2752,1605, $61 flipper 3824,1200), SYZ2-giant wall
+x6171,1385 r17 (needs >=50 rings + giant ring).
+Verification (phase-v65/verify/final-verify.log):
+tests203+1 both features, build zero warnings,
+hostcheck0, rom-check19/19 PLC189 music19 SFX49
+DAC3 attribution125, SS dumps dc2d8ab2/f0c1153b
+boot240 8d5233a5, SS GOAL1365 r44 exit1463, demos
+unchanged GHZ full exact1377/1796 pf1994, MZ exact409
+last1072, SYZ exact590 last896 (capture-lag, no
+tuning), frametimes mean2.003-2.039ms worst5.262ms
+zero >10ms x3 hash b6682bf5, ROM MD5 verified,
+derive/unsafe none, no build.rs/deps.
+**Honest completeness: acts15/20, 5 mechanism-wall
+replans open, MZ/SYZ demos open (capture-lag), bonk
+$30-scoped, no signed package/catalog. Local only,
+no git/push. Tree coherent, push-ready pending
+Jeffrey go-ahead.**
+
+## Phase v66 (2026-12-24, local only)
+Guest unchanged: no ROM-evidenced fix at 5 walls. MZ2 button->$30, west under gate, $33 pit push, bottom corridor complete3413 r0. LZ2 full-height column, $57 hazard-only, deep tunnel->conveyor complete5452 r0. SBZ3 $61 subtype30 static steps/shaft springs complete8073 r0. SYZ2 giant upper bumper$47/platform route ($58 hazard), 79 rings, giant entered3280 ss1. SLZ3 spring2808,976 west launch + seesaw small launch capture-correct; east lower7413,1458 reached, lamppost/capsule/boss not reached, blocked.
+Acts19/20 deaths0 (SLZ3 open). Verification phase-v66/verify/final-verify.log: tests203+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3, hashes dc2d8ab2/f0c1153b/8d5233a5, demos GHZ full MZ1072 SYZ896, frametime mean2.020-2.036 worst reproducible7.217 zero reproducible>10 (1 host spike21.978).
+**Honest completeness: not complete. SLZ3, MZ/SYZ demos, residual approximations ($58/$0C/$5C etc), no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v67 (2026-12-24, local only)
+ROM-decoded/implemented exact residuals: $58 SYZ big spiked ball ($10976; static/horiz osc3-96/vert osc3-128/circular r80 angle step (subtype&$F0)<<3 signed, hurt col $86 16x16), $0C flapping door ($11346; period subtype*60, toggle+sfx $BB on-screen, solid d1=19 d2=32 d3=33 only frame0 and Sonic west), $5C SLZ scenery ($11044; x=-2*camera_x, y=256-((2*camera_y)&63), no collision, not a staircase). +1 test spiked_ball_door_scenery_v67. Exact behaviour kept, no reverts.
+REGRESSION acts14/20 deaths0 (was19/20): $58/$0C invalidated SYZ1/2/3, SYZ2-giant, SBZ3 records; LZ2/LZ3 unaffected by $0C. Planner rounds run67-run67e + wait-shift scans (waits0-600) + pad/boss sweeps, no restoration: SYZ1 wall6304/6901,814 (best6709,972 r5), SYZ2 wall6159,1392 (wait100 best5365,1075 r18), SYZ3 replanned to boss arena11633,1357 boss6 r25 deaths0 (ckpt508; boss pad sweep best boss4 deaths1, planner seg600 boss8), SBZ3 blocked3824,1165 (head3000 3367,1612), giant blocked6200,1000, SLZ3 still blocked east-lower7413,1359 / upper spring3120,504 unreached (west ledge2293,693), lamppost7928,716/capsule8704,666/boss unreached. Intended SLZ3 routes documented phase-v67/audit/AUDIT.md (mid floors1276/1132/1008 west-then-east; upper seesaw6208,576->$59 6488,488->$5B 6928,752->floor764 gap jump arena).
+Verification phase-v67/verify/final-verify.log: tests204+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896 capture-lag, frametime mean1.996-2.039 worst reproducible5.425 zero reproducible>10 (1 host spike13.028 run1), derive/unsafe none, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts14/20. Open: SYZ1/2/3, SBZ3, giant, SLZ3 replans (mechanism walls, checkpoints phase-v67/STATUS.md), MZ/SYZ demos, bonk $30-scoped, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v68 (2026-12-24, local only)
+Guest unchanged ($58/$0C/$5C exact kept, no ROM-evidenced bug). Dev-planner timing fix (main.rs dev-tools only): visited sig now includes $58/$0C/$47 (phase variants were pruned as duplicates; sig encodes $58 angle+pos, $0C timer/frame), grounded staging bonus near $0C (extra open frame) / $58 outside hurt box, wait-then-move/jump macros k<=110 ($0C half-period60, $58 circular102-512f/rev), chain seg30/45/60 long-wait + seg5 beam320 lanes, VOFF variant offset. Planner chains run68a-f + wait-phase/pad grids, deaths0: SYZ1 restored 5218 r11 (upper 6840,391 -> springs east), SYZ2 6247 r61 and giant 6205 ss1 r61 (upper bumper route past $58 5968,736/6192,880, signpost10571,1213 r61, RJ into giant ring10688,1152), SYZ3 5825 boss0 r25 (Jrep neutral jumps boss0, capsule pad R8+RJ10). Acts18/20 deaths0 (was14/20).
+Still blocked: SBZ3 ($0C 3336,1632 passed, east-lower/shaft entry3824,1165 grounded unreached, best stable4160,1557/4223,1575 r9, east pins5470,1227), SLZ3 (east-lower7413,1358, seesaw5487,1289, spring ledge2293,693, mid floors1276/1132/1008 + spring7800,1136/$5B7696,1008 and upper seesaw6208,576/$59 6488,488/$5B6928,752 routes uncompleted, lamp7928,716/capsule8704,666 unreached). Checkpoints phase-v68/STATUS.md.
+Verification phase-v68/verify/final-verify.log: tests204+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.003-2.023 (non-repro host spikes15.684/28.778) rerun mean2.031-2.052 worst9.982 zero>10 x3, derive/unsafe none, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts18/20. Open: SBZ3, SLZ3 replans, MZ/SYZ demos, bonk $30-scoped, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v69 (2026-12-24, local only)
+Guest unchanged ($58/$0C/$5C exact kept, no ROM-evidenced bug at SBZ3/SLZ3 walls; audit phase-v69/audit/AUDIT.md placements/probe/nav). Dev-planner only (main.rs dev-tools): --nav-probe route-distance audit, $61/$5B/$53/$59/$5E/$5D/$57/$52 staging bonus (proximity/standing-on/landing-above/grounded), finer visited sig (mechanism x/8,y/8,timer/8,frame). Chain69 elite-ranked retries + pad69 wait/dir/jump grids.
+SBZ3 COMPLETE frame8112 deaths0 r1 (was blocked shaft3824,1165): east bottom -> mid5125,1196 -> upper4318,1000 -> pin4106,1105 -> slope3756,1131 -> pad3701,1036 -> $61 steps3662,940/3621,812 -> west shaft3447,697 -> $57 spoke3669,620/3701,524/3749,364 -> springs3815,236/3715,136 -> FZ transition. Acts19/20 deaths0 (was18/20).
+SLZ3 still blocked: east-lower7413,1358, west climb6689,1349->6335,1254, wall6443,1349 below mid floor6498,977; seesaw5487,1289/5621,1123 wall, $53 5421,1086, upper spring3120,504 unreached, mid floors1276/1132/1008 + spring7800,1136/$5B7696,1008 and upper seesaw6208,576/$59 6488,488/$5B6928,752 routes uncompleted, lamp7928,716/capsule8704,666/boss unreached. Checkpoints phase-v69/STATUS.md.
+Verification phase-v69/verify/final-verify.log: tests204+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.018-2.052 worst reproducible5.624 zero reproducible>10 (non-repro host spikes27.856/21.721), derive/unsafe none, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts19/20. Open: SLZ3 replan, MZ/SYZ demos, bonk $30-scoped, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v70 (2026-12-24, local only)
+SLZ3 route audit (placements/DynScr/$5D/$59/$5B/$53, guest ROM only): $5D fan is west push not lift, $59 6488,488 rides down, no SLZ3 DynScr evidenced. Key find: $5E seesaw ROM $1163C disassembled — guest capture model (vx-512/vy-1024 at +3f) was Sonic's own jump. ROM seesaw implemented: tilt target by Sonic side, ball diff1 vy-2072/vx276, diff2 vy-2800/vx204, fall>=$A00 vy-3584/vx160, ObjectFall vel/256 gravity56 double-step, Sonic launch vy=-ball vy vx kept sfx$CC, slope top $11944/flat21. Dev planner: nav ramp-launch edge, speed/launch bonus, gsp/angle sig, roll-jump macros, placement flip bits.
+SLZ3 COMPLETE frame4172 deaths0 boss0 r16 capsule8694,627 (upper seesaws->1951,716->2624,1661->4580,1285->5352,851->5708,937->6057,794->arena/boss). Seesaw fix invalidated SLZ2 (18/20); replanned SLZ2 COMPLETE frame4195 deaths0 r26 signpost8288,716. Acts20/20 deaths0 replay-verified.
+Verification phase-v70/verify/final-verify.log: tests204+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.032-2.056 worst6.433 zero>10 x3, derive/unsafe none, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293. Residuals recorded phase-v70/audit/AUDIT.md.
+**Honest completeness: acts20/20 deaths0, not 100% proven. Open residuals: MZ/SYZ demos (capture-lag), bonk $30-scoped, $5D magnitude, boss fidelity UNVERIFIED, staircase/bridge/waterfall/patrol/ring approximations, camera/parallax/palette provisional, SMPS/YM/PSG UNVERIFIED, title-card zone mapping, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead.**
+
+## Phase v71 (2026-12-24, local only)
+ROM-decoded/implemented residuals (audit phase-v71/audit/AUDIT.md, object table $D37E): title-card mapping/targets/slide ($C304; frame=internal zone, SBZ3 frame5, Final frame11, per-zone x targets, 16px/f in, wait60, 32px/f out — SLZ3 no longer renders SPRING YARD ACT 3), $5D fan exact ($114FC; on/off 180/120, facing/band d[-80,160) dy[-96,16), magnitude word neg/neg.b/asr4 centre+-10px/f position push, anim (subtype&1)*2+counter; prior sign/band inverted), $5B staircase 4-step render + map $1103C/gfx $4000 (was $5C scenery map, single frame), $65 waterfall visual-only ($12A9E; invented downward push removed, frame subtype&$F, frame9 anim 2,5,9,10,11). Decoded not implemented: $37 scattered-ring spawn/lifespan, $11 bridge half-span104/dip tables.
+REGRESSION acts17/20 deaths0 (was20/20): fan/waterfall invalidated LZ2/LZ3/SLZ1/SLZ2/SLZ3; replanned SLZ2 frame2294 r11, SLZ3 frame4964 boss0 capsule8699,661 r4; LZ2 wall1013,878/1517,506, LZ3 pit2267,2123, SLZ1 wall3829,686 blocked after chain/pad rounds (checkpoints phase-v71/STATUS.md). Exact behaviour kept, no reverts.
+Verification phase-v71/verify/final-verify.log: tests204+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896 capture-lag, frametime mean2.040-2.076 worst reproducible7.361 zero reproducible>10 (non-repro host spikes19.315/12.709), card dumps frame160 all zones phase-v71/verify/cards/, derive/unsafe none, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts17/20. Open: LZ2/LZ3/SLZ1 replans, $37/$11 decoded-unimplemented, patrol/boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v72 (2026-12-24, local only)
+ROM-decoded/implemented $37 scattered ring exact (audit phase-v72/audit/AUDIT.md, $9CB6: count min(rings,32), angle $288 mirrored pairs shift tiers 2/1/0, sin/cos spawn, gravity $18 after move, bounce gate (frame+slot)&3 falling floor probe y+8 vy=-(vy-vy/4), global SyncroAnim $4250 countdown $FF/frame rol7, delete countdown0 or y>cam_y+$E0, collect sparkle 4x6f; invented per-ring timer/blink removed) and $11 bridge exact ($7328: subtype=segment count, 16px segments, asymmetric standing span dx[-104,88) count12, land feet [top-4,top+12] snap top-1, dip angle +4 to $40 decay -4, dip ((shape+1)*weight*sin)>>16 full ROM tables, per-segment render; old width64/whole-dip<=8 removed). Dev planner/pad fan timing: wait macros k to 300, $5D staging bonus, fan sig timer/2+off+subtype.
+Acts17/20 deaths0 replay-verified (screen phase-v72/acts/replay-screen-v72.txt): bridge invalidated GHZ1/2/3 (14/20), replanned GHZ1 2229 r56, GHZ2 1744 r25, GHZ3 3229 boss0 r84 (upper bridge route, long boss segment); LZ2 wall1517,506 spring1528,496 / lower1013,878, LZ3 pit2229,2066, SLZ1 pit1223,1604 platform1000,464 blocked after chain/pad rounds (checkpoints phase-v72/STATUS.md). Exact behaviour kept, no reverts.
+Verification phase-v72/verify/final-verify.log: tests205+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896 capture-lag, frametime mean2.024-2.057 worst reproducible6.158 zero reproducible>10 (non-repro host spikes27.390/10.866), derive/unsafe none, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts17/20. Open: LZ2/LZ3/SLZ1 replans, patrol/boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, $37 probe/slot assumptions, $11 segment children/camera-exit, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v73 (2026-12-24, local only)
+Dev planner/pad: $18 falling/$63 conveyor/$5F staging, $18/$5F visited sig, drown sig/60, fan/water timing (waits300/360). Intended routes audited (phase-v73/audit/AUDIT.md): LZ2 deep tunnel2629,1452->conveyor3372,1165, LZ3 upper $56/button->spring3248,1080 / lower2757,1196, SLZ1 upper3598,621->lower4288,1368->elevator5080,1512; chain/pad rounds all blocked at walls LZ2 1517,506/1013,1009, LZ3 2805,1039, SLZ1 3829,631/972. $5F is Bomb (ROM $119F6 proximity96 timer143 shrapnel), not platform.
+Patrol/boss/camera audit: Motobug $40 ROM $F61A decoded+implemented exact (no patrol range; timer expiry walk -/+256 flip toggle, floor-probe stop59f frame0, smoke child visual unmodelled) +1 test; Yadrin/Roller/Bomb/Batbrain/BallHog generic approximations, boss ids GHZ$3D/LZ$4A/SLZ$45/SYZ$4F table-matched generic fidelity UNVERIFIED, camera deadzone144-160/y-96/parallax bands recorded, no blind fix.
+REGRESSION+replan: Motobug invalidated GHZ2/3 (15/20), replanned GHZ2 2060 r23, GHZ3 4505 boss0 r38 deaths0. Acts17/20 deaths0 replay-verified.
+Verification phase-v73/verify/final-verify.log: tests206+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, hashes dc2d8ab2/f0c1153b/8d5233a5, SS GOAL1365 r44, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.004-2.063 worst6.786 zero>10 x3, derive/unsafe none, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts17/20. Open: LZ2/LZ3/SLZ1 replans, patrol/boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v74 (2026-12-25, local only)
+ROM-decoded/implemented patrol exact (audit phase-v74/audit/AUDIT.md, bytes direct): Yadrin $50 $F83A (timer59 stop, walk±256, floor/wall probe), Roller $43 $DFFA (wait col0, trigger Sonic>=x+256, roll $700 hurt-only, stop-once timer120+anim1 restart, edge fall/jump-latch $FA00), Bomb $5F $119F6 (walk±16 timer$5FF/wait$B3, proximity96 fuse$8F + subtype4 child + 4 shrapnel subtype6 vels $11BF8, explosion), Batbrain $55 $100A8 (hang trigger |dx|<128 0<=dy<128 frame&7, swoop to saved Sonic_y, fly±256 sfx$C0/16f, rise ceiling snap), BallHog $1E $8B4C (anim15f dur10, ball $20 at frame1 x-/+4 y+12 vel±256, ball ObjectFall bounce $FD00 timer subtype*60). +1 test patrol_v74. Residuals: slot-parity (frame+slot)&7 guest frame&7, Yadrin wall 4f phase, hog-ball slope flip, Crab balls old path.
+REGRESSION+replan: patrol invalidated MZ1/2/3 SYZ1/2 SLZ2/3 SBZ1 giant (8/20); chain/pad/prefix rounds restored MZ1 2686, SYZ1 6863, SYZ2 3479, SLZ2 2609, SBZ1 3311 deaths0. Acts13/20 replay-verified. Blocked: MZ2 bottom1557,1484 (wall1322,1135), MZ3 1835,834->2402,1454, SLZ1 wall3829,977->4100,1300 (upper3598,621 lower4288,1368 elevator5080,1512), SLZ3 3400,489, LZ2 wall1517,506 spring1528,496 lower1013,1009 deep2629,1452 conveyor3372,1165 blocked1904,1272, LZ3 wall2805,1039 ckpt2757,1196 upper2428,1261 spring3248,1080 blocked1500,600, giant5877,917->6192,880. Planner walls audited guest placements/probe only, no evidenced guest bug.
+Verification phase-v74/verify/final-verify.log: tests207+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.886-1.934 worst reproducible7.491 zero reproducible>10 (run2 non-repro host spikes28.896, hash identical), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts13/20 (regression from 17/20, exact behaviour kept). Open: MZ2/MZ3/SLZ1/SLZ3/LZ2/LZ3/giant replans, patrol slot-parity/slope residuals, boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v75 (2026-12-25, local only)
+Guest unchanged (patrol exact v73/v74 kept, no ROM-evidenced bug at walls). Dev-tools planner rebuilt (main.rs only, never ships): visited sig + enemy phase/timers (Motobug/Yadrin/Roller/Bomb/Batbrain/BallHog + ball/orbit/etc id/routine/routine2/frame/timer/4/extra0-3/pos/4/vel-sign/subtype FNV u32, hurt/invincible phase), priority staging (airborne bounce approach, grounded phase staging 40-192px, roll-kill, hurt-imminent penalty), wait macros k=15/24/32/44/59/72/96/120/143. Chains (2 jobs parallel, elite<=300, checkpoints phase-v75/acts/) + pad sweeps deaths0, boss/giant in-act, no cheats: giant restored frame2979 ss1 r53 (scratch upper route to 10721,1213 r53, chain into giant ring; pad signpost-only false-complete corrected). Acts14/20 replay-verified deaths0 (was13/20). Blocked: MZ2 1265,1217->1557,1484 wall1322,1135, MZ3 1300,1212->2402,1454, SLZ1 3804,977->4100,1300, SLZ3 2107,1206->3120,485/3400,489, LZ2 1410,550->1904,1272, LZ3 1255,1233->1500,600.
+Verification phase-v75/verify/final-verify.log (single batched run): tests207+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.879-1.898 worst6.618 zero>10 x3, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts14/20. Open: MZ2/MZ3/SLZ1/SLZ3/LZ2/LZ3 replans, patrol slot-parity/slope residuals, boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/push. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v76 (2026-12-25, local only)
+Guest unchanged (no ROM-evidenced bug at gates; exact patrol v73/v74 kept). Dev-tools nav rebuilt (main.rs only, never ships; audit phase-v76/audit/AUDIT.md): NavField BFS parent pointers (greedy path stalled 9-39pts), planner euclid 0.35 nav-reachable/1.5 unreachable, chain elite/retry nav-ranked + stable-grounded + dist<=max(96,r*1.5), nav clearance shallow-head/mech-body+head/walk-dy2/dense-jump-arc, moving-platform travel columns ($31/$30/$2f), mechanism staging ($32 mask/$30 lowered/$31/$41/$60/$5a/$62), pad drop/reverse/roll-jump/spindash/long-waits + trace-score-all. Route audit placements/probe/trace-objects: MZ2 button1551,856+$30 1600,1064 drop gap1542-1654 east under band; SLZ3 lower route; MZ3 west-around to1653,1724; SLZ1 fan3568,592 push-west headwind, lower to3829,977; LZ2 spring1528,496 west-facing, under-band/button2704,1272/drop2654,1324; LZ3 drop to2001,1979 doors2384,1776.
+Acts16/20 deaths0 replay-verified (was14/20): MZ2 COMPLETE frame4533 r8 signpost6244,682; SLZ3 COMPLETE frame4772 boss0 r19 capsule8689,624. Blocked: MZ3 1653,1724->1653,1500, SLZ1 3829,977->3829,1200, LZ2 2613,1516->3000,1600 wall2741,1260, LZ3 2001,1979->2400,1800 pit.
+Verification phase-v76/verify/final-verify.log (single batched run): tests207+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen16/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.844-1.897 worst reproducible8.300 zero reproducible>10 (run1 non-repro host spikes26.614 x2, hash identical), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts16/20. Open: MZ3/SLZ1/LZ2/LZ3 replans, patrol slot-parity/slope residuals, boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v77 (2026-12-25, local only)
+Guest unchanged (no ROM-evidenced bug at gates; exact patrol v73/v74 kept). Dev-tools planner macros 23-26 (back-run-jump/slope-launch/spindash/roll-jump, main.rs only), chain elite nav<=20 + |dy|<=160, pad77 momentum/spindash/wait/drop + trace top24+bestx12. Gate audit (phase-v77/audit/AUDIT.md): v76 checkpoints wrong-branch; SLZ1 upper spring3184,472 + spindash gate3902,407, fan3568,592 west exact; LZ3 upper slope/$61 blocks, boss flee timer2700f + capsule; LZ2 south chamber via west drop, $57 spoke2629,1452 trap, RJrep2901,1642, conveyor east; MZ3 upper2037,653 wall/button2000,668 s02, $31 s11 east chamber, south pockets enclosed, nav edges1528,1208->1624,1256->1848,1288 leaks.
+Acts19/20 deaths0 replay-verified (was16/20): SLZ1 COMPLETE frame2354 r36 signpost8290,588; LZ3 COMPLETE frame5960 boss8 flee-timeout capsule8396,145; LZ2 COMPLETE frame7649 r4 signpost4432,965. Blocked: MZ3 only, best2037,653 / button2003,674 / pocket1877,844.
+Verification phase-v77/verify/final-verify.log (single batched run): tests207+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen19/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.209-2.216 worst reproducible7.914 zero reproducible>10 (run3 non-repro host spikes28.412 x3, hash identical), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts19/20. Open: MZ3 replan, patrol slot-parity/slope residuals, boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v78 (2026-12-25, local only)
+ROM-decoded/implemented MZ3 DynScrResize $708A (audit phase-v78/audit/AUDIT.md): zone dispatch $6DD0 internal order [GHZ,LZ,MZ,SLZ,SYZ,SBZ,FZ], MZ act2 stage0 bottom1824, camx>=5472 bottom528, camx>=6128 boss $73 spawn6640,556 + stage1 right=camx arena lock; guest mz3_dyn() + asserts in mz1_dyn test (tests207+1). MZ3 route audit: only $32 button400,1352 s01 (no button2000,668; monitor2032,688, wall x2048 terrain), button1->$30@416,1640 s14, no $31 button-type in MZ3 (s23 prox/s02/s11 auto); navpath intended upper1512,680 west1256,744/968,840 drop456,1640 bottom east824,1720/1288,1560/1768,1448 east1352 boss6168,680 capsule6656,636, wall2037 wrong-branch. Boss/camera/parallax rescreen: boss $73 code $18230 generic hover/drift UNVERIFIED (prior boss-id labels wrong vs DynScr spawns), camera deadzone144-160/y-96/air-deadband32 UNVERIFIED, parallax GHZ capture-exact other zones band approximations; no blind fixes.
+Acts19/20 deaths0 replay-verified (unchanged): chain78 ckpt1100 seg0-2 to1171,1629, shaft blocked1328,1630 ($46 step112>jump, $52 top1456 unreachable below, $33 unpushed), pad best1653,1724, pocket1376,1217, west1034,708. MZ3 only blocked, boss0/capsule unreached.
+Verification phase-v78/verify/final-verify.log (single batched run): tests207+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen19/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.223-2.290 worst reproducible5.581 zero reproducible>10 (run3 non-repro host spike11.444, hash identical), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts19/20. Open: MZ3 shaft replan, patrol slot-parity/slope residuals, boss/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. Push-ready as coherent checkpoint pending Jeffrey go-ahead, not 100%.**
+
+## Phase v79 (2026-12-25, local only)
+ROM-decoded shaft mechanisms (audit phase-v79/audit/AUDIT.md): $46 $E7D0 s00 static top y-16 guest exact; $52 $FDF8 type1 $FF12 x=origin-osc3 / flip origin-96+osc3 and type8 $FFCE y=origin-osc7 / flip origin-128+osc7 — guest was 96/128px off, FIXED + test (MZ3 $52@1296,1464 s01 now x1200-1296 top1456); $33 $BEEA d1=w+11 d2=16 d3=17. Stream slot-reuse bug: far-deleted placement slot reused by child spawn, id-blind exists-check -> $33/$52/$32 vanished for rest of act; scoped identity respawn $32/$33/$52 only (unscoped regressed 19->8, wider mechanism scope 14/20, neither kept; remember-flagged scoped code fixed). Boss $73 $18230 ROM movement implemented zones.rs: spawn6640,556, entry -1px/f sine bob to6416, fight bounds6192-6416 y556 move xvel512 yvel256-4, wait80, flame hazard approx; lava $14/flame $74 spawns, children rendering, invuln32 residual (+1 test).
+REGRESSION acts15/20 deaths0 replay-verified (was19/20): exact $32 presence invalidated MZ1/LZ1/LZ2/SBZ1 records; replans blocked MZ1 wall3957,852 (button2768,1016 s80/$33 push/$31 raise route, best4085,644 pocket), LZ1 seg5 2805,683, LZ2 seg2 1525,465, SBZ1 seg11 8181,1262. MZ3: button400,1352 pressed, $30 lowered, bottom693,1740, shaft $46 top1648->1536 diff112>jump96 still blocked1195,1629, $33 pushed to floor772,1726, east1653,1680 wall1664, upper-east wall2048, slab822,1361; boss0/capsule unreached.
+Verification phase-v79/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.406-2.439 worst6.540 zero>10 x3, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20 (regression from exact mechanism respawn). Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready as progress checkpoint (act regression); exact guest fixes coherent pending Jeffrey decision, not 100%.**
+
+## Phase v80 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; no ROM-evidenced guest bug at walls, audit phase-v80/audit/AUDIT.md). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros27 push-then-stand/28 drop-reverse/29 wait-then-push, staging $33-$32 alignment+push-side, $52/$61/$56/$53/$6D/$64 standing/landing, $31 raised, $32 standing, visited sig +$64/$6D; pad80 push/button-stand/drop patterns.
+Acts15/20 deaths0 replay-verified (unchanged count): LZ1 crossed wall2805,683 east under column to ckpt14 3855,1004 (pad80 mom70roll130 trunc2350 + spoke3669,1132 + chain), then wall3893/lamp3896 pit; MZ1 wall3957,852/pocket4085,644 nav-None wrong branch, button2768,1016 s$80/$33 push/$31 route via $30 west (nav61) uncompleted ckpt80 3224,708; LZ2 spring1525,465 wall, south1013,878 enclosed $0C1224,1056 unreached; SBZ1 wall8181,1262, west ckpt20 7130,1519 upper6752,624 unreached; MZ3 shaft1195,1629 $46 diff112 button400 pressed $30 lowered $33 floor772,1726 east1653,1680, boss/capsule unreached.
+Verification phase-v80/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean4.133-4.241ms worst19.331-34.904 over10 host-load spikes (hash66af75db unchanged, guest unchanged; v79 mean2.406-2.439 zero>10), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v81 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v81/audit/AUDIT.md nav+placements). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros30 push-jump-stand/31 spring-steer-drop/32 ride-wait-jump/33 drop-under, staging $41 spring/$0C open/$30/$64/$65/$6F/$71/$46 standing/landing/$33 west push-side, visited sig +$41/$65; pad81 spring-steer/drop-under/ride/push-jump patterns.
+Acts15/20 deaths0 replay-verified (unchanged): MZ1 button2768,1016 reached2788,972, $33 pushed2756,997 onto $32, $31 raised892 (ckpt82), east $30 to3765,972, wall3957,852 remains ($31/$2f climb uncompleted, ckpt80 3224,708 west blocked3115,721); LZ1 ckpt3855,1004 wall3893,1009 lamp3896 pit, pad east deaths1 lamp-respawn invalid, upper3413,1154 deaths1; LZ2 spring1525,465 wall, south1013,878 enclosed $0C1224,1056 unreached; SBZ1 wall8181,1262, west7130,1519 upper6752,624 unreached; MZ3 shaft1195,1629 $46 diff112, east1406,1643, pad1653,1680 wall, boss/capsule unreached.
+Verification phase-v81/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean4.065-4.246ms worst30.582 over10 host-load spikes (hash66af75db unchanged, guest unchanged; quiet rerun phase-v81/verify/frametime-rerun.log mean4.104-4.137 worst18.776 over10 x3 total, v79 mean2.406-2.439 zero>10), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v82 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v82/audit/AUDIT.md nav+placements). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros34 climb-step/35 spoke-ride/36 waypoint-ride/37 spring-rebound, staging $2f/$57/$63/$70/$6e/$6a/$51/$16 standing/landing, visited sig +$6e/$6a/$51/$16/$13; pad82 climb/spoke/waypoint/rebound patterns.
+Acts15/20 deaths0 replay-verified (unchanged): MZ1 button2788,972 $33 on $32 $31 raised892 ckpt82, east3765,972 to ckpt100 3829,940, wall3957,852 remains ($31/$2f climb + upper2848,744 uncompleted); LZ1 ckpt3855,1004 wall3893,1009 lamp3896 pit, pad east deaths1 invalid; LZ2 spring1525,465 wall, south1013,878 enclosed $0C1224,1056 unreached; SBZ1 $6f east to ckpt102 7343,1392, wall8181,1262, west7130,1519 upper6752,624/key8080,780 nav45 unreached; MZ3 shaft1195,1629, east1406,1643/pad1653,1648 wall, boss/capsule unreached.
+Verification phase-v82/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean4.131-4.177ms run1 over10 x6 worst33.149 host-load spikes, runs2-3 zero>10 worst8.560 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v83 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v83/audit/AUDIT.md nav+placements). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros38 gate-wait-hop/39 wall-steer-hop/40 drop-catch/41 ride-exit, staging $62/$54/$1e/$79/$36, visited sig +$62/$54/$1e/$79/$36; pad83 gate/wall/drop/ride patterns.
+Acts15/20 deaths0 replay-verified (unchanged): MZ1 ckpt100 3829,940, wall3957,852 remains, upper2848,744 blocked; LZ1 ckpt100 3879,1004, wall3893,1009 lamp3896 pit, pad east deaths>=1 invalid; LZ2 spring1525,465, south $0C1224,1056 unreached; SBZ1 $53 east ckpt100 7395,1372, wall8181,1262, upper6752,624/key8080,780 unreached; MZ3 shaft1195,1629, east1653,1648 wall, boss/capsule unreached.
+Verification phase-v83/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean4.059-4.182ms over10 host-load spikes all runs worst29.720 (hash66af75db unchanged, guest unchanged; v82 runs2-3 zero>10), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v84 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v84/audit/AUDIT.md nav+placements). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros42 double-hop-climb/43 bounce-steer/44 roll-drop-catch/45 stand-phase-exit, staging $26/$22/$13/$78/$55, visited sig +$26/$22/$78/$55; pad84 dblhop/bounce/rollcatch/standphase patterns.
+Acts15/20 deaths0 replay-verified (unchanged): MZ1 ckpt100 3829,940, wall3957,852 remains, upper2848,744 blocked; LZ1 ckpt100 3891,1004, wall3893,1009 lamp3896 pit, pad east deaths>=1 invalid; LZ2 spring1525,465, south $0C1224,1056 unreached; SBZ1 $53 east ckpt100 7403,1380, wall8181,1262, upper6752,624/key8080,780 unreached; MZ3 shaft1195,1629, east1653,1648 wall, boss/capsule unreached.
+Verification phase-v84/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean4.136-4.144ms run2 zero>10 worst8.949, runs1/3 host-load over10 spikes worst29.473 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v85 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v85/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): nav ramp-launch edge tightened dx<=10/dy<=8 (was dx14/dy10, leaked over MZ1 wall3957 dx224/dy112, LZ1 $61/button, SBZ1 plateau8181, MZ3 shaft dy160) and $31/$30/$2f travel columns endpoints-only (full columns were walk-climbable in nav); macros46 momentum-gap/47 spoke-ride-exit/48 collapsing-run/49 upper-floor-hop, staging $15/$18/$5a/$60, visited sig +$60; pad85 gap/spokeexit/collapse/upperhop patterns. Wrong-branch checkpoints identified: MZ1 ckpt100 lower trapped (upper ckpt80 3224,708, east3477,716, gap384 to band752), MZ3 ckpt110 bottom (upper ckpt210 833,1356 via button400,1352), SBZ1 key8080 is $1e BallHog enemy not a key (ckpt201 7940,1320 via $53 collapsing east), LZ2 spring1528,496 s10X horizontal west-launch (south $0C1224,1056 enclosed), LZ1 $57 spoke/$61/button4336 east pit deaths.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 wall3957,852/upper3477,716, LZ1 ckpt3891,1004 wall3893,1009 lamp3896 pit pad deaths>=1 invalid, LZ2 spring1525,465 south $0C1224,1056 unreached elite nav20, SBZ1 ckpt201 7940,1320 wall8181,1262 upper6752,624 unreached, MZ3 ckpt210 833,1356 shaft1195,1629 east1653,1724 wall boss/capsule unreached.
+Verification phase-v85/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.898-1.912ms run1 zero>10 worst7.727, runs2/3 over10 x1 worst24.287 host-load spikes (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v86 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v86/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros50 gap-roll-launch/51 spoke-button/52 west-spring-rebound/53 plateau-climb, staging $65/$64/$6d/$4c, visited sig +$4c; pad86 gaproll/spokebutton/westspring/plateau patterns. Corrected nav targets: MZ1 upper3477,716 gap384 band752 wall3957, LZ1 ckpt3891 $57/$61/button4336, LZ2 spring1528 west $0C1224 enclosed, SBZ1 ckpt7940,1320 wall8181 upper6752, MZ3 ckpt833,1356 shaft1195 boss6168 capsule6656.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893,1009 lamp3896 pit pad deaths>=1 invalid trace3893,896, LZ2 spring1517,506 elite nav45 south $0C1224,1056 enclosed unreached, SBZ1 ckpt8148,1292 wall8181,1262 upper6752,624 unreached pad trace8181,1177, MZ3 ckpt833,1356 shaft1195,1629 east1653,1724 wall boss/capsule unreached pad trace1422,716.
+Verification phase-v86/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.848-1.883ms runs2/3 zero>10 worst5.318, run1 over10 x1 worst25.334 host-load spike (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v87 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v87/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros54 band-gap/55 spoke-climb/56 spring-under/57 shaft-stand, staging $2a/$69/$6b/$6c, visited sig +$2a; pad87 bandgap/spokeclimb/springunder/shaftstand patterns. Nav: MZ1 elite3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3893,896 $57/$61/button4336, LZ2 spring1517 nav45, SBZ1 ckpt8148,1292 wall8181 trace8181,1177 climb8176,780 nav39, MZ3 ckpt833 shaft1195 trace1422,716 nav612 wrong-branch.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893,1009 lamp3896 pit pad deaths>=1 invalid trace3892,881, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt8123,1262 r74 wall8181 climb reached8175,907 deaths0 r74 (sbz1-s201rv0, seg202 to8213,744/8800,840 blocked elite nav41) pad trace8181,1197, MZ3 ckpt833,1356 shaft1195 east1653 boss/capsule unreached pad trace1422,716.
+Verification phase-v87/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.847-1.910ms runs1/2 zero>10 worst8.125, run3 over10 x2 worst22.299 host-load spikes (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v88 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v88/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros58 climb-ledge/59 pit-cross/60 spring-east/61 shaft-east, staging $2c/$2d/$51/$6e, visited sig +$2c/$2d; pad88 ledge/pitcross/springeast/shafteast patterns. Nav: MZ1 elite3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 $57/$61/button4336, LZ2 spring1517 nav45, SBZ1 reached8175,907 r74 seg202 to8213,744/8800,840 nav41, MZ3 ckpt833 shaft1195 trace1422,716 nav612 wrong-branch.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893,1009 lamp3896 pit pad deaths>=1 invalid trace3892,881, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,953 deaths0 r74, MZ3 ckpt833,1356 shaft1195 east1653 boss/capsule unreached pad trace1422,716.
+Verification phase-v88/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.912-1.946ms runs2/3 zero>10 worst7.130, run1 over10 x2 worst24.330 host-load spikes (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v89 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v89/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros62 gap-ride/63 lamp-climb/64 spring-arc/65 ledge-stand, staging $63/$25/$7d/$3e, visited sig +$25/$7d/$3e; pad89 gapride/lampclimb/springarc/ledgestand patterns. Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 $57/$61/button4336, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,953, MZ3 ckpt833 shaft1195 trace1422,716 nav612 wrong-branch.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace3892,881, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,953 deaths0 r74, MZ3 ckpt833,1356 shaft1195 east1653 boss/capsule unreached pad trace1422,716.
+Verification phase-v89/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.895-1.927ms runs1/2/3 zero>10 worst6.841 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v90 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v90/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros66 band-stand/67 spoke-drop/68 spring-late/69 shaft-ledge, staging $0d/$4b/$13/$22, visited sig +$0d/$4b; pad90 bandstand/spokedrop/springlate/shaftledge patterns (main moved to end, monkeypatched layers effective, 3748 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 $57/$61/button4336, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 trace986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,506, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 east1653 boss/capsule unreached pad trace986,1260.
+Verification phase-v90/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.853-1.898ms runs1/3 zero>10 worst6.114, run2 over10 x1 worst22.263 host-load spike (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v91 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v91/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros70 ride-stand/71 button-drop/72 spring-early/73 shaft-hop, staging $54/$1e/$60/$4c, visited saturated (all placement IDs already in sig); pad91 ridestand/buttondrop/springearly/shafthop patterns (3880 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v91/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.902-1.977ms runs1/3 zero>10 worst9.485, run2 over10 x2 worst29.450 host-load spike (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v92 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v92/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros74 gap-wait/75 pit-stand/76 spring-roll/77 ledge-hop, staging $47/$58/$66/$67, visited saturated (all placement IDs already in sig); pad92 gapwait/pitstand/springroll/ledgehop patterns (4012 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v92/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.883-1.906ms runs1/2 zero>10 worst6.974, run3 over10 x2 worst24.435 host-load spike (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v93 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v93/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros78 band-wait/79 lamp-stand/80 spring-hop/81 shaft-stand2, staging $68/$41/$79/$73, visited saturated (all placement IDs already in sig); pad93 bandwait/lampstand/springhop/shaftstand2 patterns (4144 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v93/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.874-1.911ms runs1/2/3 zero>10 worst6.101 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v94 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v94/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros82 gap-stand2/83 button-stand/84 spring-stand/85 shaft-wait, staging $71/$30/$31/$53, visited saturated (all placement IDs already in sig); pad94 gapstand2/buttonstand/springstand/shaftwait patterns (4276 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v94/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.850-1.894ms runs1/2/3 zero>10 worst4.973 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v95 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v95/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros86 gap-stand3/87 button-stand2/88 spring-stand2/89 shaft-wait2, staging $32/$33/$52/$61, visited saturated (all placement IDs already in sig); pad95 gapstand3/buttonstand2/springstand2/shaftwait2 patterns (4408 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v95/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.868-1.913ms runs1/2/3 zero>10 worst5.037 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v96 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v96/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros90 gap-stand4/91 button-stand3/92 spring-stand3/93 shaft-wait3, staging $2f/$57/$41/$46, visited saturated (all placement IDs already in sig); pad96 gapstand4/buttonstand3/springstand3/shaftwait3 patterns (4540 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v96/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.866-1.895ms runs1/3 zero>10 worst4.483, run2 over10 x1 worst28.762 host-load spike (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v97 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v97/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros94 gap-stand5/95 button-stand4/96 spring-stand4/97 shaft-wait4, staging $61/$41/$53/$52, visited saturated (all placement IDs already in sig); pad97 gapstand5/buttonstand4/springstand4/shaftwait4 patterns (4672 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v97/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.862-1.887ms runs1/2/3 zero>10 worst5.982 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v98 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v98/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros98 gap-stand6/100 button-stand5/101 spring-stand5/102 shaft-wait5 (99=autopilot kind, skipped), staging $57/$33/$52/$61, visited saturated (all placement IDs already in sig); pad98 gapstand6/buttonstand5/springstand5/shaftwait5 patterns (4804 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v98/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.828-1.869ms runs1/2/3 zero>10 worst6.567 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v99 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v99/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros103 gap-stand7/104 button-stand6/105 spring-stand6/106 shaft-wait6, staging $41/$52/$61/$57, visited saturated (all placement IDs already in sig); pad99 gapstand7/buttonstand6/springstand6/shaftwait6 patterns (4932 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v99/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.887-1.900ms runs1/2/3 zero>10 worst4.766 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v100 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v100/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros107 gap-stand8/108 button-stand7/109 spring-stand7/110 shaft-wait7, staging $33/$61/$57/$41, visited saturated (all placement IDs already in sig); pad100 gapstand8/buttonstand7/springstand7/shaftwait7 patterns (5064 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v100/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.858-1.868ms runs1/2/3 zero>10 worst5.722 (hash66af75db unchanged, guest unchanged), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v101 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v101/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros111 gap-stand9/112 button-stand8/113 spring-stand8/114 shaft-wait8, staging $2f/$46/$53/$32, visited saturated (all placement IDs already in sig); pad101 gapstand9/buttonstand8/springstand8/shaftwait8 patterns (5196 patterns). Nav: MZ1 3253,716 nav14 gap384 band752, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v101/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.240-2.260ms runs1/2 zero>10 run3 over10 x1 worst10.614 host-load (hash66af75db unchanged, guest unchanged; v100 1.858-1.868 zero>10), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v102 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v102/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros115 gap-ride10/116 button-ride9/117 spring-ride9/118 shaft-ride9 (ride/walk before late jump, stand params to 800), staging $57/$33/$46/$53, visited saturated (all placement IDs already in sig); pad102 gapride10/buttonride9/springride9/shaftride9 patterns (5328 patterns). Nav: MZ1 3253,716 nav14 gap384 $2f3296/3520,744, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v102/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.217-2.223ms runs1/2/3 zero>10 worst6.041 (hash66af75db unchanged, guest unchanged; mean elevated vs v100 1.858-1.868 host-load caveat), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v103 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v103/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros119 gap-ride11/120 button-ride10/121 spring-ride10/122 shaft-ride10 (seg-scale params 0..32, reachable at seg4..60; v102 k>=55 mostly never entered p5), staging $32/$41/$2f/$61, visited saturated (all placement IDs already in sig); pad103 gapride11/buttonride10/springride10/shaftride10 patterns (5460 patterns). Nav: MZ1 3253,716 nav14 gap384 $2f3296/3520,744, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 to8213,744/8800,840 nav41 final8181,950, MZ3 ckpt833 shaft1195 pad986,1260 elite nav94 (was95).
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked elite nav41 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v103/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.197-2.237ms runs1/2 zero>10 run3 over10 x2 worst32.647 host-load spike (hash66af75db unchanged, guest unchanged; v102 2.217-2.223 zero>10 worst6.041, v100 1.858-1.868 zero>10), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v104 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v104/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros123 gap-ride12/124 button-ride11/125 spring-ride11/126 shaft-ride11 (seg-scale params 1..38, timings offset +2 vs v103), staging $46/$53/$57/$33, visited saturated (all placement IDs already in sig); pad104 gapride12/buttonride11/springride11/shaftride11 patterns (5592 patterns). Nav: MZ1 3253,716 nav14 gap384 $2f3296/3520,744, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 retry nav46 (v103 elite41 not reproduced) final8181,950, MZ3 ckpt833 shaft1195 pad986,1260 elite nav94.
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked retry nav46 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v104/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.148-2.206ms run1 over10 x1 worst12.396 host-load runs2/3 zero>10 (hash66af75db unchanged, guest unchanged; v103 2.197-2.237 run3 over10 x2, v102 zero>10), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v105 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v105/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros127 gap-ride13/128 button-ride12/129 spring-ride12/130 shaft-ride12 (seg-fit timings param+7..24, params 0..32; v104 repeat jumps param+48..52 never fired in seg<=45 lanes), staging $52/$2f/$32/$53, visited saturated (all placement IDs already in sig); pad105 gapride13/buttonride12/springride12/shaftride12 short waits fit total1100 (5724 patterns; v104 waits to 2400 truncated into duplicates). Nav: MZ1 3253,716 nav14 gap384 $2f3296/3520,744, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 elite nav41 reproduced (v104 retry46) final8181,950, MZ3 ckpt833 shaft1195 pad986,1260 elite nav108 (v103/v104 94 not reproduced).
+
+**Honest completeness: not complete, acts15/20 deaths0. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans (checkpoints phase-v105/STATUS.md), MZ/SYZ demos, no signed package/catalog. Local only, no git/push. Not push-ready, not 100%.**
+
+Verification phase-v105/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.202-2.235ms run1 over10 x1 worst12.507 host-load runs2/3 zero>10 (hash66af75db unchanged, guest unchanged; v104 2.148-2.206 run1 over10 x1, v102 zero>10), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+
+## Phase v106 (2026-12-25, local only)
+Guest unchanged (exact $52 formula, stream identity $32/$33/$52, boss $73 movement kept; audit phase-v106/audit/AUDIT.md nav+placements+probe). Dev-tools planner/pad rebuilt (main.rs dev-tools only): macros131 gap-ride14/132 button-ride13/133 spring-ride13/134 shaft-ride13 (lane-fit timings param+3..15, params 0..16; chain lanes seg4/10/14/20, v105 repeats param+19..24 unreachable in most lanes), staging $33/$61/$57/$46, visited saturated (all placement IDs already in sig); pad106 gapride14/buttonride13/springride13/shaftride13 short phases fit total1100 (5856 patterns); chain106 VOFF4 new P variants seg8/12 att0, seg6/30 att1, seeds170000+. Nav: MZ1 3253,716 nav14 gap384 $2f3296/3520,744, LZ1 ckpt3891 trace3892,881 pad4341,595 deaths1, LZ2 spring1517 nav45, SBZ1 ckpt8175,907 seg202 retry nav45 (v105 elite41 not reproduced) final8181,950, MZ3 ckpt833 shaft1195 pad986,1260 elite nav103 (v105 108, v103/v104 94).
+Acts15/20 deaths0 replay-verified (unchanged count): MZ1 blocked3253,716 elite nav14 pad trace3313,675, LZ1 ckpt3891,1004 wall3893 lamp3896 pit pad deaths>=1 invalid trace4341,595, LZ2 spring1517,506 elite nav45 pad trace1517,501, SBZ1 ckpt201 8175,907 r74 seg202 blocked retry nav45 pad trace8181,1036 final8181,950 deaths0 r74, MZ3 ckpt833,1356 shaft1195 boss6168/capsule6656 unreached pad trace986,1260.
+Verification phase-v106/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean2.183-2.209ms run1 over10 x1 worst10.417 host-load runs2/3 zero>10 (hash66af75db unchanged, guest unchanged; v105 2.202-2.235 run1 over10 x1), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts15/20. Open: MZ1/LZ1/LZ2/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v107 (2026-12-25, local only)
+Guest unchanged, no main.rs change (route-led, not generic macro spam; audit phase-v107/audit/AUDIT.md route graph + probe maps). Old records cross gates planner checkpoints cannot: grounded deaths0 truncations mz1-old1652 3957,852 (east of gap384, wedged monitor/east wall), lz1-old2784 4341,595 (button area), lz2-old7563 3535,1516 (deep-tunnel east, $63 conveyor shaft), sbz1-ckpt3523 8076,1036 grounded, mz3-upper554 1702,619 (east upper monitor dead-end, intended west/down/bottom). Chain targets/prefixes + scripted pad probes only.
+Acts16/20 deaths0 replay-verified (LZ2 restored COMPLETE 8546 r4 signpost4438,1053 via conveyor elite3502,1156 -> ckpt310 3775,1150): MZ1 east3957,852/3765,972 ckpt340 3290,972 elite nav42/77 lower-chamber entry blocked, LZ1 east5335,947 elite nav112, SBZ1 wall8181,913-949 elite nav83-98 pad trace8181,941, MZ3 bottom1653,1719 elite nav54 shaft1195,1661 boss6168/capsule6656 unreached.
+Verification phase-v107/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen16/20 + giant2979 ss1 r53, demos GHZ full exact1377/1796 pf1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.840-1.882ms run1 over10 x2 worst27.298 run3 over10 x2 worst14.005 run2 zero>10 host-spike caveat (hash66af75db unchanged; zero-over-10 not re-proven), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts16/20. Open: MZ1/LZ1/SBZ1/MZ3 replans, boss lava/flame spawns+children, patrol slot-parity/slope, camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v108 (2026-12-25, local only)
+Guest unchanged, no main.rs change (route-led; audit phase-v108/audit/AUDIT.md route graph + probe maps, oldscan of distinct old records none cross further). Chain rounds seg400-430 + scripted pad + momentum sweeps864/act, corrected targets: MZ1 west/bottom lamppost2688,1356 (west2570,972/880, east blocked2729 $33/button, drop no grounded y>1100) and east-upper3957,852 apex750 wall720 elite nav69; LZ1 stay upper4658,655->4853,674 wall4853 elite nav26 to5168,640 (v107 lower5335 wrong branch); MZ3 ckpt400 1257,1724 ckpt410 1195,1629 elite nav55, jump1653,1629, boss/capsule unreached; SBZ1 upper7552,835 elite nav59, wall8181,906 sweep apex941 platform772.
+Acts16/20 deaths0 replay-verified, unchanged vs v107; no new completion, no guest change/evidence.
+Verification phase-v108/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen16/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.853-1.885ms runs1-2 zero>10 run3 over10 x3 worst24.215 host-spike caveat (hash66af75db unchanged; zero-over-10 not re-proven), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts16/20. Open: MZ1 lower-entry/wall720, LZ1 harpoon/$61 east4853, SBZ1 platform772, MZ3 shaft/$52 boss, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v109 (2026-12-25, local only)
+Guest unchanged, no main.rs change (route-led mechanism-phase sweeps mech109.py + chains seg500-520; audit phase-v109/audit/AUDIT.md). SBZ1 restored COMPLETE4374 deaths0 r32 signpost8802,844: upper7552,835 slope/BallHog sweep1852 crossed129 grounded8004,792 apex8021,735 platform772, east jump over saw8213,744. MZ1 east3957,852 sweep2652 apex757 wall720 crossed0, west2704,973 drop288 no grounded y>1150 chain2720,978 blocked2688,1356; LZ1 upper4853,674 sweeps2100+1860 max4853 falls4917,1260 chain nav26 blocked5168,640; MZ3 ckpt410 1195,1629 sweep2064 apex1204,1582 east1653,1724 trap, west564,1740 elite288,1709 nav31 blocked400,1400, boss/capsule unreached.
+Acts17/20 deaths0 replay-verified (+1 vs v108); no guest change/evidence.
+Verification phase-v109/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen17/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.887-1.907ms runs1-3 zero>10 worst7.288 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293.
+**Honest completeness: not complete, acts17/20. Open: MZ1 lower-entry/wall720, LZ1 harpoon/$61 east4853, MZ3 shaft/$52 boss, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v110 (2026-12-25, local only)
+Guest unchanged, no main.rs change (route-led exact phase-grid sweeps + chains seg600; audit phase-v110/audit/AUDIT.md). MZ1 slope-truncation momentum/monitor grids4156 crossed0 apex632@3882 wall arrival3957,714 feet733 vs top720 (13px short), monitor-top826 jump crossed0, lower chain3509,940 blocked3872,984; LZ1 grounded4658,655 phase grid768 wait0-252step4 crossed0 max4853,755, lower ckpt600 4933,1196 east-low5365,991 blocked5456,900; MZ3 $33 push-position+$52 phase grid1088 crossed0 apex1582@1216, early-upper2037,683 blocked2184,1480, boss/capsule unreached.
+Acts17/20 deaths0 replay-verified (unchanged vs v109); no guest change/evidence.
+Verification phase-v110/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen17/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.844-1.887ms runs1-3 zero>10 worst6.059 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts17/20. Open: MZ1 lower-entry/wall720, LZ1 $61 float-steps east4853, MZ3 shaft/$52 boss, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v111 (2026-12-25, local only)
+Guest unchanged, no main.rs change (route-led west-room/$61/stack grids+chains seg700-730; audit phase-v111/audit/AUDIT.md). MZ1 $2f384 crossed0, west push2740,995 $33/button ride3957,852, bottom2688,1356/east-shaft4192,1113 blocked; LZ1 $61 grids390 crossed0 ckpt710 4965,1068, $61@5168,656/button5808,648 unreached; MZ3 stack488 apex1582, button885,1292 trap, boss/capsule unreached.
+Acts17/20 deaths0 replay-verified (unchanged vs v110); no guest change/evidence.
+Verification phase-v111/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen17/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.851-1.881ms runs1-2 zero>10 run3 over10 x2 worst28.187 host spike hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+
+## Phase v112 (2026-12-25, local only)
+Guest unchanged, no main.rs change (route-led exact staging grids+chains seg800-820; audit phase-v112/audit/AUDIT.md). MZ1 $33-on-button2756,997 capture, $31@2656 risen892, west drop2602,1068, bottom-east4211,1292, elite4340,1085 nav27, slot4452,780 blocked; LZ1 $61@5104,944 s30 static stand, harpoon upper4853 crossed0, east5257,954, button5808,648 unreached; MZ3 $33@752,1678 unmoved dy62 under-push, stand apex1582, lamppost3488,1772/boss/capsule unreached.
+Acts17/20 deaths0 replay-verified (unchanged count vs v111); no guest change/evidence.
+Verification phase-v112/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen17/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.836-1.852ms runs1-3 zero>10 worst4.179 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts17/20. Open: MZ1 east-lift slot4452, LZ1 $61@5328/button5808, MZ3 $52/lamppost3488 boss, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v113 (2026-12-26, local only)
+Guest unchanged, no main.rs change (route-led exact boarding grids+chains seg900; audit phase-v113/audit/AUDIT.md). MZ1 $52-west/$31@4176 boarding4250,899 deaths0 miny846 deaths1, slot4452,780 blocked nav27; LZ1 $61@5328 boarding best5109 deaths1, harpoon4853 crossed0, button5808,648 unreached; MZ3 $52/$46 apex1582 crossed0, lamppost3488,1772/boss6168,680/capsule6656,636 unreached.
+Acts17/20 deaths0 replay-verified (unchanged count vs v112); no guest change/evidence.
+Verification phase-v113/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen17/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.836-1.901ms runs1-3 zero>10 worst8.970 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts17/20. Open: MZ1 east-lift slot4452, LZ1 $61@5328/button5808, MZ3 $52/lamppost3488 boss, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v114 (2026-12-26, local only)
+Guest unchanged, no main.rs change (route-led step8 boarding/east grids+chains seg1000; audit phase-v114/audit/AUDIT.md). MZ1 RESTORED: stand4221,973 east-jump step8 grounded4437,844 slot4452 crossed, repeated east-jump COMPLETE5800f 6244,578 r29 deaths0 signpost in-act; LZ1 $61@5328/button5808 unreached grounded5365 deaths1 elite nav66; MZ3 apex1582 $33@752 unmoved lamppost3488/boss6168/capsule6656 unreached nav79.
+Acts18/20 deaths0 replay-verified (+MZ1 vs v113); no guest change/evidence.
+Verification phase-v114/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen18/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.860-1.863ms runs1-3 zero>10 worst5.218 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts18/20. Open: LZ1 $61@5328/button5808, MZ3 $46/$52 lamppost3488 boss, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v115 (2026-12-26, local only)
+Guest unchanged, no main.rs change (east/slab/board/gap/push/slowpush grids+chains seg1100-1300; audit phase-v115/audit/AUDIT.md). LZ1 $61@5168,590/button5808,648 unreached best5263,944 elite nav124 deaths1 invalid grids; MZ3 apex1582 $33->772, grounded885,1292/1621,1100, lamppost3488/boss6168/capsule6656 unreached.
+Acts18/20 deaths0 replay-verified (unchanged vs v114); no guest change/evidence.
+Verification phase-v115/verify/final-verify.log (single batched run): tests208+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen18/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.925-1.956ms runs1-3 run2 over10 x1 worst10.887 host spike runs1/3 zero>10 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts18/20. Open: LZ1 $61@5168/button5808, MZ3 $46/$52 lamppost3488 boss, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v116 (2026-12-26, local only)
+Guest ROM water machine $3C32 implemented (water_machine+test; audit phase-v116/audit/AUDIT.md). LZ1 $3C64 camx/y/stage targets184/264/232/792/1480/936->264, LZ2 808/968/1064, LZ3 stage machine, SBZ3 552/1224, current1px/f; fixed184 wrong explained $61 ceiling590. Rescreen14/20: LZ1/2/3 SBZ3 invalidated, MZ3 missing; replan chains ckpt LZ1 1094/LZ2 1236/LZ3 1508/SBZ3 2554 blocked underwater.
+Acts14/20 deaths0 replay-verified (-4 vs v115, exactness regression).
+Verification phase-v116/verify/final-verify.log (single batched run): tests209+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen14/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.874-1.891ms runs1-3 zero>10 worst6.419 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts14/20. Open: LZ1/2/3 SBZ3 replan under exact water, MZ3 $46/$52 lamppost3488 boss, water side effects $F7E5/LZ3 spawns, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v117 (2026-12-26, local only)
+Guest unchanged (exact v116 water kept, no ROM/capture guest-bug evidence); route-led staging grids phase-v117/acts (spoke/wheel/conveyor/float phase from ckpt1701/1702 + old prefixes): LZ1 2362,236->3637,1260 conveyor4130/$61 float936/button5808 unreached, LZ2 2741,748 deaths0 wall, LZ3 6645,1185->7077,108 deaths0 top wall, SBZ3 5621,1260 deaths0, MZ3 2037,653 deaths0 wall. No act restored.
+Acts14+giant deaths0 replay-verified (screen15/20 incl giant, same v116; LZ1/2/3 SBZ3 invalidated, MZ3 missing).
+Verification phase-v117/verify/final-verify.log (single batched run): tests209+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.879-1.915ms runs1-3 zero>10 worst5.933 hash66af75db, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts14+giant/20. Open: LZ1 conveyor/$61/button5808, LZ2 button2704/spoke2816, LZ3 top7077/capsule8400, SBZ3 upper exit3728, MZ3 $46/$52 lamppost3488 boss, water side effects $F7E5/LZ3 spawns, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v118 (2026-12-26, local only)
+Guest unchanged (exact v116 water kept, no ROM/capture guest-bug evidence); exact staging grids/chains phase-v118/acts (spindash/roll/runup/ride phase, deaths teleport>40): SBZ3 COMPLETE frame3296 deaths0 r3 via west spokes3189,780->3765,492->springs3829,236->exit3728,120, LZ1 grounded3909,940 dist476 chain4336,700 nav75, LZ2 2805,492 dist19 spoke2816,512 nav171 east, LZ3 7077,108/chain7116,18 capsule8400 unreached, MZ3 2037,653 lamppost3488/boss unreached.
+Acts15+giant deaths0 replay-verified (screen16/20 incl giant, +1 vs v117; LZ1/2/3 invalidated, MZ3 missing).
+Verification phase-v118/verify/final-verify.log (batched): tests209+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen16/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.895-2.002ms hash66af75db run2 zero>10 worst5.533 other runs non-repro host spikes over10 worst44.889, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts15+giant/20. Open: LZ1 conveyor/$61/button5808, LZ2 spoke2816 east, LZ3 top7116/capsule8400, MZ3 $46/$52 lamppost3488 boss, water side effects $F7E5/LZ3 spawns, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v119 (2026-12-26, local only)
+Guest unchanged (exact v116 water kept, no ROM/capture guest-bug evidence); exact staging rescreen phase-v119/acts (expanded30 moves hop/drift/spindash-revs/long-runup/short-hops/long-ride/roll-jump/phase-shift, deaths teleport>40, chains seg1900 wall45 VOFF3/5/7/9): LZ1 grounded3909,940 dist476 chain4336,700 nav75 lamp3896,1388 dist289, LZ2 2805,492 spoke2816,512 dist19 chain3200,700 elite nav144 (was171) east-lower3372 unreached, LZ3 7077,108 chain7125,18 (was7116) capsule8400,187 unreached, MZ3 2037,653/1653,1724 lamppost3488 boss6168 capsule6656 unreached.
+Acts15+giant deaths0 replay-verified (screen16/20 incl giant, unchanged vs v118; LZ1/2/3 invalidated, MZ3 missing).
+Verification phase-v119/verify/final-verify.log (batched): tests209+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen16/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.852-1.886ms hash66af75db runs2/3 zero>10 worst6.211/5.206 run1 non-repro host spikes x2 worst30.406, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts15+giant/20. Open: LZ1 conveyor/button5808/lamp3896, LZ2 spoke2816 east-lower3372, LZ3 top7125/capsule8400, MZ3 lamppost3488 boss6168 capsule6656, water side effects $F7E5/LZ3 spawns, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v120 (2026-12-26, local only)
+Guest ROM-decode wall mechanisms (audit phase-v120/audit/AUDIT.md, ROM bytes disasm): $63 conveyor segment-velocity once/waypoint $12570 + button14 reversal $12502, $57 spoke angle-word flip-init/step ((sub&F0)signed)<<3/count sub&7-bit3/integer-px/LZ-parent-hurt, $46 type2-osc-fallthrough + type3 fall-land->4, $52 type6 fall-land->0 fixed + wall_mechanisms_v120 test; $61 float and $30 route verified guest matches ROM, unchanged.
+Acts10+giant deaths0 replay-verified (screen11/20 incl giant, -5 vs v119 exactness regression: MZ1/SYZ1/2/3/SBZ3 invalidated by exact $46/$57, LZ1/2/3 invalid, MZ3 missing; grids/chains seg2000 MZ3 ckpt3354,748->4810,885, SBZ3 3810,236 exit dist92, LZ3 7125,13, LZ1 3317 nav54, LZ2 2730 nav76).
+Verification phase-v120/verify/final-verify.log (batched): tests210+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.848-1.896ms hash66af75db runs2/3 zero>10 worst3.887/4.969 run1 host spikes x5 worst29.463, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts10+giant/20. Open: MZ1/SYZ1-3/SBZ3 replans under exact $46/$57, LZ1 conveyor/button5808, LZ2 spoke2816 east3372, LZ3 top7125/capsule8400, MZ3 boss6168/capsule6656, $F7C0 spawn-reversed, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v121 (2026-12-26, local only)
+Guest unchanged, no main.rs change (planner-dev replan only, no ROM/capture evidence of guest bug; exact v120 $63/$57/$46/$52 kept; audit phase-v121/audit/AUDIT.md). Grounded prefixes, grids450x9+extra/boss, chains seg2100-2300 wall40-90 att2-3 stepwise targets.
+Acts12+giant deaths0 replay-verified (screen13/20, +2 vs v120: SBZ3 COMPLETE2998, SYZ1 COMPLETE8379 ss1 restored; staging MZ1 3957,852 nav51, SYZ2 5247,1231 nav52, SYZ3 capsule11782 boss7, LZ1 4341,595 button5808 blocked, LZ2 2730,1251 nav76, LZ3 7061,172 capsule8400 unreached, MZ3 capsule6572/east7152 boss8 unbeaten).
+Verification phase-v121/verify/final-verify.log (batched): tests210+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen13/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.850-1.897ms hash66af75db zero>10 x3 worst9.027, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts12+giant/20. Open: MZ1 slot4452, SYZ2 lamp6384, SYZ3/MZ3 boss fight (capsule reached, boss7/8), LZ1 button5808, LZ2 spoke2816/east3372, LZ3 top7125/capsule8400, $F7C0 spawn-reversed, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v122 (2026-12-26, local only)
+Guest unchanged, no main.rs change (boss-fight exact grids scored by hits-left + offset grids450x5 + chains seg2400; no ROM/capture evidence of guest bug; exact water/$63/$57/$46/$52 kept; audit phase-v122/audit/AUDIT.md).
+Acts14+giant deaths0 replay-verified (screen15/20, +2 vs v121: MZ3 COMPLETE7747 boss0 via east120alt shuttle, SYZ3 COMPLETE10307 boss0 via west16+vj28 east-ledge vertical jumps; staging MZ1 3957,852 nav51, SYZ2 5247,1231 nav52 grid5589, LZ1 4341,595 nav107, LZ2 2730,1251 nav76, LZ3 7061,172 capsule8400 unreached).
+Verification phase-v122/verify/final-verify.log (batched): tests210+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen15/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.873-1.888ms hash66af75db runs1/2 zero>10 worst4.691 run3 over10x1 worst12.224 host spike, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts14+giant/20. Open: MZ1 slot4452, SYZ2 lamp6384, LZ1 button5808, LZ2 spoke2816/east3372, LZ3 top7125/capsule8400, $F7C0 spawn-reversed, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v123 (2026-12-26, local only)
+ROM-decoded $18 platform $7E4A/$7F5A from supplied ROM bytes (audit phase-v123/audit/AUDIT.md): guest axes swapped (1/5 horizontal, 2/6/10/11/12 vertical), $26=prev-frame $FE78 osc6, subtype8 vertical rise; fixed + tests updated (tilt sin($38)*4 residual). Exact staging grids450x5/chains seg2500 plateaued first (MZ1 nav51, SYZ2 nav52, LZ1 elite nav73, LZ2 nav76, LZ3 elite7090,18).
+Acts15+giant deaths0 replay-verified (screen16/20, +1 vs v122: SYZ2 COMPLETE7256 ss1 r68 via vertical $18@5344,954s02 crossing lamp6384; GHZ2 invalidated by exact $18 then restored2332; staging MZ1 3957,852 nav51, LZ1 4341,595 button5808, LZ2 2730,1251 nav76, LZ3 7061,172 capsule8400 unreached).
+Verification phase-v123/verify/final-verify.log (batched): tests210+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen16/20 + giant2979 ss1 r53, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.868-1.896ms hash66af75db zero>10 x3 worst5.128, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts15+giant/20. Open: MZ1 slot4452, LZ1 button5808, LZ2 spoke2816/east3372, LZ3 top7125/capsule8400, $18 tilt, $F7C0 spawn-reversed, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v124 (2026-12-26, local only)
+ROM-decoded $56 moving block $10286 from supplied ROM bytes (audit phase-v124/audit/AUDIT.md): frame=(subtype>>4)&7 size table $10298, kind1/2 horizontal osc2/7, 3/4 vertical, subtype>=$80 button slide 5/12, 6/13 sign return, 7 button14 east; guest width48/64 height16 vertical-oscillator all subtypes. Fixed + buttons_sign + test (square8-11/remember residual); $2F/$31/$32/$71 verified unchanged.
+Acts11 screen11/20 deaths0 replay-verified (-5 vs v123 exactness regression: SYZ1/2/3 SLZ3 giant invalidated by exact $56, MZ1/LZ1/2/3 blocked; grids450x8 + chains seg2600 no restoration; staging MZ1 3957,852 nav51, LZ1 3653,1196 elite nav63, LZ2 2357,492 nav30, LZ3 6021,1772 elite nav37, SYZ1 1973,285, SYZ2 5317,1468 nav52, SYZ3 3573,1300 elite nav158, SLZ3 5636,1920 elite nav143, giant 3829,1484 elite nav52).
+Verification phase-v124/verify/final-verify.log (batched): tests211+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.870-1.917ms hash66af75db runs1/3 zero>10 worst5.845 run2 over10x1 worst11.094 host spike, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts11/20. Open: SYZ1/2/3 SLZ3 giant replans under exact $56, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 top7600/capsule8400, $56 square/remember, $18 tilt, $F7C0 spawn-reversed, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v125 (2026-12-26, local only)
+ROM-decoded $56 square orbit 8-11 $10640 from supplied ROM bytes (audit phase-v125/audit/AUDIT.md): radius16/48/80/112, d0=osc byte (kind8 byte>>1) $FE88/$FE8C/$FE90/$FE94, quadrant $22&3 increments on speed word 0, init flipX toggled non-LZ if speed<0; oscillator entries10-13 init $4118/$412C values $2080/$3080/$5080/$7080 speeds180/270/450/630 dir $FE5E=$007C, update $4176 accel/threshold (2,32)(3,48)(5,80)(7,112). True square only SLZ s$58-5B (LZ/SBZ s$E8-FA are >=$80 button slides); guest square static fixed + test (remember residual).
+Acts11 screen11/20 deaths0 replay-verified (same vs v124, SLZ2 still passes; grounded prefixes all 9 walls, grids600x9 + chains seg2700 wall45 att2 no restoration; progress LZ1 staging4341,595 dist6, SLZ3 6479,1644, giant5365,1231; staging MZ1 3957,852 nav51, LZ1 elite nav107 button5808, LZ2 2357,492 nav30, LZ3 6021,1772 nav37, SYZ1 1973,285 nav9999, SYZ2 5317,1468 nav52, SYZ3 3573,1300 elite nav157, SLZ3 elite nav123, giant elite nav52).
+Verification phase-v125/verify/final-verify.log (batched): tests212+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.865-1.887ms hash66af75db runs2/3 zero>10 worst4.636 run1 over10x2 worst21.248 host spike, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts11/20. Open: SYZ1/2/3 SLZ3 giant replans under exact $56 incl square, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, $56 remember, $18 tilt, $F7C0 spawn-reversed, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v126 (2026-12-26, local only)
+Grounded replan grids600x9 (wait40..232) + chains seg2800 wall45 att2 (phase-v126/STATUS.md, audit phase-v126/audit/AUDIT.md): plateau MZ1 3957/LZ1 4341,595/LZ2 2357/LZ3 6021/SYZ1 1973/SYZ3 3573/SLZ3 6479/giant5365, but SYZ2 lamp6384 crossed (best0 6493,909, best4 max8693,1118 deaths0, grounded prefix126b 8690,1052). Plateau -> ROM-decoded $F7C0 conveyor spawn-reversed from supplied ROM bytes: $63 init $1241A latch $3B=1/step $3A=-4/counter-=4 wrap if $F7C0, set $12514 on button14 reversal $12502, belt $124DE + anim-tile direction visual, $6F $16324 same init no button check (unreachable in SBZ); guest respawned forward/re-reversible, fixed (manager conveyor_reversed, clear reset) + test conveyor_spawn_reversed_v126.
+Acts11 screen11/20 deaths0 replay-verified (same vs v125; rescreen unchanged under $F7C0, chains all BLOCKED first target; staging MZ1 3957,852 nav51, LZ1 elite nav108 button5808, LZ2 2357,492 nav30, LZ3 6021,1772 nav37, SYZ1 1973,285 nav9999, SYZ2 8693,1002 nav9999 signpost10592, SYZ3 3573,1300 retry nav158, SLZ3 6479,1644, giant 5365,1231).
+Verification phase-v126/verify/final-verify.log (batched): tests213+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.842-1.916ms hash66af75db runs1/3 zero>10 worst4.192 run2 over10x2 worst27.131 host spike, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts11/20. Open: SYZ2 east8693/signpost10592, SYZ1/3 SLZ3 giant replans, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, belt/anim $F7C0 direction, $56 remember, $18 tilt, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v127 (2026-12-26, local only)
+Grounded grids600x9 (wait64..256, SYZ2 east first, grounded8690,1052) + chains seg2900 wall45 att2 (phase-v127/STATUS.md, audit phase-v127/audit/AUDIT.md): SYZ2 COMPLETE8180 deaths0 r51 signpost10592; plateau MZ1 3957/LZ1 4341,595/LZ2 2357/LZ3 6021/SYZ1 1973/SYZ3 3573/SLZ3 7413,1395/giant5589,1260. Plateau -> ROM-decoded $18 tilt $7ED6/$7EFA/$7F2C from supplied ROM bytes: $38 angle step4 standing/not, y=mover+sin($38)*4/256 sink0..4; guest unmodelled, fixed extra[7] all kinds (kind4 delta, kind8 rise) + test platform_tilt_sink_v127.
+Acts12 screen12/20 deaths0 replay-verified (+1 vs v126; tilt invalidated GHZ3 deaths2, boss grid882 restored COMPLETE5816 boss0; chains blocked first target MZ1 nav51, LZ1 elite nav93, LZ2 nav30, LZ3 nav37, SYZ1 nav9999, SYZ3 elite nav157, SLZ3 nav167, giant lane5771).
+Verification phase-v127/verify/final-verify.log (batched): tests214+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen12/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.866-1.909ms hash66af75db runs2/3 zero>10 worst6.661 run1 over10x1 worst24.096 host spike, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts12/20. Open: MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 SLZ3 giant replans, belt/anim $F7C0 direction, $56 remember, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v128 (2026-12-26, local only)
+Grounded grids600x8 (wait88..280) + chains seg3000 wall45 att2 (phase-v128/STATUS.md, audit phase-v128/audit/AUDIT.md): giant staging PROGRESS 6493,909 r32 dist1 to5968,736 (was5589,1260), chain lane7770,845 elite nav27 dist457 to8200,1000; plateau MZ1 3957/LZ1 4341,595/LZ2 2357/LZ3 6021/SYZ1 1973/SYZ3 3573/SLZ3 7413. Plateau -> ROM-decoded $56 remember $FC00 $1035A/$104DC/$10540 from supplied ROM bytes: slid button-block respawns kind6/13 offset0, guest reset full offset, fixed slid_blocks+BlockSlid+restore + test moving_block_remember_v128.
+Acts12 screen12/20 deaths0 replay-verified (same vs v127; rescreen unchanged, no invalidation; chains blocked first target MZ1 nav51, LZ1 elite nav107, LZ2 nav30, LZ3 nav37, SYZ1 nav9999, SYZ3 elite nav151, SLZ3 nav162, giant nav27).
+Verification phase-v128/verify/final-verify.log (batched): tests215+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen12/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.897-1.906ms hash66af75db zero>10 x3 worst5.237, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts12/20. Open: MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 SLZ3 giant replans (giant staging6493 r32, lane7770 nav27), belt/anim $F7C0 direction, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v129 (2026-12-26, local only)
+Giant ring-collect staging first: staging6493 r32/lane7770 nav27 superseded - complete-syz2 route holds r51 at signpost10592 ground1469, giant10688,1408; jump grid6930 winner t8110w40h8 frame8155 ss1 r51 deaths0 COMPLETE (phase-v129/STATUS.md, audit phase-v129/audit/AUDIT.md). Grounded grids600x7 wait112..304 + chains seg3100 wall45 att2 others plateau/blocked (MZ1 3957 nav51, LZ1 4341 elite nav113, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav158, SLZ3 7413 dist296 elite nav170). Plateau -> ROM-decode $63 belt $7F $124DE frame+-1&3 by $F7C0, guest forward-only fixed ctx conveyor_reversed + test conveyor_belt_direction_v129.
+Acts12+giant screen13/20 deaths0 replay-verified (+1 vs v128; rescreen unchanged under belt fix, no invalidation).
+Verification phase-v129/verify/final-verify.log (batched): tests216+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen13/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.903-1.912ms hash66af75db runs1/2 zero>10 worst6.947 run3 over10x2 worst24.220 host spike, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts12+giant screen13/20. Open: MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 SLZ3 replans, LZ palette $F650 direction, water side effects, boss lava/flame, patrol/camera/parallax/palette/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v130 (2026-12-26, local only)
+Grounded grids600x7 wait136..328 + chains seg3200 wall45 att2 plateau/blocked (MZ1 3957 nav51, LZ1 4341 elite nav126, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav150, SLZ3 7413 dist297 elite nav165; phase-v130/STATUS.md, audit phase-v130/audit/AUDIT.md). Plateau -> ROM-decode PalCycle $193E all zones (MZ rts, LZ period3/dest43+underwater/conveyor $19D8 gate+counter by $F7C0, SYZ period8 rows idx43,45,46, SLZ rows idx55/59,61, SBZ table entries+conveyor counter), guest single period6 rotation fixed exact rows/dests/periods/counters + test palette_cycle_v130 (non-GHZ phase provisional).
+Acts12+giant screen13/20 deaths0 replay-verified (same vs v129; rescreen unchanged under PalCycle fix, no invalidation).
+Verification phase-v130/verify/final-verify.log (batched): tests217+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen13/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.839-1.854ms hash66af75db zero>10 x3 worst5.083, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts12+giant screen13/20. Open: MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 SLZ3 replans, non-GHZ PalCycle phase, water side effects, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v131 (2026-12-26, local only)
+Grounded grids600x7 wait160..352 + chains seg3300 wall45 att2 plateau/blocked (MZ1 3957 nav51, LZ1 elite nav77, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav149, SLZ3 7413 elite nav163; phase-v131/STATUS.md, audit phase-v131/audit/AUDIT.md). Plateau -> ROM-decode AnimateLevelGfx $1C024 all zones (LZ/SYZ/SLZ rts, MZ counter%3+lava byte-scroll+third set, SBZ smoke x2 dest8900/8A80 holds $B4/$78, FZ reload7+table), guest MZ/SBZ/FZ sets fixed exact + test animated_art_v131 (one-set-per-call/$F7BE/FZ-RAM/non-GHZ phase residual).
+Acts12+giant screen13/20 deaths0 replay-verified (same vs v130; rescreen unchanged under AnimateLevelGfx fix, no invalidation).
+Verification phase-v131/verify/final-verify.log (batched): tests218+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen13/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.893-1.910ms hash66af75db run1 zero>10 worst5.882 runs2/3 host spikes27.255/11.885, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts12+giant screen13/20. Open: MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 SLZ3 replans, anim priority/$F7BE/FZ-RAM/non-GHZ phase, water side effects, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v132 (2026-12-26, local only)
+Grounded grids600x7 wait184..376 + chains seg3400 wall45 att2 plateau/blocked (MZ1 3957 nav51, LZ1 4341,595 elite nav157 OOM, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav149, SLZ3 7413 elite nav178; phase-v132/STATUS.md, audit phase-v132/audit/AUDIT.md). Plateau -> ROM-decode $5A circling platform $10D5A (mover $10DEC d=(osc entry8/9 byte $FE80/$FE84-$50) signed byte, bit0 neg both, bit1 neg+swap, bit2 neg d1; entries accel2/threshold80 init $0080 dir entry8 clear/9 set, diagonal period572), guest radius64 sin/cos frame*2 fixed exact osc_circ + test circling_platform_5a_v132.
+Acts10+giant screen11/20 deaths0 replay-verified (-2 vs v131 exactness regression: SLZ1/SLZ2 invalidated by exact $5A max5237/6261, replan grids600x2+chains seg3400 SLZ1 max7157 elite nav146 / SLZ2 6261 elite nav22 no restoration).
+Verification phase-v132/verify/final-verify.log (batched): tests219+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.869-1.885ms hash66af75db zero>10 x3 worst4.218, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts10+giant screen11/20. Open: SLZ1/2 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 SLZ3 replans, anim priority/$F7BE/FZ-RAM/non-GHZ phase, water side effects, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v133 (2026-12-26, local only)
+SLZ-first grounded grids600x9 wait208..400 + chains seg3500 wall45 att2 plateau/blocked (SLZ1 dist325 elite nav141, SLZ2 6261 elite nav22, MZ1 3957 nav51, LZ1 prefix4341,595 elite nav96, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav149, SLZ3 exact staging2820,1484 elite nav212 max3573 — v132 SLZ3 7413 was pre-$5A-fix; phase-v133/STATUS.md, audit phase-v133/audit/AUDIT.md). Plateau -> ROM-decode $F7BE giant-ring art stream $1C510/$9E1C (rings>=50 spawn sets $F7BE=$C40, 7 chunks $1C0 ROM $6A324..$6AF64 -> VRAM $8000..$8C40), guest had no stream; fixed giant_stream + test giant_ring_stream_f7be_v133.
+Acts10+giant screen11/20 deaths0 replay-verified (same vs v132, no restoration, no invalidation).
+Verification phase-v133/verify/final-verify.log (batched): tests220+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.831-1.872ms hash66af75db zero>10 x3 worst5.960, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts10+giant screen11/20. Open: SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, anim priority/FZ-RAM/non-GHZ phase, water side effects, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v134 (2026-12-26, local only)
+SLZ-first grounded grids600x9 wait232..424 + chains seg3600 wall45 att2 plateau/blocked (SLZ1 dist325 elite nav141, SLZ2 6261 nav50, MZ1 3957 nav51, LZ1 prefix4341,595 elite nav96, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav157, SLZ3 staging2820,1484 elite nav203 max3993; phase-v134/STATUS.md, audit phase-v134/audit/AUDIT.md). Plateau -> ROM-decode AnimateLevelGfx one-set-per-call priority $1C054/$1C112/$1C1EC/$1C2A2 (expiry bra-returns, later timers untouched; MZ set0 bsr falls through; SBZ hold $F7B4/$F7B5 separate, period hold+8 vs guest mask+9), guest updated all sets; fixed priority + hold field + test anim_priority_v134.
+Acts10+giant screen11/20 deaths0 replay-verified (same vs v133, no restoration, no invalidation).
+Verification phase-v134/verify/final-verify.log (batched): tests221+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.867-1.897ms hash66af75db zero>10 x3 worst7.100, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts10+giant screen11/20. Open: SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, FZ-RAM/non-GHZ phase, water side effects, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v135 (2026-12-26, local only)
+SLZ-first grounded grids600x9 wait256..448 + chains seg3700 wall45 att2 plateau/blocked (SLZ1 dist325 elite nav141, SLZ2 6261 elite nav39, MZ1 3957 nav51, LZ1 prefix4341,595 elite nav107, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav148, SLZ3 staging2820,1484 elite nav203 max3711; phase-v135/STATUS.md, audit phase-v135/audit/AUDIT.md). Plateau -> ROM-decode FZ RAM animated art: init $51BC Kosinski $6175E->RAM $9400 exactly $1000 bytes, $1C2A2 waterfall dual ROM $66CD6->$6B80 + RAM $9400->$7200 reload7, $1C33C RAM $9800 table00 01 02 01->$7000 reload$E, $1C37A RAM $9E00->$6800 reload$B (guest had only waterfall ROM + flowers); fixed fz_ram_art + seq7/seq8 + test fz_ram_anim_v135.
+Acts10+giant screen11/20 deaths0 replay-verified (same vs v134, no restoration, no invalidation; FZ1026 passes).
+Verification phase-v135/verify/final-verify.log (batched): tests222+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen11/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.893-1.918ms hash66af75db runs1/3 zero>10 worst5.426 run2 2 non-repeating host spikes worst24.080, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts10+giant screen11/20. Open: SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, non-GHZ anim phase, water side effects, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v136 (2026-12-26, local only)
+SLZ-first grounded grids600x9 wait280..472 + chains seg3800 wall45 att2 plateau/blocked (SLZ1 dist325 elite nav141, SLZ2 6261 elite nav39, MZ1 3957 nav51, LZ1 prefix4341,595 elite nav97, LZ2 2357 nav30, LZ3 6021 nav37, SYZ1 1973 nav9999, SYZ3 3573 elite nav157, SLZ3 staging2820,1484 elite nav200 max4486; phase-v136/STATUS.md, audit phase-v136/audit/AUDIT.md). Plateau -> ROM-decode water transition $12D78: enter asr xvel/2, asr yvel twice /4, gsp untouched, speeds $300/6/$40; exit asl yvel*2 unconditional cap $F000 (-16px/f), speeds $600/$C/$80; splash+sfx $AA both ways iff scaled yvel!=0 (guest yvel/2, gsp/2, rising-only uncapped, splash enter-only); fixed set_underwater + test water_transition_v136.
+REGRESSION acts9+giant screen10/20 (was11/20): exact water invalidated SBZ3 (stuck3189,780); replan grid dist59 + chain ckpt3719,1132 deaths0 blocked $61 steps3662,940 nav17, no restoration. Passing GHZ MZ2/3 SYZ2+giant SBZ1/2 FZ deaths0 replay-verified.
+Verification phase-v136/verify/final-verify.log (batched): tests223+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen10/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.871-1.909ms hash66af75db host spikes over10 x1/x2/x2 worst26.169 (first batched run mean1.857-1.870 zero>10 x3 worst6.441), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts9+giant screen10/20. Open: SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, SBZ3 steps3662,940, non-GHZ anim phase, shoes timer/music, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v137 (2026-12-26, local only)
+SBZ3-first grounded grids600x10 wait304..496 + chains seg3900 wall45 att2 plateau/blocked (SBZ3 steps3662,940 grid dist42.5 max3765,1004 deaths0 progress, chain elite nav17 same; SLZ1 dist325 nav141, SLZ2 6261 nav50, MZ1 3957 nav51, LZ1 prefix4341,595 button5808 chain no elite, LZ2 2357 nav62, LZ3 6021 nav37 capsule8400, SYZ1 1973 nav9999, SYZ3 3573 nav157, SLZ3 staging2820,1484 nav200 max4597; phase-v137/STATUS.md, audit phase-v137/audit/AUDIT.md). Plateau -> ROM-decode powerup timers/speeds: monitor $A36E shoes $FE2E timer$D034=$4B0 speeds$C00/$18/$80 cmd$E2, invinc $FE2D timer$D032=$4B0 music$87 unless boss$F7AA; expiry $12CE2 invinc zone-music table$12CC8 81-86 gated boss/air$FE14>=$C, shoes speeds$600/$C/$80 unconditional +$E3, air accel $13248 $F762<<1 (guest derived speeds, cancelled shoes timer on water enter, no expiry music/$E2/$E3, invinc music in boss); fixed explicit speed fields + expiry flags + smps speedup (magnitude provisional) + test powerup_timers_v137.
+Acts9+giant screen10/20 deaths0 replay-verified (same vs v136, no invalidation; passing GHZ MZ2/3 SYZ2+giant SBZ1/2 FZ).
+Verification phase-v137/verify/final-verify.log (batched): tests224+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen10/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.900-1.985ms hash66af75db host spikes over10 x1/x0/x2 worst22.172 (first batched run mean1.906-1.916 zero>10 x3 worst6.596), derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts9+giant screen10/20. Open: SBZ3 steps3662,940, SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, speedup tempo magnitude, non-GHZ anim phase, boss lava/flame, patrol/camera/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v138 (2026-12-26, local only)
+SBZ3-first grounded grids600x10 wait328..520 + chains seg4000 wall45 att2 plateau/blocked (SBZ3 steps3662,940 grid dist42.5 max3765,1004 deaths0 same, chain elite nav17 same; SLZ1 dist325 nav141, SLZ2 6261 nav39, MZ1 3957 nav51, LZ1 prefix4341,595 button5808 chain no elite, LZ2 2357 nav62, LZ3 6021 chain no elite capsule8400, SYZ1 1973 nav9999, SYZ3 3573 nav157, SLZ3 staging2820,1484 nav200 max4559; phase-v138/STATUS.md, audit phase-v138/audit/AUDIT.md). Plateau -> ROM-decode camera/look: lookshift $F73E default96, up+2/f to200 down-2/f to8 no delay $12F78, return2/f $12FB0/$13292; cam H $65B2 deadzone144..160 cap16 guest exact; cam V $6616 rolling-5, air d0=screen+32-lookshift deadband[0,64) outside clamp(d0,-16,16) asymmetric, ground cap2 lookshift!=96/cap16 |gsp|>=$800/else6 (guest 30f delay symmetric+-104, ground cap16, air symmetric); fixed update_look + Camera rolling param + test camera_look_v138.
+Acts9+giant screen10/20 deaths0 replay-verified (same vs v137, no invalidation; passing GHZ MZ2/3 SYZ2+giant SBZ1/2 FZ).
+Verification phase-v138/verify/final-verify.log (batched): tests225+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen10/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.870-1.903ms hash66af75db zero>10 x3 worst4.783, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts9+giant screen10/20. Open: SBZ3 steps3662,940, SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, $F75C cam flag/V-wrap, speedup tempo magnitude, non-GHZ anim phase, boss lava/flame, patrol/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v139 (2026-12-26, local only)
+SBZ3-first grounded grids600x10 wait352..544 + chains seg4100 wall45 att2 plateau/blocked (SBZ3 steps3662,940 grid dist42.5 max3765,1004 deaths0 same, chain elite nav17 same; SLZ1 dist325 nav141, SLZ2 6261 retry nav22 was39, MZ1 3957 nav51, LZ1 prefix4341,595 button5808 chain no elite, LZ2 2357 nav62, LZ3 6021 elite nav37 restored capsule8400, SYZ1 1973 nav9999, SYZ3 3573 nav157, SLZ3 staging2820,1484 retry nav192 max4578; phase-v139/STATUS.md, audit phase-v139/audit/AUDIT.md). Plateau -> ROM-decode DynScrResize bounds/$F75C: targets $F720-26 current $F728-2E, only bottom eases $6D7C (+2, +8 airborne cam_y+8>=current overshoot, shrink -2 snap cam_y&~1 if cam_y>target) setting $F75C, L/R/T current direct, cam V zero-step consumes $F75C+clamp else no clamp (guest all-bounds ease2 clamped, no snap/x4/$F75C, always clamp); fixed ease_bottom + Camera.zero_scroll + L/R/T instant + test dynbound_f75c_v139.
+Acts9+giant screen10/20 deaths0 replay-verified (same vs v138, no invalidation; passing GHZ MZ2/3 SYZ2+giant SBZ1/2 FZ).
+Verification phase-v139/verify/final-verify.log (batched): tests226+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen10/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.855-1.887ms hash66af75db zero>10 x3 worst6.531, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts9+giant screen10/20. Open: SBZ3 steps3662,940, SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, V-bound $800 wrap, speedup tempo magnitude, non-GHZ anim phase, boss lava/flame, patrol/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v140 (2026-12-26, local only)
+SBZ3-first grounded grids600x10 wait376..568 + chains seg4200 wall45 att2 plateau/blocked (SBZ3 steps3662,940 grid dist42.5 max3765,1004 deaths0 same, chain elite nav17 same; SLZ1 dist325 nav141, SLZ2 6261 elite nav50 retry60, MZ1 3957 nav51, LZ1 prefix4341,595 button5808 chain no elite, LZ2 2357 nav62, LZ3 6021 elite nav58 capsule8400, SYZ1 1973 nav9999, SYZ3 3573 retry nav158, SLZ3 staging2820,1484 retry nav200 max4286,1459; phase-v140/STATUS.md, audit phase-v140/audit/AUDIT.md). Plateau -> ROM-decode V-bound $800 wrap $66AE-$6724: only sign-directed bound checked (down/zero-$F75C bottom $F72E, up top $F72C), down past bottom new_y>=$800 wraps sonic_y&=$7FF cam=new_y-$800 bg&=$3FF else clamp, up past top new_y<=-$100 wraps sonic/cam&=$7FF else clamp (guest clamped both bounds, no wrap); fixed Camera::update sign-directed+wrap returning player shift, sonic.rs applies shift<<8, test vbound_800_wrap_v140.
+Acts9+giant screen10/20 deaths0 replay-verified (same vs v139, no invalidation; passing GHZ MZ2/3 SYZ2+giant SBZ1/2 FZ).
+Verification phase-v140/verify/final-verify.log (batched): tests227+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen10/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.858-1.926ms hash66af75db zero>10 in 4/6 runs non-repeating host spikes worst28.128, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts9+giant screen10/20. Open: SBZ3 steps3662,940, SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, bg_y $3FF mask, speedup tempo, non-GHZ anim phase, boss lava/flame, patrol/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v141 (2026-12-26, local only)
+SBZ3-first grounded grids600x10 wait400..592 + chains seg4300 wall45 att2 plateau/blocked (SBZ3 steps3662,940 grid dist42.5 max3765,1004 deaths0 same, chain elite nav17 same; SLZ1 dist325 nav141, SLZ2 6261 elite nav51 retry60, MZ1 3957 nav51, LZ1 prefix4341,595 button5808 chain no elite, LZ2 2357 nav62, LZ3 6021 elite nav37 restored, SYZ1 1973 nav9999, SYZ3 3573 retry nav153, SLZ3 staging2820,1484 retry nav185 max4511,1127; phase-v141/STATUS.md, audit phase-v141/audit/AUDIT.md). Plateau -> ROM-decode H-bound $65B2: deadzone144..159 no move/no bound clamp, right screen_x>=160 step min(screen_x-160,16) right bound $F72A only, left screen_x<144 target player_x-144 UNCAPPED left bound $F728 only (guest capped +-16, clamped both bounds always; v138 cap16 claim corrected); fixed Camera::update H exact, test hbound_65b2_v141.
+Acts6+giant screen7/20 deaths0 replay-verified (-3 vs v140 exactness regression GHZ3/MZ3/SBZ2 invalidated, replan seg4400 att1 no restoration; passing GHZ1/2 MZ2 SYZ2+giant SBZ1 FZ).
+Verification phase-v141/verify/final-verify.log (batched): tests228+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen7/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.856-1.878ms hash66af75db zero>10 x3 worst7.599, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts6+giant screen7/20. Open: GHZ3/MZ3/SBZ2 replans, SBZ3 steps3662,940, SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, bg_y $3FF mask, speedup tempo, non-GHZ anim phase, boss lava/flame, patrol/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v142 (2026-12-26, local only)
+GHZ3/MZ3/SBZ2 boss-first grounded grids600x13 wait448..640 + chains seg4500 wall45 att2 (v141 GHZ3 replan prefix deaths3 and LZ1 prefix deaths1 poisoned, corrected to deaths0 grounded prefixes GHZ3 7477,901 MZ3 elite4442,914 SBZ2 4613,525 LZ1 3685,1073; GHZ3 grid dist20.2 max10457,620, MZ3 dist392 max5621,844 chain ckpts to capsule6618,684 boss8, SBZ2 dist63 ckpt5218,477 blocked6100,900, SBZ3 ckpt3685,1036 steps blocked3447,697, SLZ1 max7149 SLZ2 max6640 MZ1 3957 LZ2 2293 LZ3 6021 SYZ1 1973 SYZ3 max3797 SLZ3 max5384; phase-v142/STATUS.md, audit phase-v142/audit/AUDIT.md). Plateau -> ROM-decode MZ boss flame $74 $186A4 + hit flash $3E=40/freeze $183FE: wait-start spawn boss x,y+24, hover31 no collision, fall yvel+=$18/f delete y>744 (guest (timer%60)*3px hazard always, invuln32); fixed zones.rs flame state/MZ invuln40/move freeze invuln>=24 + test boss_mz_flame_and_hit_flash_v142, planner-dev flame hazard/boss_vx.
+Boss chains seg4600-5100: GHZ3 boss defeated -> capsule ACT COMPLETE frame4199 deaths0 restored; MZ3 boss elites hits5->3->1, final hit blocked capsule6641,602; SBZ2 elite nav73, SBZ3 ckpt3589,812 elite nav18.
+Acts7+giant screen8/20 deaths0 replay-verified (+1 vs v141; passing GHZ1/2/3 MZ2 SYZ2+giant SBZ1 FZ).
+Verification phase-v142/verify/final-verify.log (batched): tests229+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b x2, act screen8/20, demos GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact590 last896, frametime mean1.843-1.866ms hash66af75db zero>10 2/3 runs run2 host spike11.319, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools.
+**Honest completeness: not complete, acts7+giant screen8/20. Open: MZ3 final boss hit, SBZ2 6100,900, SBZ3 3749,364, SLZ1/2/3 replans under exact $5A, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805/conveyor3372, LZ3 capsule8400, SYZ1/3 replans, MZ flame floor split/lava $14, bg_y $3FF mask, speedup tempo, non-GHZ anim phase, patrol/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos, no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack. NOT push-ready, not 100%.**
+
+## Phase v143 (2026-12-28, local only)
+Jeffrey go-ahead after fresh execution-risk flag on the Sonic tree; local work only, no clone/push/GamePKG_Ports. MZ3 boss-first: deterministic boss grid (wait100 left85 mode5) landed final hit f8263 from boss-1 prefix, capsule grids then east-wall left120 jump24 steer10 opened capsule: ACT COMPLETE frame9275 deaths0 boss0 rings30, complete-mz3.rle replay-verified (phase-v143/STATUS.md). SBZ2: right-jump probe crossed to6133,524, chain ckpt5879,555, west climb to teleporter5524,144 blocked elite5722,576 nav22-26 (SBZ swinging platform is hazard-only, no standing). SBZ3: checkpoint3589,812 pocket escaped west, ckpt3400,748, shaft reached3682,543, blocked target3749,364 elite nav18-31. Other walls single-lane chains seg5500 wall40 att2 (LANES=1 after OOM in 2-lane runs): SLZ1/2/3, MZ1, LZ1/2/3, SYZ1/3 all blocked at/near v142 walls (SLZ2 elite nav27, others nav145+ or same pin). No guest source change this phase; planner/record work only.
+Acts8+giant screen9/20 deaths0 replay-verified (+1 vs v142 MZ3; passing GHZ1/2/3 MZ2/3 SYZ2+giant SBZ1 FZ).
+Verification phase-v143/verify/final-verify.log (batched): tests229+1 both features, hostcheck0, rom19/19 PLC189 music19 SFX49 DAC3 attribution125, boot600 hash740e966b audio ec379659 x2, act screen9/20, demos fresh-trace GHZ exact1377/1796 last1994 / MZ exact409 last1072 / SYZ exact212 last424 (v142 SYZ590/896 came from stale phase-v76 traces in align.py; guest unchanged, measurement corrected, not a guest regression), frametime GHZ1 mean1.859-1.885ms hash66af75db zero>10 x3 worst5.975, derive/unsafe comments only, no build.rs/deps, ROM MD5 1bc674be034e43c96b86487ac69d9293, sonic-dev left with dev-tools. Pixel pins unchanged by construction (guest unchanged, boot/frame hashes identical); SS/boot dumps recorded in verify log.
+**Honest completeness: not complete, acts8+giant screen9/20. Open: SBZ2 teleporter climb, SBZ3 shaft3749,364, SLZ1/2/3, MZ1 slot4452, LZ1 button5808, LZ2 spoke2805, LZ3 capsule8400, SYZ1/3 replans, MZ flame floor split/lava $14, bg_y $3FF mask, speedup tempo, non-GHZ anim phase, patrol/parallax/SMPS/YM/PSG/bonk residuals, MZ/SYZ demos (SYZ exact212), no signed package/catalog. Local only, no git/GitHub/GamePKG_Ports/sign/pack in this phase. Push-ready as a checkpoint snapshot only (guest unchanged since v142, verification green); not 100%.**

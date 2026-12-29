@@ -1016,33 +1016,37 @@ pub fn synthetic_demo_level() -> Level {
 
 /// Scroll camera for a 320x224 screen.
 ///
-/// Horizontal: the player is kept inside a centre deadzone band; the
-/// camera only moves when the player crosses x=144 (left) or x=160
-/// (right) on screen, and then by at most 16 px/frame (the original cap,
-/// one block column per frame of level drawing).
-/// UNVERIFIED: the exact 144/160 borders are the commonly documented
-/// values; the 16 px/frame cap is documented.
-///
-/// Vertical: on the ground the camera targets the player 96 px below the
-/// screen top (the original Y bias, 224/2 - 16 = 0x60), moving at most
-/// 16 px/frame. Airborne, a +-32 px deadband around that target applies
-/// and movement is capped at 16 px/frame, so jumps do not yank the view.
-/// UNVERIFIED: airborne deadband/cap are approximations of the original
-/// ScrollVertical behaviour pending ROM reference.
-///
-/// look_offset shifts the vertical target: negative pans the camera up
-/// (look up, player lower on screen), positive pans down (look down).
-/// The caller eases it (original: look up/down bias moves 2 px/frame
-/// toward -104 / +64 after a delay). UNVERIFIED: exact look offsets.
+/// ROM $65B2/$6616 (v138/v141 decode): horizontal deadzone
+/// screen_x 144..159 (no move, no bound clamp). Right
+/// (screen_x>=160): step min(screen_x-160,16), right bound
+/// $F72A only. Left (screen_x<144): target player_x-144
+/// UNCAPPED, left bound $F728 only.
+/// Vertical: lookshift $F73E default 96 (target player_y-96+
+/// look_offset, look_offset=96-lookshift, up -104 / down +88 at
+/// 2 px/frame no delay, ROM $12F78). Rolling: player_y-5.
+/// Airborne: d0=screen_y+32-lookshift, deadband d0 in [0,64),
+/// outside move clamp(d0,-16,16) (asymmetric). Grounded cap:
+/// 2 if lookshift!=96, 16 if |gsp|>=$800, else 6; snap within.
+/// $F75C zero-scroll (v139): bottom-bound easing sets it;
+/// zero V step consumes it and still bound-clamps, else
+/// zero V step skips V clamp (ROM $6642/$6650).
+/// V-bound $800 wrap (v140, ROM $66AE-$6724): only the
+/// sign-directed bound is checked (down/zero: bottom
+/// $F72E, up: top $F72C). Down past bottom with new_y>=$800
+/// wraps: sonic_y&=$7FF, cam=new_y-$800 (bg_y&=$3FF in ROM;
+/// guest bg derives from cam_y). Up past top with
+/// new_y<=-$100 wraps: sonic_y/cam&=$7FF. Otherwise clamp.
+/// Returns player_y shift to apply (0 unless wrap).
 pub struct Camera {
     pub x: i32,
     pub y: i32,
     pub look_offset: i32,
+    pub zero_scroll: bool,
 }
 
 impl Camera {
     pub fn new(x: i32, y: i32) -> Camera {
-        Camera { x, y, look_offset: 0 }
+        Camera { x, y, look_offset: 0, zero_scroll: false }
     }
 
     pub fn update(
@@ -1051,45 +1055,97 @@ impl Camera {
         player_y: i32,
         player_gsp: i32,
         airborne: bool,
+        rolling: bool,
         bound_left: i32,
         bound_right: i32,
         bound_top: i32,
         bound_bottom: i32,
-    ) {
-        let _ = player_gsp; // Original has no speed lookahead.
-        // Horizontal deadzone.
+    ) -> i32 {
+        // ROM: no speed lookahead; gsp only tiers V cap.
+        // Horizontal ROM $65B2 (v141): deadzone 144..159
+        // returns with no bound clamp; right step capped
+        // 16 with right bound only; left target uncapped
+        // with left bound only.
         let screen_x = player_x - self.x;
-        let mut dx = 0;
         if screen_x < 144 {
-            dx = screen_x - 144;
-        } else if screen_x > 160 {
-            dx = screen_x - 160;
+            self.x = (player_x - 144).max(bound_left);
+        } else if screen_x >= 160 {
+            let dx = (screen_x - 160).min(16);
+            self.x = (self.x + dx).min(bound_right);
         }
-        if dx > 16 { dx = 16; }
-        if dx < -16 { dx = -16; }
-        self.x += dx;
 
-        // Vertical follow.
-        let target_y = player_y - 96 + self.look_offset;
-        let mut dy = target_y - self.y;
-        if airborne {
-            if dy > 32 {
-                dy -= 32;
-            } else if dy < -32 {
-                dy += 32;
+        // Vertical follow (ROM $6616).
+        let py = if rolling { player_y - 5 } else { player_y };
+        let target_y = py - 96 + self.look_offset;
+        let dy = target_y - self.y;
+        let step = if airborne {
+            let d0 = dy + 32;
+            if (0..64).contains(&d0) {
+                0
             } else {
-                dy = 0;
+                d0.clamp(-16, 16)
+            }
+        } else {
+            let cap = if self.look_offset != 0 {
+                2
+            } else if player_gsp.abs() >= 0x800 {
+                16
+            } else {
+                6
+            };
+            dy.clamp(-cap, cap)
+        };
+        // Clamp to boundaries (camera-space limits). ROM
+        // $66AE-$6724 (v140): sign-directed V bound only;
+        // zero V step checks bottom only if $F75C was set
+        // (consumed), else no V bound check. $800 wrap
+        // shifts sonic_y by (py&$7FF)-py.
+        let new_y = self.y + step;
+        let mut shift = 0;
+        if step > 0 || (step == 0 && self.zero_scroll) {
+            if new_y >= bound_bottom {
+                if new_y >= 0x800 {
+                    self.y = new_y - 0x800;
+                    shift = (player_y & 0x7FF) - player_y;
+                } else {
+                    self.y = bound_bottom;
+                }
+            } else {
+                self.y = new_y;
+            }
+        } else if step < 0 {
+            if new_y <= bound_top {
+                if new_y <= -0x100 {
+                    self.y = new_y & 0x7FF;
+                    shift = (player_y & 0x7FF) - player_y;
+                } else {
+                    self.y = bound_top;
+                }
+            } else {
+                self.y = new_y;
             }
         }
-        if dy > 16 { dy = 16; }
-        if dy < -16 { dy = -16; }
-        self.y += dy;
+        if step == 0 {
+            self.zero_scroll = false;
+        }
+        shift
+    }
+}
 
-        // Clamp to boundaries (camera-space limits).
-        if self.x < bound_left { self.x = bound_left; }
-        if self.x > bound_right { self.x = bound_right; }
-        if self.y < bound_top { self.y = bound_top; }
-        if self.y > bound_bottom { self.y = bound_bottom; }
+/// ROM DynScrResize bottom easing $6D7C (v139): only
+/// bottom eases; growing +2 (+8 airborne if cam_y+8 >=
+/// current, overshoot allowed), shrinking -2 with snap
+/// current=cam_y&~1 first if cam_y > target. Returns
+/// (new_current, $F75C set).
+pub fn ease_bottom(current: i32, target: i32, cam_y: i32, airborne: bool) -> (i32, bool) {
+    if target == current {
+        (current, false)
+    } else if target < current {
+        let cur = if cam_y > target { cam_y & !1 } else { current };
+        (cur - 2, true)
+    } else {
+        let step = if airborne && cam_y + 8 >= current { 8 } else { 2 };
+        (current + step, true)
     }
 }
 
@@ -1421,28 +1477,28 @@ mod tests {
     fn camera_deadzone_and_clamp() {
         let mut cam = Camera::new(0, 0);
         // Player inside deadzone (144..160), at target height: no scroll.
-        cam.update(152, 96, 0, false, 0, 1000, 0, 1000);
+        cam.update(152, 96, 0, false, false, 0, 1000, 0, 1000);
         assert_eq!((cam.x, cam.y), (0, 0));
         // Small move still inside band.
-        cam.update(158, 96, 0, false, 0, 1000, 0, 1000);
+        cam.update(158, 96, 0, false, false, 0, 1000, 0, 1000);
         assert_eq!(cam.x, 0);
         // Big move: follows but capped at 16 px/frame.
-        cam.update(400, 96, 0, false, 0, 1000, 0, 1000);
+        cam.update(400, 96, 0, false, false, 0, 1000, 0, 1000);
         assert_eq!(cam.x, 16);
         // Repeated updates converge to player at right border 160.
         for _ in 0..40 {
-            cam.update(400, 96, 0, false, 0, 1000, 0, 1000);
+            cam.update(400, 96, 0, false, false, 0, 1000, 0, 1000);
         }
         assert_eq!(cam.x, 240);
         // Clamps at boundaries.
         let mut cam2 = Camera::new(0, 0);
         for _ in 0..40 {
-            cam2.update(5000, 5000, 0, false, 0, 300, 0, 200);
+            cam2.update(5000, 5000, 0, false, false, 0, 300, 0, 200);
         }
         assert_eq!((cam2.x, cam2.y), (300, 200));
         let mut cam3 = Camera::new(100, 100);
         for _ in 0..40 {
-            cam3.update(-500, -500, 0, false, 0, 300, 0, 200);
+            cam3.update(-500, -500, 0, false, false, 0, 300, 0, 200);
         }
         assert_eq!((cam3.x, cam3.y), (0, 0));
     }
@@ -1451,16 +1507,122 @@ mod tests {
     fn camera_airborne_deadband_and_look_offset() {
         let mut cam = Camera::new(0, 0);
         // Airborne, player 20 px below target: inside deadband, no move.
-        cam.update(152, 116, 0, true, 0, 1000, 0, 1000);
+        cam.update(152, 116, 0, true, false, 0, 1000, 0, 1000);
         assert_eq!(cam.y, 0);
-        // Grounded same position: follows (capped at 16).
-        cam.update(152, 116, 0, false, 0, 1000, 0, 1000);
-        assert_eq!(cam.y, 16);
-        // Look up: negative offset pans camera up.
+        // Grounded same position: ROM $6616 cap6 at gsp0.
+        cam.update(152, 116, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam.y, 6);
+        // Look up: lookshift!=96 cap2 (ROM $6684).
         let mut cam2 = Camera::new(0, 100);
         cam2.look_offset = -64;
-        cam2.update(152, 196, 0, false, 0, 1000, 0, 1000);
-        assert_eq!(cam2.y, 84);
+        cam2.update(152, 196, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam2.y, 98);
+    }
+
+    #[test]
+    fn camera_look_v138() {
+        // ROM $6616: fast gsp ground cap16, slow cap6.
+        let mut cam = Camera::new(0, 0);
+        cam.update(152, 196, 0x800, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam.y, 16);
+        // Air asymmetric: dy=40 -> d0=72 -> +16; dy=-40 -> -8.
+        let mut air = Camera::new(0, 0);
+        air.update(152, 136, 0, true, false, 0, 1000, 0, 1000);
+        assert_eq!(air.y, 16);
+        let mut air2 = Camera::new(0, 100);
+        air2.update(152, 156, 0, true, false, 0, 1000, 0, 1000);
+        assert_eq!(air2.y, 92);
+        // Rolling player_y-5: target 91, dy=-9, cap6.
+        let mut roll = Camera::new(0, 100);
+        roll.update(152, 192, 0, false, true, 0, 1000, 0, 1000);
+        assert_eq!(roll.y, 94);
+    }
+
+    #[test]
+    fn dynbound_f75c_v139() {
+        // Zero V step, no $F75C: no V clamp (cam stays
+        // beyond shrunk bottom bound).
+        let mut cam = Camera::new(0, 500);
+        cam.update(152, 596, 0, false, false, 0, 1000, 0, 400);
+        assert_eq!(cam.y, 500);
+        // $F75C set: zero step consumes it and clamps.
+        cam.zero_scroll = true;
+        cam.update(152, 596, 0, false, false, 0, 1000, 0, 400);
+        assert_eq!(cam.y, 400);
+        assert!(!cam.zero_scroll);
+        // Bottom easing ROM $6D7C via helper below.
+        assert_eq!(ease_bottom(400, 500, 300, false), (402, true));
+        assert_eq!(ease_bottom(400, 500, 395, true), (408, true));
+        assert_eq!(ease_bottom(400, 500, 300, true), (402, true));
+        assert_eq!(ease_bottom(500, 400, 300, false), (498, true));
+        assert_eq!(ease_bottom(500, 400, 450, false), (448, true));
+        assert_eq!(ease_bottom(500, 500, 450, false), (500, false));
+    }
+
+    #[test]
+    fn vbound_800_wrap_v140() {
+        // Down past bottom=$800: wrap, not clamp (ROM
+        // $6700/$670C). Cam 2040, player 2144 grounded
+        // cap6 -> new_y 2046 <2048 no wrap yet; next
+        // step crosses.
+        let mut cam = Camera::new(0, 2044);
+        let shift = cam.update(152, 2144, 0, false, false, 0, 1000, -256, 2048);
+        assert_eq!((cam.y, shift), (0, (2144 & 0x7FF) - 2144));
+        // Down past bottom<$800: clamp, no shift.
+        let mut cam2 = Camera::new(0, 398);
+        let shift2 = cam2.update(152, 500, 0, false, false, 0, 1000, 0, 400);
+        assert_eq!((cam2.y, shift2), (400, 0));
+        // Zero step + $F75C at bottom=$800 wraps too;
+        // top bound unchecked on zero/down step.
+        let mut cam3 = Camera::new(0, 2048);
+        cam3.zero_scroll = true;
+        let shift3 = cam3.update(152, 2144, 0, false, false, 0, 1000, 3000, 2048);
+        assert_eq!((cam3.y, shift3), (0, (2144 & 0x7FF) - 2144));
+        assert!(!cam3.zero_scroll);
+        // Up past top, new_y>-256: clamp top.
+        let mut cam4 = Camera::new(0, 2);
+        let shift4 = cam4.update(152, 0, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!((cam4.y, shift4), (0, 0));
+        // Up past top=-256, new_y<=-256: mask wrap.
+        let mut cam5 = Camera::new(0, -254);
+        let shift5 = cam5.update(152, -160, 0, false, false, 0, 1000, -256, 2048);
+        assert_eq!((cam5.y, shift5), ((-256) & 0x7FF, (-160 & 0x7FF) + 160));
+        // Moving down while above top: no top snap.
+        let mut cam6 = Camera::new(0, -100);
+        cam6.update(152, 96, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam6.y, -94);
+    }
+
+    #[test]
+    fn hbound_65b2_v141() {
+        // Left move uncapped (ROM $65F6): screen_x=44 ->
+        // target player_x-144 in one frame, not -16.
+        let mut cam = Camera::new(500, 0);
+        cam.update(544, 96, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam.x, 400);
+        // Left bound only: cam beyond right bound moving
+        // left stays beyond it (no right snap).
+        let mut cam2 = Camera::new(1200, 0);
+        cam2.update(1244, 96, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam2.x, 1100);
+        // Deadzone 144..159: no move, no bound clamp
+        // even beyond right bound.
+        let mut cam3 = Camera::new(1200, 0);
+        cam3.update(1352, 96, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam3.x, 1200);
+        // screen_x=160: step0 but right bound clamps.
+        let mut cam4 = Camera::new(1200, 0);
+        cam4.update(1360, 96, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam4.x, 1000);
+        // Right move capped 16, left bound unchecked:
+        // cam below left bound moving right stays below.
+        let mut cam5 = Camera::new(-100, 0);
+        cam5.update(400, 96, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam5.x, -84);
+        // Left target clamps at left bound.
+        let mut cam6 = Camera::new(100, 0);
+        cam6.update(50, 96, 0, false, false, 0, 1000, 0, 1000);
+        assert_eq!(cam6.x, 0);
     }
 
     #[test]
@@ -1551,6 +1713,7 @@ impl Clone for Camera {
             x: self.x.clone(),
             y: self.y.clone(),
             look_offset: self.look_offset.clone(),
+            zero_scroll: self.zero_scroll.clone(),
         }
     }
 }

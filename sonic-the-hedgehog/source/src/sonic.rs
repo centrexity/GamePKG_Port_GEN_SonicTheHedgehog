@@ -17,6 +17,7 @@
 // the ROM Z80 driver at runtime (romdata::dac_samples).
 
 use crate::config::Config;
+use crate::decompress;
 use crate::flow::{self, DemoPlayer, Flow, ScoreTracker, Tally};
 use crate::gfx;
 use crate::input::PadState;
@@ -174,13 +175,28 @@ pub struct Sonic {
     pub demo_timer: u16,
     pub ss_demo_delay: u16,
     pub water_target: i32,
+    pub water_current: i32,
+    pub water_stage: u8,
     pub chant_pos: i32,
     fade_base: [u16; 64],
     pub act_frames: u64,
     pub checkpoint: Option<(i32, i32)>,
+    /// DynScrResize stage + boundary targets saved at
+    /// lamppost, restored on respawn (MZ1 bottom
+    /// lamppost y1356 is below the initial death line).
+    pub checkpoint_dyn: Option<(u8, [i32; 4])>,
     /// SBZ2 $72 tube transport in progress (ROM $16668).
     pub teleport: Option<TeleportState>,
     pub palette_cycle: PaletteCycle,
+    /// PalCycle $193E state (v130): LZ conveyor
+    /// counter $F650 (0..2, direction by $F7C0),
+    /// SBZ conveyor counter $F632 + timer $F634,
+    /// SBZ table-entry timers/steps $F650 pairs.
+    pal_lz_counter: u8,
+    pal_sbz_counter: u8,
+    pal_sbz_timer: i16,
+    pal_sbz_timers: [i16; 9],
+    pal_sbz_steps: [u8; 9],
     pub level_events: Vec<LevelEvent>,
     /// Dynamic level boundaries: target [left, right,
     /// top, bottom]; the level's boundary_* fields are
@@ -214,6 +230,26 @@ pub struct Sonic {
     osc_speed: [i32; 8],
     osc_timer: [i32; 8],
     osc_age: i32,
+    /// Square-orbit oscillators entries 10-13
+    /// ($FE88/$FE8C/$FE90/$FE94, ROM init $4118
+    /// table $412C, update $4176 accel/threshold
+    /// table $41C6): value word, speed word,
+    /// direction bit (init $FE5E=$007C sets
+    /// entries 9-13). v125.
+    osc_sq_val: [i32; 4],
+    osc_sq_speed: [i32; 4],
+    osc_sq_dir: [bool; 4],
+    /// Circling-platform oscillators entries 8/9
+    /// ($FE80/$FE84, ROM init $412C value $0080
+    /// speed0, update $4176 accel2/threshold80,
+    /// dir $FE5E=$007C: entry8 clear, entry9 set).
+    /// $5A mover $10DEC (v132).
+    osc_circ_val: [i32; 2],
+    osc_circ_speed: [i32; 2],
+    osc_circ_dir: [bool; 2],
+    /// Player y raw at start of tick_level player update,
+    /// for vertical-spring push fraction (SYZ pf797).
+    pre_player_y: i32,
     exit_signpost_x: i32,
     // Real-ROM binding state.
     pub real_level: bool,
@@ -247,7 +283,14 @@ pub struct Sonic {
     // (src, vram_dest, tiles, frame_bytes, mask, reload,
     // counter, timer, seq_kind). seq_kind 0 = counter&mask,
     // 1 = pingpong [0,1,2,1] with long hold (GHZ flowers).
-    anim_sets: Vec<(usize, usize, usize, usize, u8, i16, u8, i16, u8)>,
+    anim_sets: Vec<(usize, usize, usize, usize, u8, i16, u8, i16, u8, i16)>,
+    // Giant-ring art stream $F7BE (ROM $1C510, v133):
+    // bytes remaining, $C40 down to 0 in $1C0 chunks.
+    giant_stream: i32,
+    // FZ animated art RAM buffer $9400..$A400 (ROM
+    // $51BC Kosinski $6175E -> $9400, $1000 bytes,
+    // v135): frames for VRAM $7200/$7000/$6800 sets.
+    fz_ram_art: Vec<u8>,
     /// Dev-planner fast tick (Task B): when true, tick()
     /// skips audio synthesis and VDP rendering (visual/
     /// audible only; gameplay state evolution identical).
@@ -367,6 +410,242 @@ impl Clone for TeleportState {
     }
 }
 
+
+/// ROM DynScrResize MZ1 entry machine ($6FA2, v45
+/// byte decode; see tick_level comment). Targets are
+/// [left, right, top, bottom]; returns new stage.
+pub fn mz1_dyn(
+    stage: u8,
+    camx: i32,
+    camy: i32,
+    targets: &mut [i32; 4],
+) -> u8 {
+    match stage {
+        0 => {
+            targets[3] = 464;
+            if camx >= 1792 {
+                targets[3] = 544;
+                if camx >= 3328 {
+                    targets[3] = 832;
+                    if camy >= 832 {
+                        return 1;
+                    }
+                }
+            }
+            0
+        }
+        1 => {
+            // ROM $6FEA: camy<832 -> entry0; top
+            // current 0, camx>=3584 stays entry1
+            // (bottom unchanged); else top/bottom
+            // 832/832, camx>=2704 stays entry1;
+            // west-bottom bottom 1280, camy>=880
+            // -> entry2. (v46 re-decode: east
+            // branches go to rts, not entry2 code.)
+            if camy < 832 {
+                return 0;
+            }
+            targets[2] = 0;
+            if camx >= 3584 {
+                return 1;
+            }
+            targets[2] = 832;
+            targets[3] = 832;
+            if camx >= 2704 {
+                return 1;
+            }
+            targets[3] = 1280;
+            if camy >= 880 {
+                return 2;
+            }
+            1
+        }
+        2 => {
+            // ROM $702E: camy<880 -> entry1;
+            // camy>=1280 top 1280 -> entry3;
+            // else stays entry2 (bottom 1280).
+            if camy < 880 {
+                return 1;
+            }
+            if camy >= 1280 {
+                targets[2] = 1280;
+                return 3;
+            }
+            2
+        }
+        _ => {
+            if camx >= 3696 {
+                targets[2] = 0;
+                targets[3] = if camx >= 5168 { 528 } else { 1280 };
+            }
+            3
+        }
+    }
+}
+
+/// ROM DynScrResize MZ3 handler $708A (v78 byte
+/// decode): stage0 bottom target $720=1824,
+/// camx>=$1560=5472 bottom $210=528, camx>=$17F0=
+/// 6128 spawns boss $73 at 6640,556 (generic guest
+/// boss) and advances; stage1 $70EA right target
+/// $F728 = camx (arena lock).
+pub fn mz3_dyn(
+    stage: u8,
+    camx: i32,
+    targets: &mut [i32; 4],
+) -> u8 {
+    match stage {
+        0 => {
+            targets[3] = 1824;
+            if camx >= 5472 {
+                targets[3] = 528;
+                if camx >= 6128 {
+                    return 1;
+                }
+            }
+            0
+        }
+        _ => {
+            targets[1] = camx;
+            1
+        }
+    }
+}
+
+/// ROM water machine $3C32 (v116 byte decode):
+/// handler by internal act ($3C64 LZ1, $3CF6 LZ2,
+/// $3D18 LZ3, $3E1C SBZ3) sets target $F64A (and
+/// stage $F64D / instant current $F648 in LZ3),
+/// then current moves 1px/frame toward target
+/// ($F64C=1, $3C42). Inputs camx $F700, Sonic y
+/// $D00C. Returns (current, target, stage).
+/// Side effects not modelled: LZ1 $F7E5=$80 at
+/// camx>=4224, LZ3 giant-ring/music/$F7E8 spawns.
+pub fn water_machine(
+    act: u8,
+    camx: i32,
+    playery: i32,
+    mut current: i32,
+    mut target: i32,
+    mut stage: u8,
+) -> (i32, i32, u8) {
+    match act {
+        0 => match stage {
+            0 => {
+                if camx < 1536 {
+                    target = 184;
+                } else if playery < 512 {
+                    target = if camx < 3200 {
+                        264
+                    } else if camx < 5376 {
+                        232
+                    } else {
+                        264
+                    };
+                } else if camx < 3072 {
+                    target = 264;
+                } else if camx < 4224 {
+                    target = 792;
+                } else if camx < 4992 {
+                    target = 1480;
+                } else {
+                    target = 936;
+                    if current == 936 {
+                        stage = 1;
+                    }
+                }
+            }
+            1 => {
+                if playery >= 736 {
+                    if camx < 4864 {
+                        target = 936;
+                    } else {
+                        target = 264;
+                        stage = 2;
+                    }
+                }
+            }
+            _ => {}
+        },
+        1 => {
+            target = if camx < 1280 {
+                808
+            } else if camx < 2816 {
+                968
+            } else {
+                1064
+            };
+        }
+        2 => match stage {
+            0 => {
+                target = 2304;
+                if camx >= 1536
+                    && playery >= 960
+                    && playery < 1536
+                {
+                    target = 1224;
+                    stage = 1;
+                }
+                current = target;
+            }
+            1 => {
+                target = 1224;
+                if camx >= 1904 {
+                    target = 776;
+                    if camx >= 5120 {
+                        if target == 1288
+                            || playery >= 1536
+                            || playery < 640
+                        {
+                            target = 1288;
+                            current = 1288;
+                        }
+                        if camx >= 6000 {
+                            stage = 2;
+                        }
+                    }
+                }
+            }
+            2 => {
+                target = 1288;
+                if camx >= 6240 {
+                    target = 392;
+                    if camx >= 6896 || current == 392 {
+                        stage = 3;
+                    }
+                }
+            }
+            3 => {
+                if camx < 6896 {
+                    target = 392;
+                    current = target;
+                } else if camx < 7104 {
+                    target = 2304;
+                    current = target;
+                } else {
+                    stage = 4;
+                    target = 1544;
+                    current = 1984;
+                }
+            }
+            _ => {
+                if camx >= 7680 {
+                    target = 296;
+                }
+            }
+        },
+        _ => {
+            target = if camx < 3840 { 552 } else { 1224 };
+        }
+    }
+    if current < target {
+        current += 1;
+    } else if current > target {
+        current -= 1;
+    }
+    (current, target, stage)
+}
+
 impl Sonic {
     pub fn new(rom: Vec<u8>) -> Result<Sonic, &'static str> {
         let header = parse_header(&rom)?;
@@ -420,12 +699,20 @@ impl Sonic {
             demo_timer: 0,
             ss_demo_delay: 0,
             water_target: 0,
+            water_current: 0,
+            water_stage: 0,
             chant_pos: -1,
             fade_base: [0; 64],
             act_frames: 0,
             checkpoint: None,
+            checkpoint_dyn: None,
             teleport: None,
             palette_cycle: PaletteCycle::new(40, 4, 8), // GHZ cycle dest pal2 idx8-11 (provisional phase)
+            pal_lz_counter: 0,
+            pal_sbz_counter: 0,
+            pal_sbz_timer: 0,
+            pal_sbz_timers: [0; 9],
+            pal_sbz_steps: [0; 9],
             level_events: Vec::new(),
             boundary_targets: [0; 4],
             dyn_event_stage: 0,
@@ -448,6 +735,13 @@ impl Sonic {
             osc_speed: [0; 8],
             osc_timer: [126, 156, 180, 220, 126, 44, 128, 180],
             osc_age: 0,
+            osc_sq_val: [0x2080, 0x3080, 0x5080, 0x7080],
+            osc_sq_speed: [180, 270, 450, 630],
+            osc_sq_dir: [true; 4],
+            osc_circ_val: [0x80, 0x80],
+            osc_circ_speed: [0, 0],
+            osc_circ_dir: [false, true],
+            pre_player_y: 0,
             exit_signpost_x: 0,
             real_level: false,
             level_music_id: 0x81,
@@ -467,6 +761,8 @@ impl Sonic {
             animal_art_loaded: false,
             title_card_timer: 0,
             anim_sets: Vec::new(),
+            giant_stream: 0,
+            fz_ram_art: Vec::new(),
             dev_fast: false,
             dev_strip_level: false,
         };
@@ -590,6 +886,11 @@ impl Sonic {
         self.flow.mode = flow::MODE_LEVEL;
         self.flow.paused = false;
         self.act_frames = 0;
+        self.pal_lz_counter = 0;
+        self.pal_sbz_counter = 0;
+        self.pal_sbz_timer = 0;
+        self.pal_sbz_timers = [0; 9];
+        self.pal_sbz_steps = [0; 9];
         self.death_timer = 0;
         self.act_clear_timer = 0;
         self.tally = None;
@@ -598,6 +899,12 @@ impl Sonic {
         self.osc_speed = [0; 8];
         self.osc_timer = [126, 156, 180, 220, 126, 44, 128, 180];
         self.osc_age = 0;
+        self.osc_sq_val = [0x2080, 0x3080, 0x5080, 0x7080];
+        self.osc_sq_speed = [180, 270, 450, 630];
+        self.osc_sq_dir = [true; 4];
+        self.osc_circ_val = [0x80, 0x80];
+        self.osc_circ_speed = [0, 0];
+        self.osc_circ_dir = [false, true];
         self.boss = None;
         self.debug_placement = false;
         self.screen_loaded = 0xFF;
@@ -622,20 +929,15 @@ impl Sonic {
                 let header = loaded.header;
                 let mut level = loaded.level;
                 let info = zones::zone_info(zone);
-                // Water: LZ and SBZ3 have water in the original,
-                // but exact water levels/events are not yet
-                // derived (PLAN.md UNVERIFIED). Keep the surface
-                // below the level rather than drowning the
-                // player in dry areas on a guessed value.
+                // Water: ROM $3C32 machine (v116 byte
+                // decode, water_machine below).
                 level.has_water = info.has_water || (zone == zones::ZONE_SBZ && act == 2);
                 if level.has_water {
-                    // Capture-proven water targets (RAM
-                    // $F648): LZ1 184, LZ2 808, LZ3 2304
-                    // (below level, rises via events),
-                    // SBZ3 552. Current height oscillates
-                    // target+0..15 (256f sine, LZ1 dense
-                    // capture); palette split row =
-                    // current - cam_y.
+                    // Init table $3C2A: LZ1 184, LZ2 808,
+                    // LZ3 2304, SBZ3 552; current=target,
+                    // stage 0, speed 1 ($3888). Surface
+                    // oscillates current+0..15 (256f
+                    // sine, LZ1 dense capture).
                     self.water_target = match (zone, act) {
                         (zones::ZONE_LZ, 0) => 184,
                         (zones::ZONE_LZ, 1) => 808,
@@ -643,6 +945,8 @@ impl Sonic {
                         (zones::ZONE_SBZ, 2) => 552,
                         _ => level.boundary_bottom + 224,
                     };
+                    self.water_current = self.water_target;
+                    self.water_stage = 0;
                     level.water_level = self.water_target;
                 }
                 self.level = Some(level);
@@ -798,6 +1102,7 @@ impl Sonic {
                 gfx::load_font(&mut self.vdp);
                 gfx::load_synthetic_tiles(&mut self.vdp, 0, 0x400);
                 self.anim_sets.clear();
+                self.giant_stream = 0;
                 self.spawn_synthetic_objects(zone, act);
                 self.set_zone_palette(zone);
                 match self.checkpoint {
@@ -845,6 +1150,22 @@ impl Sonic {
             (sy - 96).clamp(bt, bb.max(bt)),
         );
         self.boundary_targets = [bl, br, bt, bb];
+        if self.checkpoint.is_some() {
+            if let Some((stage, targets)) = self.checkpoint_dyn {
+                self.dyn_event_stage = stage;
+                self.boundary_targets = targets;
+                if let Some(level) = self.level.as_mut() {
+                    level.boundary_left = targets[0];
+                    level.boundary_right = targets[1];
+                    level.boundary_top = targets[2];
+                    level.boundary_bottom = targets[3];
+                }
+                self.camera = Camera::new(
+                    (sx - 160).clamp(targets[0], targets[1].max(targets[0])),
+                    (sy - 96).clamp(targets[2], targets[3].max(targets[2])),
+                );
+            }
+        }
         self.stream_objects();
         self.tilemap_cam_cell = (i32::MIN, i32::MIN);
         self.hud_cache = (u32::MAX, u64::MAX, u16::MAX, i16::MIN, false);
@@ -992,8 +1313,34 @@ impl Sonic {
             let in_window = x >= (cam_col - 1) * 128
                 && x < (cam_col + 5) * 128;
             if slot >= 0 {
+                // Slot identity: a far-deleted placement
+                // object can have its slot reused by a
+                // child spawn in the same update; without
+                // the respawn_idx check the placement
+                // then never respawns (v79: MZ3 $33@
+                // 752,1680 and $52@1296,1464 vanished
+                // for the rest of the act).
+                // Scoped to $32/$33/$52: ROM $33 resets to
+                // its origin instead of vanishing
+                // ($BFE6) and $52 deletes on x-distance
+                // only ($FEC4), so both must respawn in
+                // the x-window. Identity code -(i+2)
+                // (far-delete still applies). All other
+                // ids keep the prior behaviour: guest
+                // far-y delete + origin respawn resets
+                // movers ROM would keep executing, and
+                // unscoped identity respawn regressed
+                // the act screen 19/20 -> 8/20 (v79).
+                let scoped = matches!(id, 0x32 | 0x33 | 0x52);
+                let code = -(i as i16) - 2;
                 let exists = match self.objects.get(slot as usize) {
-                    Some(o) => o.alive,
+                    Some(o) => {
+                        o.alive
+                            && (!scoped
+                                || o.respawn_idx == code
+                                || (remember
+                                    && o.respawn_idx == i as i16))
+                    }
                     None => false,
                 };
                 if !exists {
@@ -1015,9 +1362,19 @@ impl Sonic {
                     if let Some(obj) = self.objects.get_mut(new_slot) {
                         obj.render_flip_x = flip_x;
                         obj.render_flip_y = flip_y;
-                        if remember {
-                            obj.respawn_idx = i as i16;
-                        }
+                        obj.respawn_idx = if remember {
+                            i as i16
+                        } else if matches!(id, 0x32 | 0x33 | 0x52) {
+                            -(i as i16) - 2
+                        } else {
+                            -1
+                        };
+                    }
+                    if remember && id == 0x56 && subtype >= 0x80 {
+                        // ROM $1035A $FC00 bit0: slid
+                        // $56 respawns kind6/13 offset0.
+                        self.objects
+                            .restore_slid_block(new_slot, i as i16);
                     }
                     self.placements[i].slot = new_slot as i32;
                 }
@@ -1040,6 +1397,12 @@ impl Sonic {
         self.osc_speed = [0; 8];
         self.osc_timer = [126, 156, 180, 220, 126, 44, 128, 180];
         self.osc_age = 0;
+        self.osc_sq_val = [0x2080, 0x3080, 0x5080, 0x7080];
+        self.osc_sq_speed = [180, 270, 450, 630];
+        self.osc_sq_dir = [true; 4];
+        self.osc_circ_val = [0x80, 0x80];
+        self.osc_circ_speed = [0, 0];
+        self.osc_circ_dir = [false, true];
         let stage_sel = self.flow.next_special_stage().unwrap_or(0);
         self.ss_stage = stage_sel;
         self.flow.note_special_stage_entered(stage_sel);
@@ -1705,6 +2068,7 @@ impl Sonic {
             }
         }
         self.act_frames = self.act_frames.wrapping_add(1);
+        self.update_palette_cycle_state();
         self.update_animated_art();
 
         // Debug placement mode (debug cheat): B toggles,
@@ -1864,6 +2228,7 @@ impl Sonic {
             }
         }
         let pre_yvel = self.player.yvel;
+        self.pre_player_y = self.player.y;
         if self.teleport.is_some() {
             // $72 tube: control locked, physics suspended
             // (ROM $FFF7C8 = $81, Sonic routine 2).
@@ -1873,18 +2238,57 @@ impl Sonic {
             let ground = LevelGround { level: level_ref };
             self.player.update(&pad, &prev, &ground);
         }
+        // ROM $12CE2 powerup expiry (v137): shoes $E3
+        // slowdown; invincibility restores zone music
+        // $81-$86 table $12CC8 unless boss $F7AA or
+        // air $FE14 < $C (drown_timer < 720 frames).
+        if self.player.speed_shoes_expired {
+            self.player.speed_shoes_expired = false;
+            self.smps.set_speedup(false);
+        }
+        if self.player.invincible_expired {
+            self.player.invincible_expired = false;
+            if self.music_mode == MUSIC_INVINCIBLE
+                && self.player.drown_timer >= 720
+            {
+                self.current_music_id = 0;
+                self.music_mode = MUSIC_NONE;
+                self.play_music_mode(MUSIC_LEVEL);
+            }
+        }
         if !was_jumping && self.player.jumping {
             self.play_sfx(SFX_JUMP);
         }
         let _ = was_airborne;
 
-        // Water oscillation: current = target + 0..15.
+        // ROM water machine $3C32 + oscillation:
+        // surface = current + 0..15.
         if self.real_level {
-            if let Some(level) = self.level.as_mut() {
-                if level.has_water {
+            let has_water = match self.level.as_ref() {
+                Some(level) => level.has_water,
+                None => false,
+            };
+            if has_water {
+                let act = if self.flow.zone == zones::ZONE_LZ {
+                    self.flow.act
+                } else {
+                    3
+                };
+                let (cur, tgt, stg) = water_machine(
+                    act,
+                    self.camera.x,
+                    self.player.y_px(),
+                    self.water_current,
+                    self.water_target,
+                    self.water_stage,
+                );
+                self.water_current = cur;
+                self.water_target = tgt;
+                self.water_stage = stg;
+                if let Some(level) = self.level.as_mut() {
                     let ph = (self.frame & 255) as u8;
                     let off = ((crate::player::sin256(ph) + 256) * 15) >> 9;
-                    level.water_level = self.water_target + off;
+                    level.water_level = self.water_current + off;
                 }
             }
         }
@@ -1892,11 +2296,10 @@ impl Sonic {
         if let Some(level) = self.level.as_ref() {
             if level.has_water {
                 let in_water = self.player.y_px() > level.water_level;
-                if in_water != self.player.underwater {
-                    self.player.set_underwater(in_water);
-                    if in_water {
-                        self.play_sfx(SFX_SPLASH);
-                    }
+                if in_water != self.player.underwater
+                    && self.player.set_underwater(in_water)
+                {
+                    self.play_sfx(SFX_SPLASH);
                 }
             }
         }
@@ -1937,6 +2340,7 @@ impl Sonic {
             const HALF: [i32; 8] = [126, 156, 180, 220, 126, 44, 128, 180];
             let mut i = 0;
             while i < 8 {
+                ctx.osc_prev[i] = self.osc_val[i] >> 8;
                 if self.osc_age >= 2 {
                     self.osc_timer[i] -= 1;
                     if self.osc_timer[i] <= 0 {
@@ -1959,8 +2363,82 @@ impl Sonic {
                 ctx.osc[i] = self.osc_val[i] >> 8;
                 i += 1;
             }
+            if self.osc_age >= 2 {
+                // ROM $4176 entries 10-13: dir set:
+                // speed -= accel, value += speed,
+                // clear dir when value byte <
+                // threshold; dir clear: speed +=
+                // accel, set dir when byte >=
+                // threshold. Accel/threshold $41C6.
+                const SQ_ACCEL: [i32; 4] = [2, 3, 5, 7];
+                const SQ_THRESH: [i32; 4] = [32, 48, 80, 112];
+                let mut k = 0;
+                while k < 4 {
+                    if self.osc_sq_dir[k] {
+                        self.osc_sq_speed[k] -= SQ_ACCEL[k];
+                        self.osc_sq_val[k] += self.osc_sq_speed[k];
+                        if (self.osc_sq_val[k] >> 8) < SQ_THRESH[k] {
+                            self.osc_sq_dir[k] = false;
+                        }
+                    } else {
+                        self.osc_sq_speed[k] += SQ_ACCEL[k];
+                        self.osc_sq_val[k] += self.osc_sq_speed[k];
+                        if (self.osc_sq_val[k] >> 8) >= SQ_THRESH[k] {
+                            self.osc_sq_dir[k] = true;
+                        }
+                    }
+                    ctx.osc_sq[k] = (
+                        self.osc_sq_val[k] >> 8,
+                        self.osc_sq_speed[k],
+                    );
+                    k += 1;
+                }
+                // Entries 8/9 ($FE80/$FE84): same
+                // $4176 update, accel2/threshold80
+                // ($41C6 pairs 8/9), $5A circling
+                // platform mover $10DEC (v132).
+                let mut k = 0;
+                while k < 2 {
+                    if self.osc_circ_dir[k] {
+                        self.osc_circ_speed[k] -= 2;
+                        self.osc_circ_val[k] +=
+                            self.osc_circ_speed[k];
+                        if (self.osc_circ_val[k] >> 8) < 80 {
+                            self.osc_circ_dir[k] = false;
+                        }
+                    } else {
+                        self.osc_circ_speed[k] += 2;
+                        self.osc_circ_val[k] +=
+                            self.osc_circ_speed[k];
+                        if (self.osc_circ_val[k] >> 8) >= 80 {
+                            self.osc_circ_dir[k] = true;
+                        }
+                    }
+                    ctx.osc_circ[k] =
+                        self.osc_circ_val[k] >> 8;
+                    k += 1;
+                }
+            } else {
+                let mut k = 0;
+                while k < 4 {
+                    ctx.osc_sq[k] = (
+                        self.osc_sq_val[k] >> 8,
+                        self.osc_sq_speed[k],
+                    );
+                    k += 1;
+                }
+                ctx.osc_circ = [
+                    self.osc_circ_val[0] >> 8,
+                    self.osc_circ_val[1] >> 8,
+                ];
+            }
             self.osc_age += 1;
         }
+        ctx.water_level = match self.level.as_ref() {
+            Some(l) if l.has_water => l.water_level,
+            _ => i32::MAX / 2,
+        };
+        ctx.atan_table = romdata::ss_atan_table(&self.rom);
         ctx.frame = self.frame;
         ctx.camera_x = self.camera.x;
         ctx.camera_y = self.camera.y;
@@ -1975,7 +2453,9 @@ impl Sonic {
             let mut idx = 0;
             while idx < 128 {
                 let mut snap = 0i32;
+                let mut extra5_probe: Option<i16> = None;
                 let mut push_probe: Option<(i16, i16, i16)> = None;
+                let mut lz_probe: Option<(i16, i16, i16)> = None;
                 let probe = match self.objects.get(idx) {
                     Some(o) if o.alive => {
                         if o.id == objects::ID_PUSH_BLOCK {
@@ -1984,7 +2464,31 @@ impl Sonic {
                             // beyond its sides, for pushing,
                             // gravity and sliding.
                             let bottom = o.y_px() + o.height as i32;
-                            let (fd, _) = level.floor_dist(o.x_px(), bottom, 0);
+                            let (mut fd, _) = level.floor_dist(o.x_px(), bottom, 0);
+                            // Solid-object tops also support
+                            // $33 (MZ1 $33@2680,976 rests on
+                            // sunk $31 top 992; terrain-only
+                            // probe dropped it through the
+                            // west gap into the shaft).
+                            {
+                                let mut j = 0;
+                                while j < 128 {
+                                    if j != idx {
+                                        if let Some(q) = self.objects.get(j) {
+                                            if q.alive
+                                                && matches!(q.id, objects::ID_MZ_BLOCK | objects::ID_MZ_PLATFORM2 | objects::ID_MZ_PLATFORM | objects::ID_MZ_BLOCK46 | objects::ID_MZ_STATIC | objects::ID_INVISIBLE_BLOCK | objects::ID_BUTTON)
+                                                && (o.x_px() - q.x_px()).abs() <= objects::standing_span(q)
+                                            {
+                                                let cand = objects::solid_top_y(q, o.x_px()) - bottom;
+                                                if cand >= -16 && (fd > 512 || cand < fd) {
+                                                    fd = cand;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    j += 1;
+                                }
+                            }
                             let wr = level.wall_dist_right(
                                 o.x_px() + o.width as i32 + 11,
                                 o.y_px(),
@@ -2001,11 +2505,134 @@ impl Sonic {
                                 fd.clamp(-32, 512) as i16,
                             ));
                         }
+                        if o.id == objects::ID_LZ_BLOCK {
+                            // ROM $61 floor/ceiling checks
+                            // ($14E18/$14F9E): extra[5]=floor
+                            // dist below bottom, extra[6]=
+                            // ceiling dist above top.
+                            let (fd, _) = level.floor_dist(
+                                o.x_px(),
+                                o.y_px() + o.height as i32,
+                                0,
+                            );
+                            let (cd, _) = level.ceil_dist(
+                                o.x_px(),
+                                o.y_px() - o.height as i32,
+                                0,
+                            );
+                            lz_probe = Some((
+                                fd.clamp(-32, 512) as i16,
+                                cd.clamp(-32, 512) as i16,
+                                0,
+                            ));
+                        }
+                        if o.id == objects::ID_MZ_BLOCK46
+                            && o.extra[1] == 3
+                        {
+                            // ROM $46 type3 FindFloor
+                            // ($14E18 at x, y+15):
+                            // extra[5]=floor dist.
+                            let (fd, _) = level.floor_dist(
+                                o.x_px(),
+                                o.y_px() + 15,
+                                0,
+                            );
+                            lz_probe = Some((
+                                fd.clamp(-32, 512) as i16,
+                                0,
+                                0,
+                            ));
+                        }
+                        if o.id == objects::ID_MOVING_BLOCK_52
+                            && o.extra[1] == 6
+                        {
+                            // ROM $52 type6 FindFloor
+                            // ($14E18 at x, y+height):
+                            // extra[0]=floor dist.
+                            let (fd, _) = level.floor_dist(
+                                o.x_px(),
+                                o.y_px() + o.height as i32,
+                                0,
+                            );
+                            lz_probe = Some((
+                                fd.clamp(-32, 512) as i16,
+                                0,
+                                0,
+                            ));
+                        }
+                        if o.id == objects::ID_MOVING_BLOCK_52
+                            && matches!(o.extra[1], 3 | 5)
+                        {
+                            // ROM $52 type3/5 wall check
+                            // ($FF40/$FF60 via $14EDA):
+                            // FindWall right at
+                            // (x + width, y); extra[0]=dist.
+                            let (wd, _) = level.wall_sensor(
+                                o.x_px() + o.width as i32,
+                                o.y_px(),
+                                false,
+                            );
+                            lz_probe = Some((wd.clamp(-32, 512) as i16, 0, 0));
+                        }
+                        if o.id == objects::ID_LZ_HARPOON
+                            && o.extra[6] == 1
+                        {
+                            // ROM $62 child wall check
+                            // ($1506C/$14EDA, probe +-8):
+                            // extra[7]=wall dist ahead.
+                            let wd = if o.xvel > 0 {
+                                level.wall_dist_right(
+                                    o.x_px() + 8,
+                                    o.y_px(),
+                                    0,
+                                )
+                            } else {
+                                level.wall_dist_left(
+                                    o.x_px() - 8,
+                                    o.y_px(),
+                                    0,
+                                )
+                            };
+                            lz_probe = Some((0, 0, wd.clamp(-32, 512) as i16));
+                        }
+                        if o.id == objects::ID_ROLLER {
+                            // ROM $E106/$E13A floor probe
+                            // at y+8 ($17).
+                            let (fd, _) =
+                                level.floor_dist(o.x_px(), o.y_px() + 8, 0);
+                            extra5_probe =
+                                Some(fd.clamp(-32, 512) as i16);
+                        }
+                        if o.id == objects::ID_BATBRAIN
+                            && o.extra[1] == 3
+                        {
+                            // ROM $101D2 ceiling probe.
+                            let (cd, _) =
+                                level.ceil_dist(o.x_px(), o.y_px() - 8, 0);
+                            extra5_probe =
+                                Some(cd.clamp(-32, 512) as i16);
+                        }
+                        if o.id == objects::ID_CANNONBALL
+                            && o.extra[1] == 1
+                        {
+                            // ROM $8C7E floor probe at y+8.
+                            let (fd, _) =
+                                level.floor_dist(o.x_px(), o.y_px() + 8, 0);
+                            extra5_probe =
+                                Some(fd.clamp(-32, 512) as i16);
+                        }
                         let ground_enemy = o.id == objects::ID_CRABMEAT
                             || o.id == objects::ID_MOTOBUG
                             || o.id == objects::ID_CATERKILLER
-                            || o.id == objects::ID_BOMB;
-                        if ground_enemy {
+                            || o.id == objects::ID_YADRIN;
+                        // v74: Roller/BallHog snap to floor
+                        // (init ObjectFall) but have no
+                        // edge turn; Bomb has no floor
+                        // probe at all (ROM $119F6).
+                        let snap_enemy = ground_enemy
+                            || o.id == objects::ID_ROLLER
+                            || o.id == objects::ID_BALL_HOG;
+                        if snap_enemy {
                             // Ground snap distance for the
                             // patroller's feet (capture GHZ
                             // Crabmeat placement y762 walks to
@@ -2033,20 +2660,71 @@ impl Sonic {
                     }
                     _ => false,
                 };
-                if probe || snap != 0 || push_probe.is_some() {
+                if probe || snap != 0 || push_probe.is_some()
+                    || lz_probe.is_some() || extra5_probe.is_some()
+                {
                     if let Some(o) = self.objects.get_mut(idx) {
                         if probe {
                             o.extra[5] = 1;
+                        }
+                        if let Some(fd) = extra5_probe {
+                            o.extra[5] = fd;
+                        }
+                        if let Some((fd, cd, wd)) = lz_probe {
+                            if o.id == objects::ID_LZ_BLOCK {
+                                o.extra[5] = fd;
+                                o.extra[6] = cd;
+                            } else if o.id
+                                == objects::ID_MZ_BLOCK46
+                            {
+                                o.extra[5] = fd;
+                            } else if o.id
+                                == objects::ID_MOVING_BLOCK_52
+                            {
+                                o.extra[0] = fd;
+                            } else {
+                                o.extra[7] = wd;
+                            }
                         }
                         if let Some((wr, wl, fd)) = push_probe {
                             o.extra[4] = wr;
                             o.extra[5] = wl;
                             o.extra[6] = fd;
                         }
-                        o.extra[7] = snap as i16;
+                        // Only ground patrollers take
+                        // the snap; writing snap=0 for
+                        // every probed object clobbered
+                        // the harpoon wall probe in
+                        // extra[7] (v61 fix).
+                        if snap != 0 {
+                            o.extra[7] = snap as i16;
+                        }
                     }
                 }
                 idx = idx + 1;
+            }
+        }
+        // $37 bounce floor probes ($14E18): predicted
+        // post-move position, gate (frame + slot) & 3
+        // == 0 and falling after gravity $18.
+        if let Some(level) = self.level.as_ref() {
+            let mut idx = 0;
+            while idx < 128 {
+                if let Some(o) = self.objects.get(idx) {
+                    if o.alive
+                        && o.id == objects::ID_RING_LOSS
+                        && o.routine != 4
+                        && o.extra[0] == 0
+                        && o.yvel + 0x18 >= 0
+                        && (self.frame as usize + idx) & 3 == 0
+                    {
+                        let px = (o.x + o.xvel) >> 8;
+                        let py = (o.y + o.yvel) >> 8;
+                        ctx.ring_floor[idx] =
+                            level.floor_sensor(px, py + 8, false).0;
+                    }
+                }
+                idx += 1;
             }
         }
         self.events.clear();
@@ -2064,6 +2742,13 @@ impl Sonic {
         // set the same frame (capture SYZ pf429 x561
         // st02 vx1071, gravity from pf430; port applied
         // another ground-friction frame first).
+        // $2F platform exception (ROM $75C0 clears only
+        // standing bit3; AnglePos $145EE then runs one
+        // more ground step before setting airborne):
+        // capture MZ pf1012 dx44.7 st08 -> pf1013 st00
+        // -> ground accel g770->782 -> air pf1014
+        // vx806 vy56; pf1144 dx44.2 -> pf1145 st00 ->
+        // friction g1258 -> air pf1146 vx1246 vy56.
         if was_on_object && !self.player.airborne {
             let mut stood = false;
             let mut ei = 0;
@@ -2075,8 +2760,33 @@ impl Sonic {
             }
             if !stood {
                 self.player.on_object = false;
-                self.player.airborne = true;
-                self.player.jumping = false;
+                let feet =
+                    self.player.y_px() + self.player.height as i32;
+                let mut mz_leave = false;
+                let mut idx = 0;
+                while idx < 128 {
+                    if let Some(o) = self.objects.get(idx) {
+                        if o.alive
+                            && o.id == objects::ID_MZ_PLATFORM
+                            && (o.x_px() - self.player.x_px()).abs()
+                                <= objects::standing_span(o) + 16
+                            && (feet
+                                - objects::solid_top_y(
+                                    o,
+                                    self.player.x_px(),
+                                ))
+                            .abs()
+                                <= 16
+                        {
+                            mz_leave = true;
+                        }
+                    }
+                    idx += 1;
+                }
+                if !mz_leave {
+                    self.player.airborne = true;
+                    self.player.jumping = false;
+                }
             }
         }
         self.events = events;
@@ -2178,39 +2888,72 @@ impl Sonic {
         // 464->544 at camx 1792 (pf997) and 544->832 at
         // camx 3328 (pf1427). Other zones/acts not yet
         // evidenced; SYZ1 shows no change in demo range.
-        if self.real_level && self.flow.act == 0 {
+        if self.real_level
+            && self.flow.zone == zones::ZONE_MZ
+            && self.flow.act == 2
+        {
             let camx = self.camera.x;
-            match (self.flow.zone, self.dyn_event_stage) {
+            self.dyn_event_stage = mz3_dyn(
+                self.dyn_event_stage,
+                camx,
+                &mut self.boundary_targets,
+            );
+        } else if self.real_level && self.flow.act == 0 {
+            let camx = self.camera.x;
+            if self.flow.zone == zones::ZONE_MZ
+                && self.flow.act == 0
+            {
+                // ROM DynScrResize MZ1 handler $6FA2
+                // (bytes decoded v45): counter $F742
+                // steps by 2 through 4 entries; stage
+                // here is the entry index. $F700/$F704
+                // camera x/y, $F726 bottom target,
+                // $F72C top current. Entry0: bottom
+                // 464, camx>=1792 -> 544, camx>=3328
+                // -> 832, camy>=832 -> entry1. Entry1:
+                // camy<832 -> entry0; top 0 and
+                // camx>=3584, or top/bottom 832 and
+                // camx>=2704, run entry2 code
+                // (camy>=880 -> stage-1); west-bottom
+                // camx<2704: bottom 1280 (death line
+                // 1568, lamppost 2688,1356 reachable),
+                // camy>=880 -> entry2. Entry2: camy
+                // >=880 -> entry1 (bottom stays 1280).
+                // Entry3: camx>=3696 top 0, bottom
+                // 1280 until camx>=5168 -> 528.
+                let camy = self.camera.y;
+                self.dyn_event_stage = mz1_dyn(
+                    self.dyn_event_stage,
+                    camx,
+                    camy,
+                    &mut self.boundary_targets,
+                );
+            } else {
+                match (self.flow.zone, self.dyn_event_stage) {
                 (zones::ZONE_GHZ, 0) if camx >= 6016 => {
                     self.boundary_targets[3] = 1024;
                     self.dyn_event_stage = 1;
                 }
-                (zones::ZONE_MZ, 0) if camx >= 1792 => {
-                    self.boundary_targets[3] = 544;
-                    self.dyn_event_stage = 1;
-                }
-                (zones::ZONE_MZ, 1) if camx >= 3328 => {
-                    self.boundary_targets[3] = 832;
-                    self.dyn_event_stage = 2;
-                }
                 _ => {}
+                }
             }
         }
-        // Ease current boundaries toward targets 2/frame.
+        // ROM DynScrResize $6D6C (v139): left/right/top
+        // current written directly (instant); only bottom
+        // eases $6D7C, setting $F75C zero-scroll.
         if let Some(level) = self.level.as_mut() {
-            let cur = [
-                &mut level.boundary_left,
-                &mut level.boundary_right,
-                &mut level.boundary_top,
-                &mut level.boundary_bottom,
-            ];
-            for (i, c) in cur.into_iter().enumerate() {
-                let t = self.boundary_targets[i];
-                if *c < t {
-                    *c = (*c + 2).min(t);
-                } else if *c > t {
-                    *c = (*c - 2).max(t);
-                }
+            level.boundary_left = self.boundary_targets[0];
+            level.boundary_right = self.boundary_targets[1];
+            level.boundary_top = self.boundary_targets[2];
+            let (nb, f75c) = level::ease_bottom(
+                level.boundary_bottom,
+                self.boundary_targets[3],
+                self.camera.y,
+                self.player.airborne,
+            );
+            level.boundary_bottom = nb;
+            if f75c {
+                self.camera.zero_scroll = true;
             }
         }
 
@@ -2242,6 +2985,12 @@ impl Sonic {
         self.osc_speed = [0; 8];
         self.osc_timer = [126, 156, 180, 220, 126, 44, 128, 180];
         self.osc_age = 0;
+        self.osc_sq_val = [0x2080, 0x3080, 0x5080, 0x7080];
+        self.osc_sq_speed = [180, 270, 450, 630];
+        self.osc_sq_dir = [true; 4];
+        self.osc_circ_val = [0x80, 0x80];
+        self.osc_circ_speed = [0, 0];
+        self.osc_circ_dir = [false, true];
                 self.begin_act_clear();
                 self.render_level();
                 return;
@@ -2263,9 +3012,12 @@ impl Sonic {
             return;
         }
 
-        // Death: pit, crush (dead flag), or 10:00 time over.
+        // Death: pit, crush (dead flag), or 10:00 time
+        // over. ROM $13826: kill when player y >
+        // target bottom ($F72E) + $E0 (224), not the
+        // easing current bottom + 288.
         let bottom = match self.level.as_ref() {
-            Some(l) => l.boundary_bottom + SCREEN_H as i32 + 64,
+            Some(_) => self.boundary_targets[3] + 224,
             None => 4096,
         };
         if !self.player.dead
@@ -2309,16 +3061,21 @@ impl Sonic {
             None => (0, 0, 0, 0),
         };
         self.camera.look_offset = self.player.look_offset;
-        self.camera.update(
+        // ROM $800 V wrap (v140): sonic_y&=$7FF shift.
+        let shift = self.camera.update(
             self.player.x_px(),
             self.player.y_px(),
             self.player.gsp,
             self.player.airborne,
+            self.player.rolling,
             bl,
             br,
             bt,
             bb,
         );
+        if shift != 0 {
+            self.player.y += shift * 256;
+        }
     }
 
     fn add_score(&mut self, points: u32) {
@@ -2350,10 +3107,35 @@ impl Sonic {
     }
 
     fn scatter_rings(&mut self, count: u16) {
+        // ROM $9CCE (v72): count = min(rings, 32),
+        // angle word d4 starts $288; mirrored pairs
+        // (xvel negated, same yvel), low byte += $10
+        // per pair, shift tier 2 -> 1 -> 0 every 8
+        // pairs (addi.b carry, subi.w #$80, reset
+        // $288 on borrow). Velocity sin/cos(angle)
+        // << shift (CalcSine $29DA). Spawn at Sonic
+        // integer x/y, $FFFEC6 = $FF per ring.
         let n = count.min(32);
+        let mut d4: i32 = 0x288;
+        let mut d2: i32 = 0;
+        let mut d3: i32 = 0;
         let mut i: u16 = 0;
         while i < n {
-            let angle = (i as i32 * 256) / (n.max(1) as i32);
+            if d4 >= 0 {
+                let angle = (d4 & 0xFF) as u8;
+                let shift = d4 >> 8;
+                d2 = crate::player::sin256(angle) << shift;
+                d3 = crate::player::cos256(angle) << shift;
+                let low = (d4 & 0xFF) + 0x10;
+                let carry = low > 0xFF;
+                d4 = (d4 & !0xFF) | (low & 0xFF);
+                if carry {
+                    d4 -= 0x80;
+                    if d4 < 0 {
+                        d4 = 0x288;
+                    }
+                }
+            }
             let idx = self.objects.spawn(
                 objects::ID_RING_LOSS,
                 self.player.x_px(),
@@ -2362,13 +3144,15 @@ impl Sonic {
             );
             if let Some(idx) = idx {
                 if let Some(obj) = self.objects.get_mut(idx) {
-                    obj.xvel = crate::player::cos256(angle as u8) * 2;
-                    obj.yvel = crate::player::sin256(angle as u8) * 2 - 0x200;
+                    obj.xvel = d2;
+                    obj.yvel = d3;
                 }
             }
+            self.objects.reset_ring_loss();
+            d2 = -d2;
+            d4 = -d4;
             i = i + 1;
         }
-        let _ = self.next_rng();
     }
 
     /// Drive object frame/flips from ROM anim scripts
@@ -2497,9 +3281,7 @@ impl Sonic {
                         objects::ID_NEWTRON => {
                             Some(if o.extra[1] == 0 { 0 } else { 1 })
                         }
-                        objects::ID_ROLLER => {
-                            Some(if o.xvel.abs() >= 0x300 { 2 } else { 0 })
-                        }
+                        objects::ID_ROLLER => None,
                         objects::ID_MISSILE => {
                             Some(if o.extra[0] > 0 { 0 } else { 1 })
                         }
@@ -2612,13 +3394,17 @@ impl Sonic {
                         }
                         3 => {
                             self.player.give_speed_shoes();
+                            self.smps.set_speedup(true);
                         }
                         4 => {
                             self.player.shield = true;
                         }
                         5 => {
                             self.player.give_invincibility();
-                            self.play_music_mode(MUSIC_INVINCIBLE);
+                            // ROM $A428: no $87 during boss.
+                            if self.music_mode != MUSIC_BOSS {
+                                self.play_music_mode(MUSIC_INVINCIBLE);
+                            }
                         }
                         6 => {
                             let extra = self.player.add_rings(10);
@@ -2641,9 +3427,26 @@ impl Sonic {
                         self.player.yvel = vy;
                         self.player.airborne = true;
                         self.player.jumping = false;
+                        // Bumper with no direction held
+                        // locks the first direction-held
+                        // air step: capture SYZ pf869
+                        // bounce vx-721 held00, Right
+                        // from pf873 but vx stays -721
+                        // that step, accel pf874 vx-697;
+                        // port accel pf873 gave dx+24
+                        // thereafter. Second bumper pf880
+                        // bounce vx1512 with Right held:
+                        // pf881 accel+drag vx1488,
+                        // pf882 vx1465 x345180 exact
+                        // capture pf881, so no lock.
+                        if !(self.pad.left ^ self.pad.right) {
+                            self.player.bumper_lock = 1;
+                        }
                     } else if push_x != i32::MIN {
                         self.player.x = (push_x << 8) + (self.player.x & 0xFF);
                     }
+                    let was_stand_height =
+                        self.player.height == crate::player::HEIGHT_STAND;
                     if !bumper && vy != 0 {
                         // Height restore first: push_y is
                         // the h19 centre (spring_y-20,
@@ -2653,7 +3456,22 @@ impl Sonic {
                         self.player.spring_vertical(vy);
                     }
                     if push_y != i32::MIN {
-                        self.player.y = (push_y << 8) + (self.player.y & 0xFF);
+                        // Standing-height vertical spring
+                        // preserves the pre-update y
+                        // fraction: capture SYZ pf797
+                        // pre y555.590, air step to
+                        // 559.309, spring centre
+                        // 564.590 (fraction .590, not
+                        // .309). Rolling/jumping height
+                        // restore case preserves the
+                        // integrated fraction (GHZ
+                        // pf1289 y612.590).
+                        let frac = if !bumper && vy != 0 && was_stand_height {
+                            self.pre_player_y & 0xFF
+                        } else {
+                            self.player.y & 0xFF
+                        };
+                        self.player.y = (push_y << 8) + frac;
                     }
                     if !bumper && vx != 0 {
                         self.player.spring_horizontal(vx);
@@ -2665,6 +3483,10 @@ impl Sonic {
                 }
                 ObjEvent::Checkpoint { x, y } => {
                     self.checkpoint = Some((x, y));
+                    self.checkpoint_dyn = Some((
+                        self.dyn_event_stage,
+                        self.boundary_targets,
+                    ));
                     self.play_sfx(SFX_CHECKPOINT);
                 }
                 ObjEvent::SignpostPassed => {
@@ -2721,6 +3543,14 @@ impl Sonic {
                 ObjEvent::PlayerLaunch { vx, vy } => {
                     self.player.launch(vx, vy);
                 }
+                ObjEvent::Sfx(id) => {
+                    if let Some(data) =
+                        romdata::sfx_data(&self.rom, id)
+                    {
+                        let data = data.to_vec();
+                        let _ = self.smps.play_sfx(&data, 0x70);
+                    }
+                }
                 ObjEvent::ExtraLife => {
                     self.flow.lives = self.flow.lives + 1;
                     self.play_sfx(SFX_EXTRA_LIFE);
@@ -2730,20 +3560,43 @@ impl Sonic {
                 }
                 ObjEvent::InvincibilityGained => {
                     self.player.give_invincibility();
-                    self.play_music_mode(MUSIC_INVINCIBLE);
+                    if self.music_mode != MUSIC_BOSS {
+                        self.play_music_mode(MUSIC_INVINCIBLE);
+                    }
                 }
                 ObjEvent::SpeedShoesGained => {
                     self.player.give_speed_shoes();
+                    self.smps.set_speedup(true);
                 }
-                ObjEvent::PlatformStand { dx, dy, top_y } => {
+                ObjEvent::PlatformStand {
+                    dx,
+                    dy,
+                    top_y,
+                    reset_angle,
+                } => {
                     self.player.x = self.player.x + dx;
                     self.player.y = self.player.y + dy;
-                    if self.player.airborne {
-                        // Landing on an object: ground speed
-                        // takes xvel and height restores, as
-                        // a floor landing (capture SYZ demo
-                        // pf423: gsp 672 -> 1155 = xvel, h14
-                        // -> h19 on the moving block).
+                    if self.player.airborne
+                        || (reset_angle && !self.player.on_object)
+                    {
+                        // Landing on an object: gsp takes
+                        // xvel and height restores, as a
+                        // floor landing (capture SYZ pf423
+                        // gsp 672 -> 1155 = xvel, h14 -> h19
+                        // on the moving block). $2F new
+                        // stands also reset angle = 0 (ROM
+                        // SolidObject landing $FC2C):
+                        // capture MZ pf1132 runs onto the
+                        // $21 platform from an angle08 slope
+                        // -> angle00, friction -12 idle
+                        // (port kept angle06, slope net -8).
+                        // Scoped to $2F: resetting angle on
+                        // every PlatformStand emitter
+                        // invalidated act records in zones
+                        // with no $2F evidence.
+                        if reset_angle {
+                            self.player.angle = 0;
+                        }
                         self.player.gsp = self.player.xvel;
                         self.player.jumping = false;
                         self.player.rolling = false;
@@ -2781,6 +3634,12 @@ impl Sonic {
                     // (GHZ demo pf1066 rock, see objects.rs).
                     self.player.x = (push_x << 8) + (self.player.x & 0xFF);
                 }
+                ObjEvent::BottomHit { push_y } => {
+                    // Underside bonk (ROM $FBC8):
+                    // word-move y, fraction kept, vy 0.
+                    self.player.y = (push_y << 8) + (self.player.y & 0xFF);
+                    self.player.yvel = 0;
+                }
                 ObjEvent::AirBubble => {
                     self.player.reset_air();
                     self.play_sfx(SFX_BUBBLE);
@@ -2788,6 +3647,7 @@ impl Sonic {
                 ObjEvent::ButtonPressed(_) => {
                     self.play_sfx(SFX_BUTTON);
                 }
+                ObjEvent::ButtonHeld(_) => {}
                 ObjEvent::Teleport { subtype, x, y } => {
                     if self.teleport.is_none() && !self.player.dead {
                         self.play_sfx(SFX_TELEPORT_IN);
@@ -2818,6 +3678,16 @@ impl Sonic {
                 ObjEvent::Push { vx, vy } => {
                     self.player.x = self.player.x + vx;
                     self.player.y = self.player.y + vy;
+                }
+                ObjEvent::ConveyorReversed => {
+                    // Manager-owned $F7C0 state
+                    // (objects.rs, v126); no player
+                    // effect.
+                }
+                ObjEvent::BlockSlid { .. } => {
+                    // Manager-owned $FC00 bit0 state
+                    // (objects.rs, v128); no player
+                    // effect.
                 }
                 ObjEvent::GroundSpeedClamp { min, max } => {
                     // $67 orbiting disc (ROM $155E2).
@@ -3031,14 +3901,17 @@ impl Sonic {
 
 
     /// Animated level art binding (AnimateLevelGfx code at
-    /// ROM $1C022, zone dispatch table $1C044). GHZ sets
-    /// are capture-proven (counters/timers at RAM
-    /// $F7B0-$F7B5, GHZ1 gameplay frame 937); MZ/SBZ/FZ
-    /// sets are decoded from the same code pattern
-    /// (provisional phase). LZ/SLZ/SYZ dispatch to the
-    /// bare copy routine: no animated art.
+    /// ROM $1C024, zone dispatch table $1C046 (v131
+    /// decode): GHZ $1C054 capture-proven, LZ/SYZ/SLZ
+    /// $1C3B6 rts (none), MZ $1C112, SBZ $1C1EC,
+    /// FZ $1C2A2. Non-GHZ phase provisional; one-set-
+    /// per-call priority modelled v134 (MZ set0 falls
+    /// through); FZ RAM sets modelled v135 ($F7BE
+    /// giant-ring stream in update_animated_art).
     fn init_animated_art(&mut self, zone: u8) {
         self.anim_sets.clear();
+        self.giant_stream = 0;
+        self.fz_ram_art.clear();
         if self.rom.is_empty() {
             return;
         }
@@ -3050,23 +3923,46 @@ impl Sonic {
                 // Init state = capture RAM at first gameplay
                 // frame (timer pre-incremented by one so the
                 // first update lands on capture values).
-                self.anim_sets.push((0x66AD6, 0x6F00, 8, 0x100, 1, 5, 27, 4, 0));
-                self.anim_sets.push((0x66CD6, 0x6B80, 16, 0x200, 1, 15, 9, 13, 0));
-                self.anim_sets.push((0x670D6, 0x6D80, 12, 0x180, 3, 7, 1, 6, 1));
+                self.anim_sets.push((0x66AD6, 0x6F00, 8, 0x100, 1, 5, 27, 4, 0, 0));
+                self.anim_sets.push((0x66CD6, 0x6B80, 16, 0x200, 1, 15, 9, 13, 0, 0));
+                self.anim_sets.push((0x670D6, 0x6D80, 12, 0x180, 3, 7, 1, 6, 1, 0));
             }
             zones::ZONE_MZ => {
-                // Lava/torch sets at $1C110 (provisional).
-                self.anim_sets.push((0x67556, 0x5C40, 8, 0x100, 3, 19, 0, 1, 0));
-                self.anim_sets.push((0x67856, 0x5A40, 8, 0x100, 1, 1, 0, 1, 0));
+                // $1C112: seq2 counter%3 frames; seq3 lava
+                // byte-scroll; seq0 third set $1C1AE
+                // (was wrongly assigned to SBZ).
+                self.anim_sets.push((0x67556, 0x5C40, 8, 0x100, 3, 19, 0, 1, 2, 0));
+                self.anim_sets.push((0x67856, 0x5A40, 16, 0x200, 0, 1, 0, 1, 3, 0));
+                self.anim_sets.push((0x67E56, 0x5E40, 6, 0xC0, 3, 7, 1, 1, 0, 0));
             }
             zones::ZONE_SBZ => {
-                // Smoke sets at $1C1EA (provisional).
-                self.anim_sets.push((0x67E56, 0x5E40, 8, 0x100, 3, 7, 0, 1, 0));
+                // $1C1EC smoke x2: seq5, mask = hold
+                // ($B4/$78 in hold field), counter&7,
+                // dest $8900/$8A80, timer reload7.
+                self.anim_sets.push((0x68156, 0x8900, 12, 0x180, 0xB4, 7, 0, 7, 5, 0xB4));
+                self.anim_sets.push((0x68156, 0x8A80, 12, 0x180, 0x78, 7, 0, 7, 5, 0x78));
             }
             zones::ZONE_FZ => {
-                // GHZ art reuse + extra set at $1C2A0.
-                self.anim_sets.push((0x66CD6, 0x6B80, 16, 0x200, 1, 15, 0, 1, 0));
-                self.anim_sets.push((0x670D6, 0x6D80, 12, 0x180, 3, 7, 0, 1, 1));
+                // $1C2A2 (v135): seq8 waterfall ROM
+                // $66CD6->$6B80 plus RAM $9400->$7200
+                // (same frame&1, 16 tiles, reload7);
+                // seq6 flowers table ->$6D80 reload7;
+                // seq7 RAM $9800 (buf+$400) table
+                // 00 01 02 01 ->$7000 reload$E and RAM
+                // $9E00 (buf+$A00) ->$6800 reload$B,
+                // 16 tiles. Buffer: ROM $51BC Kosinski
+                // $6175E -> RAM $9400, $1000 bytes.
+                // Counter/timer phase provisional.
+                self.fz_ram_art = self
+                    .rom
+                    .get(0x6175E..)
+                    .and_then(|r| decompress::kosinski_decompress(r).ok())
+                    .map(|(out, _)| out)
+                    .unwrap_or_default();
+                self.anim_sets.push((0x66CD6, 0x6B80, 16, 0x200, 1, 7, 1, 1, 8, 0));
+                self.anim_sets.push((0x670D6, 0x6D80, 12, 0x180, 7, 7, 0, 1, 6, 0));
+                self.anim_sets.push((0x400, 0x7000, 16, 0x200, 3, 14, 0, 1, 7, 0));
+                self.anim_sets.push((0xA00, 0x6800, 16, 0x200, 3, 11, 0, 1, 7, 0));
             }
             _ => {}
         }
@@ -3078,14 +3974,93 @@ impl Sonic {
     }
 
     fn copy_anim_frame(&mut self, idx: usize) {
-        let (src, dest, tiles, frame_bytes, mask, _reload, counter, _timer, seq) =
+        let (src, dest, tiles, frame_bytes, mask, _reload, counter, _timer, seq, _hold) =
             self.anim_sets[idx];
         // Capture-proven phase (GHZ frame 937): the
         // displayed frame lags the counter by one, i.e.
         // frame = (counter-1) & mask. Flower set (seq 1):
         // counter 0/1 -> frame0, even -> frame1, odd
         // (>=3) -> frame2 with the long hold below.
-        let frame = if seq == 1 {
+        if seq == 3 {
+            // MZ lava scroll $1C150: src + set1 counter
+            // ($F7B0)%3*512, 4 chunks x 32 rows x 4B,
+            // 16B source rows byte-rotated by
+            // ($FE68 + chunk*4) & 15 (table $1C3CE).
+            // $FE68 phase via act_frames (provisional).
+            let base = src + (self.anim_sets[0].6 % 3) as usize * 512;
+            let mut chunk = 0usize;
+            while chunk < 4 {
+                let shift = (self.act_frames as usize + chunk * 4) & 15;
+                let mut row = 0usize;
+                while row < 32 {
+                    let mut b = 0usize;
+                    while b < 4 {
+                        let si = base + row * 16 + ((shift + b) & 15);
+                        let di = dest + chunk * 128 + row * 4 + b;
+                        if si < self.rom.len() && di < self.vdp.vram.len() {
+                            self.vdp.vram[di] = self.rom[si];
+                        }
+                        b += 1;
+                    }
+                    row += 1;
+                }
+                chunk += 1;
+            }
+            return;
+        }
+        if seq == 5 {
+            // SBZ smoke $1C1EC: counter&7 == 0 copies
+            // the 6-tile frame twice; else frame
+            // counter-1, 12 tiles.
+            let c = counter & 7;
+            let (start, bytes) = if c == 0 {
+                (src, 192usize)
+            } else {
+                (src + (c as usize - 1) * frame_bytes, tiles * 32)
+            };
+            let mut i = 0;
+            while i < bytes {
+                if start + i < self.rom.len() && dest + i < self.vdp.vram.len() {
+                    self.vdp.vram[dest + i] = self.rom[start + i];
+                }
+                if c == 0
+                    && start + i < self.rom.len()
+                    && dest + 192 + i < self.vdp.vram.len()
+                {
+                    self.vdp.vram[dest + 192 + i] = self.rom[start + i];
+                }
+                i += 1;
+            }
+            return;
+        }
+        if seq == 7 {
+            // FZ RAM table set $1C33C/$1C37A: frame =
+            // table[(counter-1)&3] (ROM reads counter
+            // pre-increment), src = buffer offset.
+            let frame = [0usize, 1, 2, 1]
+                [(counter.wrapping_sub(1) & 3) as usize];
+            let start = src + frame * frame_bytes;
+            let bytes = tiles * 32;
+            let mut i = 0;
+            while i < bytes {
+                if start + i < self.fz_ram_art.len()
+                    && dest + i < self.vdp.vram.len()
+                {
+                    self.vdp.vram[dest + i] =
+                        self.fz_ram_art[start + i];
+                }
+                i += 1;
+            }
+            return;
+        }
+        let frame = if seq == 2 {
+            // MZ set1: counter = (counter+1)%3 in ROM,
+            // frame = counter (1,2,0,...).
+            (counter % 3) as usize
+        } else if seq == 6 {
+            // FZ table $1C334.
+            [0usize, 0, 0, 1, 2, 2, 2, 1][(counter & 7) as usize]
+        } else if seq == 1 {
             if counter <= 1 {
                 0usize
             } else if counter & 1 == 0 {
@@ -3105,11 +4080,83 @@ impl Sonic {
             }
             i += 1;
         }
+        if seq == 8 {
+            // FZ waterfall second copy $1C2E0: RAM
+            // $9400+frame*$200 -> VRAM $7200, 16 tiles.
+            let rstart = frame * frame_bytes;
+            let mut j = 0;
+            while j < bytes {
+                if rstart + j < self.fz_ram_art.len()
+                    && 0x7200 + j < self.vdp.vram.len()
+                {
+                    self.vdp.vram[0x7200 + j] =
+                        self.fz_ram_art[rstart + j];
+                }
+                j += 1;
+            }
+        }
     }
 
     fn update_animated_art(&mut self) {
+        // Giant-ring $F7BE stream (ROM $9E1C/$1C510,
+        // v133): a spawned giant ring with rings >= 50
+        // (ROM zone != 6) sets $F7BE = $C40 once
+        // (extra[0] flag); AnimateLevelGfx then copies
+        // $1C0 bytes/frame ROM $6A324+$F7BE -> VRAM
+        // $8000+$F7BE, $F7BE -= $1C0 first, 7 chunks
+        // to VRAM $8000..$8C40 (tile $400, gfx $2400).
+        if !self.rom.is_empty() && self.player.rings >= 50 {
+            let (rom_zone, _) =
+                romdata::play_to_rom(self.flow.zone, self.flow.act);
+            if rom_zone != 6 {
+                let mut idx = 0usize;
+                while idx < objects::MAX_OBJECTS {
+                    let pending = match self.objects.get(idx) {
+                        Some(o) => {
+                            o.alive
+                                && o.id == objects::ID_GIANT_RING
+                                && o.extra[0] == 0
+                        }
+                        None => false,
+                    };
+                    if pending {
+                        if let Some(o) = self.objects.get_mut(idx) {
+                            o.extra[0] = 1;
+                        }
+                        self.giant_stream = 0xC40;
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        if self.giant_stream != 0 && !self.rom.is_empty() {
+            self.giant_stream -= 0x1C0;
+            let off = self.giant_stream as usize;
+            let mut i = 0usize;
+            while i < 0x1C0 {
+                if 0x6A324 + off + i < self.rom.len()
+                    && 0x8000 + off + i < self.vdp.vram.len()
+                {
+                    self.vdp.vram[0x8000 + off + i] =
+                        self.rom[0x6A324 + off + i];
+                }
+                i += 1;
+            }
+        }
+        // One-set-per-call priority (ROM $1C054/$1C112/
+        // $1C1EC/$1C2A2, v134): sets checked in order; an
+        // expired set copies and returns (bra $1C3B8),
+        // later timers untouched -- except MZ set0
+        // (seq2, bsr) falls through to the lava set.
+        // SBZ hold ($F7B4/$F7B5) decrements instead of
+        // the timer, then the next set is checked.
         let mut i = 0;
         while i < self.anim_sets.len() {
+            if self.anim_sets[i].8 == 5 && self.anim_sets[i].9 > 0 {
+                self.anim_sets[i].9 -= 1;
+                i += 1;
+                continue;
+            }
             self.anim_sets[i].7 -= 1;
             if self.anim_sets[i].7 < 0 {
                 let counter = self.anim_sets[i].6.wrapping_add(1);
@@ -3117,7 +4164,8 @@ impl Sonic {
                 // GHZ flower set holds frame 2 (odd
                 // counter >= 3) with timer reload $7F
                 // (capture RAM $F7B5); other steps reload
-                // the set's normal period.
+                // the set's normal period. SBZ counter
+                // wrap sets hold $B4/$78 (mask), timer 7.
                 self.anim_sets[i].7 = if self.anim_sets[i].8 == 1
                     && counter >= 3
                     && counter & 1 == 1
@@ -3126,40 +4174,220 @@ impl Sonic {
                 } else {
                     self.anim_sets[i].5
                 };
+                if self.anim_sets[i].8 == 5 && counter & 7 == 0 {
+                    self.anim_sets[i].9 = self.anim_sets[i].4 as i16;
+                }
                 self.copy_anim_frame(i);
+                if self.anim_sets[i].8 != 2 {
+                    return;
+                }
             }
             i += 1;
         }
     }
 
-    /// Palette cycling (PalCycle code $193E, data
-    /// $1B66-$1DA0): 4 colors at pal2 idx8-11 for GHZ,
-    /// rotate right every 6 frames. GHZ level uses cycle
-    /// B ($1B86), title uses cycle A ($1B66) — both
-    /// capture-proven (RAM $FB50). Other zones use their
-    /// first cycle sequence/destination from OFFSETS.md
-    /// (provisional period/phase).
+    fn rom_word(&self, off: usize) -> u16 {
+        if off + 1 < self.rom.len() {
+            ((self.rom[off] as u16) << 8) | self.rom[off + 1] as u16
+        } else {
+            0
+        }
+    }
+
+    /// PalCycle state advance (ROM $193E, v130),
+    /// once per gameplay frame. LZ conveyor
+    /// ($19D8): gate table $1A3C = frame&7 in
+    /// {0,3,6}, counter $F650 += +1, or -1 when
+    /// $F7C0 conveyor-reversed, wrapping 0..2.
+    /// SBZ ($1AC8): table entries (timer byte,
+    /// count byte, src word, dest word) at
+    /// $1CA6 act0 / $1CDE act!=0, timers $F650
+    /// pairs reload on expiry, step wraps at
+    /// count; conveyor counter $F632 timer
+    /// $F634 (reload 1 act0, 0 else), direction
+    /// -1 normally, +1 when $F7C0, wrap 0..2.
+    fn update_palette_cycle_state(&mut self) {
+        if self.rom.is_empty() || !self.real_level {
+            return;
+        }
+        let reversed = self.objects.conveyor_reversed();
+        if self.flow.zone == zones::ZONE_LZ
+            || (self.flow.zone == zones::ZONE_SBZ
+                && self.flow.act == 2)
+        {
+            if matches!(self.frame & 7, 0 | 3 | 6) {
+                let d: i16 = if reversed { -1 } else { 1 };
+                let mut c = self.pal_lz_counter as i16 + d;
+                if c >= 3 {
+                    c = 0;
+                } else if c < 0 {
+                    c = 2;
+                }
+                self.pal_lz_counter = c as u8;
+            }
+        }
+        if self.flow.zone == zones::ZONE_SBZ
+            && self.flow.act != 2
+        {
+            let table: usize = if self.flow.act == 0 {
+                0x1CA6
+            } else {
+                0x1CDE
+            };
+            let count =
+                (self.rom_word(table) as usize + 1).min(9);
+            let mut i = 0;
+            while i < count {
+                let e = table + 2 + i * 6;
+                self.pal_sbz_timers[i] -= 1;
+                if self.pal_sbz_timers[i] < 0 {
+                    if e + 1 < self.rom.len() {
+                        self.pal_sbz_timers[i] =
+                            self.rom[e] as i16;
+                        let n = self.rom[e + 1];
+                        let mut step =
+                            self.pal_sbz_steps[i] + 1;
+                        if step >= n {
+                            step = 0;
+                        }
+                        self.pal_sbz_steps[i] = step;
+                    }
+                }
+                i += 1;
+            }
+            self.pal_sbz_timer -= 1;
+            if self.pal_sbz_timer < 0 {
+                self.pal_sbz_timer =
+                    if self.flow.act == 0 { 1 } else { 0 };
+                let d: i16 = if reversed { 1 } else { -1 };
+                let mut c =
+                    (self.pal_sbz_counter & 3) as i16 + d;
+                if c >= 3 {
+                    c = 0;
+                } else if c < 0 {
+                    c = 2;
+                }
+                self.pal_sbz_counter = c as u8;
+            }
+        }
+    }
+
+    /// Palette cycling (PalCycle $193E dispatch
+    /// by ROM zone GHZ/LZ/MZ/SYZ/SLZ/SBZ/FZ,
+    /// v130 decode; guest zones differ, SBZ3 is
+    /// ROM LZ act3). Rows/dests/periods exact;
+    /// non-GHZ phase uses the GHZ act_frames
+    /// convention (provisional). GHZ/FZ $1964:
+    /// src $1B86 rows of 4 -> idx40, period6
+    /// (capture-proven). LZ $1992: src $1BA6
+    /// ($1BEA act3) rows4 -> idx43 + underwater
+    /// idx43, period3; conveyor $19D8 src
+    /// $1BC6/$1BD8 rows3 -> idx59 + underwater
+    /// idx59, counter state above. MZ $1A44:
+    /// rts, no cycle. SYZ $1A46: src $1C52
+    /// rows3 -> idx43,45,46, period8, 6 steps.
+    /// SLZ $1A82: src $1C76 rows4 -> idx55 and
+    /// $1C96 pairs -> idx59,61, period6.
+    /// SBZ $1AC8: table entries -> dest idx
+    /// (dest-$FB00)/2, conveyor src $1D3A
+    /// ($1DA0 act!=0) sliding 3 -> idx44.
     fn apply_palette_cycle(&mut self) {
         if self.rom.is_empty() || !self.real_level {
             return;
         }
-        let (src, dest): (usize, usize) = match self.flow.zone {
-            zones::ZONE_GHZ | zones::ZONE_FZ => (0x1B86, 40),
-            zones::ZONE_LZ => (0x1BA6, 43),
-            zones::ZONE_MZ => (0x1BC6, 59),
-            zones::ZONE_SYZ => (0x1C52, 43),
-            zones::ZONE_SBZ => (0x1D3A, 40),
-            _ => return,
-        };
-        let step = (((self.act_frames + 1) / 6) % 4) as usize;
+        let af = self.act_frames + 1;
+        match self.flow.zone {
+            zones::ZONE_GHZ | zones::ZONE_FZ => {
+                let step = ((af / 6) % 4) as usize;
+                let mut i = 0;
+                while i < 4 {
+                    self.vdp.cram[40 + i] =
+                        self.rom_word(0x1B86 + step * 8 + i * 2);
+                    i += 1;
+                }
+            }
+            zones::ZONE_LZ => {
+                self.apply_lz_palette_cycle(af, false);
+            }
+            zones::ZONE_MZ => {}
+            zones::ZONE_SYZ => {
+                let step = ((af / 8) % 6) as usize;
+                let src = 0x1C52 + step * 6;
+                self.vdp.cram[43] = self.rom_word(src);
+                self.vdp.cram[45] = self.rom_word(src + 2);
+                self.vdp.cram[46] = self.rom_word(src + 4);
+            }
+            zones::ZONE_SLZ => {
+                let step = ((af / 6) % 4) as usize;
+                let mut i = 0;
+                while i < 4 {
+                    self.vdp.cram[55 + i] =
+                        self.rom_word(0x1C76 + step * 8 + i * 2);
+                    i += 1;
+                }
+                self.vdp.cram[59] =
+                    self.rom_word(0x1C96 + step * 4);
+                self.vdp.cram[61] =
+                    self.rom_word(0x1C96 + step * 4 + 2);
+            }
+            zones::ZONE_SBZ if self.flow.act == 2 => {
+                self.apply_lz_palette_cycle(af, true);
+            }
+            zones::ZONE_SBZ => {
+                let table: usize = if self.flow.act == 0 {
+                    0x1CA6
+                } else {
+                    0x1CDE
+                };
+                let count =
+                    (self.rom_word(table) as usize + 1).min(9);
+                let mut i = 0;
+                while i < count {
+                    let e = table + 2 + i * 6;
+                    let src = self.rom_word(e + 2) as usize;
+                    let dest = self.rom_word(e + 4) as usize;
+                    if dest >= 0xFB00 && dest < 0xFB80 {
+                        let idx = (dest - 0xFB00) / 2;
+                        self.vdp.cram[idx] = self.rom_word(
+                            src + self.pal_sbz_steps[i] as usize * 2,
+                        );
+                    }
+                    i += 1;
+                }
+                let src: usize = if self.flow.act == 0 {
+                    0x1D3A
+                } else {
+                    0x1DA0
+                };
+                let off = src + self.pal_sbz_counter as usize * 2;
+                let mut i = 0;
+                while i < 3 {
+                    self.vdp.cram[44 + i] =
+                        self.rom_word(off + i * 2);
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_lz_palette_cycle(&mut self, af: u64, act3: bool) {
+        let src: usize = if act3 { 0x1BEA } else { 0x1BA6 };
+        let step = ((af / 3) % 4) as usize;
         let mut i = 0;
         while i < 4 {
-            let idx = (i + 4 - step) % 4;
-            let off = src + idx * 2;
-            if off + 1 < self.rom.len() && dest + i < 64 {
-                self.vdp.cram[dest + i] =
-                    ((self.rom[off] as u16) << 8) | self.rom[off + 1] as u16;
-            }
+            let w = self.rom_word(src + step * 8 + i * 2);
+            self.vdp.cram[43 + i] = w;
+            self.vdp.cram_under[43 + i] = w;
+            i += 1;
+        }
+        let row = self.pal_lz_counter as usize;
+        let mut i = 0;
+        while i < 3 {
+            let w = self.rom_word(0x1BC6 + row * 6 + i * 2);
+            self.vdp.cram[59 + i] = w;
+            let wu = self.rom_word(0x1BD8 + row * 6 + i * 2);
+            self.vdp.cram_under[59 + i] = wu;
             i += 1;
         }
     }
@@ -3503,7 +4731,8 @@ impl Sonic {
         // Objects via attribution mappings.
         let mut idx: usize = 0;
         while idx < objects::MAX_OBJECTS && count < 80 {
-            let (id, ox, oy, frame, flip_x, flip_y, obj_map, obj_gfx) =
+            let (id, ox, oy, frame, flip_x, flip_y, obj_map,
+                 obj_gfx, extra) =
                 match self.objects.get(idx) {
                     Some(o) if o.alive => (
                         o.id,
@@ -3514,6 +4743,7 @@ impl Sonic {
                         o.render_flip_y,
                         o.map_off,
                         o.gfx_word,
+                        o.extra,
                     ),
                     _ => {
                         idx += 1;
@@ -3558,9 +4788,26 @@ impl Sonic {
                         }
                     };
                     let frames = std::mem::take(&mut self.animal_mappings[slot].1);
-                    count = self.write_pieces(
-                        count, &frames, frame, gfx_word, ox, oy, flip_x, flip_y,
-                    );
+                    if id == objects::ID_STAIRCASE {
+                        // ROM $10E90: four step children at
+                        // centre-48+32*i, y + offset byte
+                        // $38..$3B (reversed when flipped),
+                        // frame 0 map $1103C gfx $4000.
+                        let mut i = 0;
+                        while i < 4 {
+                            let oi = if flip_x { 3 - i } else { i };
+                            count = self.write_pieces(
+                                count, &frames, 0, gfx_word,
+                                ox - 48 + 32 * i as i32,
+                                oy + extra[4 + oi] as i32,
+                                flip_x, flip_y);
+                            i += 1;
+                        }
+                    } else {
+                        count = self.write_pieces(
+                            count, &frames, frame, gfx_word, ox, oy, flip_x, flip_y,
+                        );
+                    }
                     self.animal_mappings[slot].1 = frames;
                 } else {
                     // Lazily parse + cache mappings per object id.
@@ -3572,9 +4819,34 @@ impl Sonic {
                     }
                     if (id as usize) < self.obj_mappings.len() {
                         if let Some(frames) = self.obj_mappings[id as usize].take() {
-                            count = self.write_pieces(
-                                count, &frames, frame, gfx_word, ox, oy, flip_x, flip_y,
-                            );
+                            if id == objects::ID_BRIDGE {
+                                // ROM $7342: count segment
+                                // children 16px apart from
+                                // x-((count>>1)<<4), each
+                                // y = origin + dip_i
+                                // ($7620), frame 0.
+                                let bcount =
+                                    (extra[4] as i32).clamp(1, 15);
+                                let mut i = 0;
+                                while i < bcount {
+                                    let dip = objects::bridge_dip(
+                                        bcount,
+                                        extra[1] as i32,
+                                        extra[0] as i32,
+                                        i,
+                                    );
+                                    count = self.write_pieces(
+                                        count, &frames, 0, gfx_word,
+                                        ox - (bcount / 2) * 16 + 16 * i,
+                                        (extra[3] as i32 - cam_y) + dip,
+                                        flip_x, flip_y);
+                                    i += 1;
+                                }
+                            } else {
+                                count = self.write_pieces(
+                                    count, &frames, frame, gfx_word, ox, oy, flip_x, flip_y,
+                                );
+                            }
                             self.obj_mappings[id as usize] = Some(frames);
                         }
                     }
@@ -3784,58 +5056,85 @@ impl Sonic {
     }
 
     /// Title-card sprites (real mode), appended after the
-    /// current sprite chain. Card objects (capture RAM):
-    /// zone name frame = zone (GHZ 0, MZ 1, SYZ 2, LZ 3,
-    /// SLZ 4, SBZ 5, FZ 11) at origin (160,80); ZONE frame
-    /// 6 at (188,100); act oval frame 7+act at (212,106);
-    /// ACT frame 10 at (212,96). Slide-in: ZONE/oval start
-    /// off to the sides and settle by card frame ~160
-    /// (capture 760: ZONE origin x=60, oval x=468; 900:
-    /// settled). Slide-out (Task B, ghz-hr-dense image
-    /// frames): card is static from gameplay start (937)
-    /// through 996, then leaves at 32px/frame (997 zone
-    /// white-min x 84->52, 998 ->20, gone by 1004), i.e.
-    /// static for 60 gameplay frames, then 32px/frame.
-    /// The previous gradual slide from gameplay frame 0
-    /// cost the GHZ frame-199 residual (card 1px left).
-    fn card_offsets(&self) -> (i32, i32, i32) {
-        let t = self.title_card_timer as i32;
-        if t < 198 {
-            // Slide-in over first 160 frames, ease by thirds.
-            let p = t.min(160);
-            let zone_x = 60 + (188 - 60) * p / 160;
-            // Oval/ACT settle fast: already settled at
-            // capture 760 (card frame 21).
-            let q = t.min(20);
-            let oval_x = 468 + (212 - 468) * q / 20;
-            (160, zone_x, oval_x)
-        } else {
-            let p = t - 198;
-            let out = if p <= 60 { 0 } else { 32 * (p - 60) };
-            (160 - out, 188 - out, 212 + out)
+    /// current sprite chain. ROM $34 object ($C304):
+    /// frame = internal zone ($FE10: GHZ0 LZ1 MZ2 SLZ3
+    /// SYZ4 SBZ5; SBZ3 $0103 -> 5, Final $0502 -> 11),
+    /// ZONE frame 6, act frame 7+act (act 3 -> 9), oval
+    /// frame 10; y 80/100/106/96 ($C438). Start/target x
+    /// per internal zone from table $C448 (screen = ROM
+    /// x - 128); slide-in 16 px/frame toward target
+    /// (routine 2, $C3B4), static 60 gameplay frames,
+    /// then out 32 px/frame (routine 4, $C3DA; capture
+    /// GHZ card static 937-996, leaves 997+).
+    /// Play-order zone must go through play_to_rom first:
+    /// using it directly rendered SLZ3 as SPRING YARD.
+    fn card_targets(&self) -> (usize, [(i32, i32); 4]) {
+        // (zone frame, [(start, target) x4]) screen coords.
+        match (self.flow.zone, self.flow.act) {
+            (5, 2) => (5, [( -128, 160), (-380, 196),
+                            (924, 220), (412, 220)]),
+            (6, _) => (11, [(-128, 160), (-412, 164),
+                            (876, 876), (364, 172)]),
+            _ => {
+                let (rz, _) = romdata::play_to_rom(
+                    self.flow.zone, self.flow.act);
+                match rz {
+                    1 => (1, [(-128, 160), (-396, 180),
+                              (908, 204), (396, 204)]),
+                    2 => (2, [(-128, 160), (-416, 160),
+                              (888, 184), (376, 184)]),
+                    4 | 5 => (rz as usize,
+                              [(-128, 160), (-380, 196),
+                               (924, 220), (412, 220)]),
+                    _ => (rz as usize,
+                          [(-128, 160), (-388, 188),
+                           (916, 212), (404, 212)]),
+                }
+            }
         }
+    }
+
+    fn card_offsets(&self) -> [(i32, i32); 4] {
+        let (_, pieces) = self.card_targets();
+        let t = self.title_card_timer as i32;
+        let mut out = [(0, 0); 4];
+        let mut i = 0;
+        while i < 4 {
+            let (start, target) = pieces[i];
+            out[i].0 = if t < 198 {
+                // 16 px/frame toward target, exact stops
+                // (all ROM distances divisible by 16).
+                let d = target - start;
+                start + d.signum() * (16 * t).min(d.abs())
+            } else {
+                let p = t - 198;
+                let slide = if p <= 60 { 0 } else { 32 * (p - 60) };
+                // Zone name + ZONE leave left, oval/ACT right.
+                if i < 2 { target - slide } else { target + slide }
+            };
+            out[i].1 = [80, 100, 106, 96][i];
+            i += 1;
+        }
+        out
     }
 
     fn write_card_sprites(&mut self, mut count: usize) -> usize {
         if self.title_card_timer >= 318 {
             return count;
         }
-        let (zone_x, zone_word_x, oval_x) = self.card_offsets();
-        let zone_frame = match self.flow.zone {
-            0 => 0usize,
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            4 => 4,
-            5 => 5,
-            _ => 11,
-        };
+        let (zone_frame, _) = self.card_targets();
+        let offsets = self.card_offsets();
         let act_frame = 7 + (self.flow.act.min(2) as usize);
+        let frames_idx = [zone_frame, 6, act_frame, 10];
         if let Some(frames) = self.card_mappings.take() {
-            count = self.write_pieces(count, &frames, zone_frame, romdata::CARD_GFX, zone_x, 80, false, false);
-            count = self.write_pieces(count, &frames, 6, romdata::CARD_GFX, zone_word_x, 100, false, false);
-            count = self.write_pieces(count, &frames, act_frame, romdata::CARD_GFX, oval_x, 106, false, false);
-            count = self.write_pieces(count, &frames, 10, romdata::CARD_GFX, oval_x, 96, false, false);
+            let mut i = 0;
+            while i < 4 {
+                count = self.write_pieces(
+                    count, &frames, frames_idx[i],
+                    romdata::CARD_GFX, offsets[i].0,
+                    offsets[i].1, false, false);
+                i += 1;
+            }
             self.card_mappings = Some(frames);
         }
         count
@@ -4924,6 +6223,78 @@ pub fn render_test_pattern(fb: &mut FrameBuffer, frame: u64, rom_loaded: bool) {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn mz1_dyn_west_bottom_and_east() {
+        // ROM $6FBA: entry0 bottom 464/544/832 by
+        // camx, camy>=832 -> entry1; west-bottom
+        // camx<2704 top/bottom 832/1280, camy>=880
+        // -> entry2 (stays, bottom 1280; camy<880
+        // -> entry1, camy>=1280 -> entry3); east
+        // camx>=2704 stays entry1 bottom 832,
+        // camx>=3584 top 0 bottom unchanged;
+        // entry3 camx>=3696 bottom 1280,
+        // >=5168 -> 528.
+        let mut t = [0, 6079, 0, 464];
+        assert_eq!(mz1_dyn(0, 1000, 464, &mut t), 0);
+        assert_eq!(t[3], 464);
+        assert_eq!(mz1_dyn(0, 2000, 544, &mut t), 0);
+        assert_eq!(t[3], 544);
+        assert_eq!(mz1_dyn(0, 3400, 832, &mut t), 1);
+        assert_eq!(t[3], 832);
+        assert_eq!(mz1_dyn(1, 2500, 900, &mut t), 2);
+        assert_eq!((t[2], t[3]), (832, 1280));
+        assert_eq!(mz1_dyn(2, 2500, 900, &mut t), 2);
+        assert_eq!(t[3], 1280);
+        assert_eq!(mz1_dyn(2, 2500, 1280, &mut t), 3);
+        assert_eq!(t[2], 1280);
+        assert_eq!(mz1_dyn(2, 2500, 700, &mut t), 1);
+        assert_eq!(mz1_dyn(1, 3000, 900, &mut t), 1);
+        assert_eq!(t[3], 832);
+        t[3] = 1280;
+        assert_eq!(mz1_dyn(1, 3600, 900, &mut t), 1);
+        assert_eq!((t[2], t[3]), (0, 1280));
+        assert_eq!(mz1_dyn(1, 2500, 700, &mut t), 0);
+        assert_eq!(mz1_dyn(3, 4000, 900, &mut t), 3);
+        assert_eq!((t[2], t[3]), (0, 1280));
+        assert_eq!(mz1_dyn(3, 5200, 528, &mut t), 3);
+        assert_eq!(t[3], 528);
+        // ROM $708A MZ3: bottom 1824, camx>=5472
+        // bottom 528, camx>=6128 stage1 right=camx.
+        let mut t3 = [0, 6144, 0, 1824];
+        assert_eq!(mz3_dyn(0, 5000, &mut t3), 0);
+        assert_eq!(t3[3], 1824);
+        assert_eq!(mz3_dyn(0, 5500, &mut t3), 0);
+        assert_eq!(t3[3], 528);
+        assert_eq!(mz3_dyn(0, 6200, &mut t3), 1);
+        assert_eq!(mz3_dyn(1, 6200, &mut t3), 1);
+        assert_eq!(t3[1], 6200);
+    }
+
+
+    #[test]
+    fn water_machine_v116() {
+        // LZ1 $3C64: camx/Sonic-y/stage targets.
+        assert_eq!(water_machine(0, 1000, 900, 184, 184, 0), (184, 184, 0));
+        assert_eq!(water_machine(0, 2000, 400, 184, 184, 0).1, 264);
+        assert_eq!(water_machine(0, 4000, 400, 264, 264, 0).1, 232);
+        assert_eq!(water_machine(0, 3500, 900, 264, 264, 0).1, 792);
+        assert_eq!(water_machine(0, 4500, 900, 792, 792, 0).1, 1480);
+        assert_eq!(water_machine(0, 5100, 900, 935, 1480, 0), (936, 936, 0));
+        assert_eq!(water_machine(0, 5100, 900, 936, 936, 0), (936, 936, 1));
+        assert_eq!(water_machine(0, 5100, 900, 936, 936, 1), (935, 264, 2));
+        assert_eq!(water_machine(0, 5100, 400, 936, 936, 1), (936, 936, 1));
+        // LZ2 $3CF6 / SBZ3 $3E1C camx targets.
+        assert_eq!(water_machine(1, 1000, 900, 808, 808, 0).1, 808);
+        assert_eq!(water_machine(1, 2000, 900, 808, 808, 0).1, 968);
+        assert_eq!(water_machine(1, 3000, 900, 968, 968, 0).1, 1064);
+        assert_eq!(water_machine(3, 3000, 900, 552, 552, 0).1, 552);
+        assert_eq!(water_machine(3, 4000, 900, 552, 552, 0).1, 1224);
+        // LZ3 $3D18 stage0 instant current.
+        assert_eq!(water_machine(2, 2000, 1200, 2304, 2304, 0), (1224, 1224, 1));
+        assert_eq!(water_machine(2, 2000, 400, 2304, 2304, 0), (2304, 2304, 0));
+    }
+
     fn synthetic_rom() -> Vec<u8> {
         let mut rom = vec![0u8; 512 * 1024];
         rom[0x100..0x110].copy_from_slice(b"SEGA GENESIS    ");
@@ -5134,6 +6505,289 @@ mod tests {
         assert_eq!(sonic.flow.mode, flow::MODE_LEVEL);
     }
 
+
+    #[test]
+    fn palette_cycle_v130() {
+        // Synthetic ROM image with PalCycle tables.
+        let mut sonic = Sonic::new_synthetic();
+        sonic.rom = vec![0u8; 0x2000];
+        let put = |rom: &mut Vec<u8>, off: usize, w: u16| {
+            rom[off] = (w >> 8) as u8;
+            rom[off + 1] = w as u8;
+        };
+        // LZ rows $1BA6, conveyor $1BC6/$1BD8.
+        let mut i = 0;
+        while i < 16 {
+            put(&mut sonic.rom, 0x1BA6 + i * 2, 0x100 + i as u16);
+            i += 1;
+        }
+        i = 0;
+        while i < 9 {
+            put(&mut sonic.rom, 0x1BC6 + i * 2, 0x200 + i as u16);
+            put(&mut sonic.rom, 0x1BD8 + i * 2, 0x300 + i as u16);
+            i += 1;
+        }
+        // SYZ $1C52, SLZ $1C76/$1C96.
+        i = 0;
+        while i < 18 {
+            put(&mut sonic.rom, 0x1C52 + i * 2, 0x400 + i as u16);
+            i += 1;
+        }
+        i = 0;
+        while i < 16 {
+            put(&mut sonic.rom, 0x1C76 + i * 2, 0x500 + i as u16);
+            i += 1;
+        }
+        i = 0;
+        while i < 8 {
+            put(&mut sonic.rom, 0x1C96 + i * 2, 0x600 + i as u16);
+            i += 1;
+        }
+        sonic.real_level = true;
+        // LZ: act_frames2 -> af3 step1 row1; counter
+        // gates frame&7 in {0,3,6}, forward wrap.
+        sonic.flow.zone = zones::ZONE_LZ;
+        sonic.flow.act = 0;
+        sonic.act_frames = 2;
+        sonic.frame = 1;
+        sonic.update_palette_cycle_state();
+        assert_eq!(sonic.pal_lz_counter, 0);
+        sonic.frame = 3;
+        sonic.update_palette_cycle_state();
+        assert_eq!(sonic.pal_lz_counter, 1);
+        sonic.apply_palette_cycle();
+        assert_eq!(sonic.vdp.cram[43], 0x104);
+        assert_eq!(sonic.vdp.cram_under[46], 0x107);
+        assert_eq!(sonic.vdp.cram[59], 0x203);
+        assert_eq!(sonic.vdp.cram_under[61], 0x305);
+        // MZ: no cycle (ROM rts).
+        sonic.flow.zone = zones::ZONE_MZ;
+        sonic.vdp.cram[59] = 0x777;
+        sonic.apply_palette_cycle();
+        assert_eq!(sonic.vdp.cram[59], 0x777);
+        // SYZ: af8 step1, idx43,45,46 (44 untouched).
+        sonic.flow.zone = zones::ZONE_SYZ;
+        sonic.act_frames = 7;
+        sonic.vdp.cram[44] = 0x777;
+        sonic.apply_palette_cycle();
+        assert_eq!(sonic.vdp.cram[43], 0x403);
+        assert_eq!(sonic.vdp.cram[44], 0x777);
+        assert_eq!(sonic.vdp.cram[45], 0x404);
+        assert_eq!(sonic.vdp.cram[46], 0x405);
+        // SLZ: af6 step1.
+        sonic.flow.zone = zones::ZONE_SLZ;
+        sonic.act_frames = 5;
+        sonic.apply_palette_cycle();
+        assert_eq!(sonic.vdp.cram[55], 0x504);
+        assert_eq!(sonic.vdp.cram[58], 0x507);
+        assert_eq!(sonic.vdp.cram[59], 0x602);
+        assert_eq!(sonic.vdp.cram[61], 0x603);
+    }
+
+    #[test]
+    fn animated_art_v131() {
+        // ROM $1C024 AnimateLevelGfx (v131 decode).
+        let mut sonic = Sonic::new_synthetic();
+        sonic.rom = vec![0u8; 0x69000];
+        sonic.rom[0x67556] = 0xA0;
+        sonic.rom[0x67656] = 0xA1;
+        sonic.rom[0x67756] = 0xA2;
+        sonic.rom[0x67856] = 0xA3;
+        sonic.rom[0x6785A] = 0xA4;
+        sonic.rom[0x67E56] = 0xB0;
+        sonic.rom[0x68156] = 0xC0;
+        sonic.rom[0x68216] = 0xC1;
+        sonic.rom[0x670D6] = 0xD0;
+        sonic.rom[0x67256] = 0xD1;
+        sonic.rom[0x673D6] = 0xD2;
+        // MZ: 3 sets, third set is MZ (not SBZ), lava
+        // chunk1 shift4 at act_frames0.
+        sonic.act_frames = 0;
+        sonic.init_animated_art(zones::ZONE_MZ);
+        assert_eq!(sonic.anim_sets.len(), 3);
+        assert_eq!(sonic.vdp.vram[0x5C40], 0xA0);
+        assert_eq!(sonic.vdp.vram[0x5A40], 0xA3);
+        assert_eq!(sonic.vdp.vram[0x5A40 + 128], 0xA4);
+        assert_eq!(sonic.vdp.vram[0x5E40], 0xB0);
+        // MZ set1 counter%3: counter3 -> frame0, not 3.
+        sonic.anim_sets[0].6 = 3;
+        sonic.copy_anim_frame(0);
+        assert_eq!(sonic.vdp.vram[0x5C40], 0xA0);
+        sonic.anim_sets[0].6 = 2;
+        sonic.copy_anim_frame(0);
+        assert_eq!(sonic.vdp.vram[0x5C40], 0xA2);
+        // SBZ smoke x2: counter0 frame duplicated.
+        sonic.init_animated_art(zones::ZONE_SBZ);
+        assert_eq!(sonic.anim_sets.len(), 2);
+        assert_eq!(sonic.vdp.vram[0x8900], 0xC0);
+        assert_eq!(sonic.vdp.vram[0x8900 + 192], 0xC0);
+        assert_eq!(sonic.vdp.vram[0x8A80], 0xC0);
+        sonic.anim_sets[0].6 = 1;
+        sonic.copy_anim_frame(0);
+        assert_eq!(sonic.vdp.vram[0x8900 + 192], 0xC1);
+        // Hold on counter wrap to 0: hold $B4, timer 7;
+        // priority return leaves set1 timer untouched.
+        sonic.anim_sets[0].6 = 7;
+        sonic.anim_sets[0].7 = 0;
+        sonic.anim_sets[0].9 = 0;
+        sonic.anim_sets[1].7 = 99;
+        sonic.update_animated_art();
+        assert_eq!(sonic.anim_sets[0].7, 7);
+        assert_eq!(sonic.anim_sets[0].9, 0xB4);
+        assert_eq!(sonic.anim_sets[1].7, 99);
+        // FZ: reload7, table counter4 -> frame2.
+        sonic.init_animated_art(zones::ZONE_FZ);
+        assert_eq!(sonic.anim_sets.len(), 4);
+        assert_eq!(sonic.anim_sets[0].5, 7);
+        assert_eq!(sonic.vdp.vram[0x6D80], 0xD0);
+        sonic.anim_sets[1].6 = 4;
+        sonic.copy_anim_frame(1);
+        assert_eq!(sonic.vdp.vram[0x6D80], 0xD2);
+        sonic.anim_sets[1].6 = 1;
+        sonic.copy_anim_frame(1);
+        assert_eq!(sonic.vdp.vram[0x6D80], 0xD0);
+        // LZ/SYZ/SLZ: rts, no sets.
+        sonic.init_animated_art(zones::ZONE_LZ);
+        assert_eq!(sonic.anim_sets.len(), 0);
+    }
+
+    #[test]
+    fn fz_ram_anim_v135() {
+        // ROM $51BC: Kosinski $6175E -> RAM $9400
+        // ($1000 bytes); $1C2A2 waterfall dual copy
+        // $6B80+$7200 reload7, $1C33C RAM $9800
+        // table 00 01 02 01 -> $7000 reload$E,
+        // $1C37A RAM $9E00 -> $6800 reload$B.
+        let mut sonic = Sonic::new_synthetic();
+        sonic.rom = vec![0u8; 0x69000];
+        // Kosinski stream at $6175E: literals ABCD +
+        // inline match (decompress.rs test vector).
+        let stream: [u8; 10] = [
+            0xCF, 0x02, b'A', b'B', b'C', b'D', 0xFC, 0, 0, 0,
+        ];
+        sonic.rom[0x6175E..0x6175E + 10].copy_from_slice(&stream);
+        sonic.rom[0x66CD6] = 0xE0;
+        sonic.rom[0x66ED6] = 0xE1;
+        sonic.init_animated_art(zones::ZONE_FZ);
+        assert_eq!(&sonic.fz_ram_art, b"ABCDABCDA");
+        assert_eq!(sonic.anim_sets.len(), 4);
+        assert_eq!(sonic.anim_sets[2].1, 0x7000);
+        assert_eq!(sonic.anim_sets[2].5, 14);
+        assert_eq!(sonic.anim_sets[3].1, 0x6800);
+        assert_eq!(sonic.anim_sets[3].5, 11);
+        // Full synthetic buffer: frame markers.
+        sonic.fz_ram_art = vec![0u8; 0x1000];
+        sonic.fz_ram_art[0] = 0xF0;
+        sonic.fz_ram_art[0x200] = 0xF1;
+        sonic.fz_ram_art[0x400] = 0xF2;
+        sonic.fz_ram_art[0x600] = 0xF3;
+        sonic.fz_ram_art[0x800] = 0xF4;
+        sonic.fz_ram_art[0xA00] = 0xF5;
+        sonic.fz_ram_art[0xC00] = 0xF6;
+        sonic.fz_ram_art[0xE00] = 0xF7;
+        // Waterfall counter1 -> frame0 both copies;
+        // counter2 -> frame1.
+        sonic.anim_sets[0].6 = 1;
+        sonic.copy_anim_frame(0);
+        assert_eq!(sonic.vdp.vram[0x6B80], 0xE0);
+        assert_eq!(sonic.vdp.vram[0x7200], 0xF0);
+        sonic.anim_sets[0].6 = 2;
+        sonic.copy_anim_frame(0);
+        assert_eq!(sonic.vdp.vram[0x6B80], 0xE1);
+        assert_eq!(sonic.vdp.vram[0x7200], 0xF1);
+        // Table sets: counter1->frame0, 2->1, 3->2,
+        // 4->1 (pre-increment counter&3 table).
+        for (counter, want7000, want6800) in
+            [(1u8, 0xF2u8, 0xF5u8), (2, 0xF3, 0xF6), (3, 0xF4, 0xF7), (4, 0xF3, 0xF6)]
+        {
+            sonic.anim_sets[2].6 = counter;
+            sonic.anim_sets[3].6 = counter;
+            sonic.copy_anim_frame(2);
+            sonic.copy_anim_frame(3);
+            assert_eq!(sonic.vdp.vram[0x7000], want7000);
+            assert_eq!(sonic.vdp.vram[0x6800], want6800);
+        }
+        // Priority: waterfall expiry returns, later
+        // timers untouched ($1C2F0 bra copy).
+        for i in 0..4 {
+            sonic.anim_sets[i].7 = 0;
+        }
+        sonic.update_animated_art();
+        assert_eq!(sonic.anim_sets[0].7, 7);
+        assert_eq!(sonic.anim_sets[1].7, 0);
+        assert_eq!(sonic.anim_sets[2].7, 0);
+        assert_eq!(sonic.anim_sets[3].7, 0);
+    }
+
+    #[test]
+    fn anim_priority_v134() {
+        // ROM $1C054 GHZ: set0 expiry returns, set1/2
+        // timers untouched. $1C112 MZ: set0 falls
+        // through, set1 expiry returns, set2 untouched.
+        // $1C1EC SBZ: hold decrements, timer untouched.
+        let mut sonic = Sonic::new_synthetic();
+        sonic.rom = vec![0u8; 0x69000];
+        sonic.init_animated_art(zones::ZONE_GHZ);
+        for i in 0..3 {
+            sonic.anim_sets[i].7 = 0;
+        }
+        let (c1, c2) = (sonic.anim_sets[1].6, sonic.anim_sets[2].6);
+        sonic.update_animated_art();
+        assert_eq!(sonic.anim_sets[0].7, 5);
+        assert_eq!(sonic.anim_sets[1].7, 0);
+        assert_eq!(sonic.anim_sets[2].7, 0);
+        assert_eq!(sonic.anim_sets[1].6, c1);
+        assert_eq!(sonic.anim_sets[2].6, c2);
+        sonic.init_animated_art(zones::ZONE_MZ);
+        for i in 0..3 {
+            sonic.anim_sets[i].7 = 0;
+        }
+        sonic.update_animated_art();
+        assert_eq!(sonic.anim_sets[0].6, 1);
+        assert_eq!(sonic.anim_sets[1].6, 1);
+        assert_eq!(sonic.anim_sets[2].7, 0);
+        sonic.init_animated_art(zones::ZONE_SBZ);
+        sonic.anim_sets[0].9 = 3;
+        sonic.anim_sets[0].7 = 0;
+        sonic.anim_sets[1].9 = 0;
+        sonic.anim_sets[1].7 = 5;
+        sonic.update_animated_art();
+        assert_eq!(sonic.anim_sets[0].9, 2);
+        assert_eq!(sonic.anim_sets[0].7, 0);
+        assert_eq!(sonic.anim_sets[1].7, 4);
+    }
+
+    #[test]
+    fn giant_ring_stream_f7be_v133() {
+        // ROM $9E1C/$1C510: rings>=50 giant ring sets
+        // $F7BE=$C40; 7 chunks $1C0 ROM $6A324.. ->
+        // VRAM $8000..$8C40, top chunk first.
+        let mut sonic = Sonic::new_synthetic();
+        sonic.rom = vec![0u8; 0x6B000];
+        sonic.rom[0x6A324] = 0xA0;
+        sonic.rom[0x6A324 + 0x1C0] = 0xA1;
+        sonic.rom[0x6AF63] = 0xA2;
+        sonic.objects.spawn(objects::ID_GIANT_RING, 500, 200, 0);
+        sonic.player.rings = 49;
+        sonic.update_animated_art();
+        assert_eq!(sonic.giant_stream, 0);
+        assert_eq!(sonic.vdp.vram[0x8000], 0);
+        sonic.player.rings = 50;
+        sonic.update_animated_art();
+        assert_eq!(sonic.giant_stream, 0xA80);
+        assert_eq!(sonic.vdp.vram[0x8A80], sonic.rom[0x6ADA4]);
+        assert_eq!(sonic.vdp.vram[0x8C3F], 0xA2);
+        assert_eq!(sonic.vdp.vram[0x8000], 0);
+        let mut n = 0;
+        while sonic.giant_stream != 0 && n < 10 {
+            sonic.update_animated_art();
+            n += 1;
+        }
+        assert_eq!(n, 6);
+        assert_eq!(sonic.vdp.vram[0x8000], 0xA0);
+        assert_eq!(sonic.vdp.vram[0x81C0], 0xA1);
+    }
+
     #[test]
     fn synthetic_song_and_sfx_parse() {
         let mut smps = Smps::new();
@@ -5222,12 +6876,20 @@ impl Clone for Sonic {
             demo_timer: self.demo_timer.clone(),
             ss_demo_delay: self.ss_demo_delay.clone(),
             water_target: self.water_target.clone(),
+            water_current: self.water_current.clone(),
+            water_stage: self.water_stage.clone(),
             chant_pos: self.chant_pos.clone(),
             fade_base: self.fade_base.clone(),
             act_frames: self.act_frames.clone(),
             checkpoint: self.checkpoint.clone(),
+            checkpoint_dyn: self.checkpoint_dyn.clone(),
             teleport: self.teleport.clone(),
             palette_cycle: self.palette_cycle.clone(),
+            pal_lz_counter: self.pal_lz_counter.clone(),
+            pal_sbz_counter: self.pal_sbz_counter.clone(),
+            pal_sbz_timer: self.pal_sbz_timer.clone(),
+            pal_sbz_timers: self.pal_sbz_timers.clone(),
+            pal_sbz_steps: self.pal_sbz_steps.clone(),
             level_events: self.level_events.clone(),
             boundary_targets: self.boundary_targets.clone(),
             dyn_event_stage: self.dyn_event_stage.clone(),
@@ -5247,9 +6909,16 @@ impl Clone for Sonic {
             ss_stage: self.ss_stage.clone(),
             exit_pending: self.exit_pending.clone(),
             osc_val: self.osc_val.clone(),
+            osc_sq_val: self.osc_sq_val.clone(),
+            osc_sq_speed: self.osc_sq_speed.clone(),
+            osc_sq_dir: self.osc_sq_dir.clone(),
+            osc_circ_val: self.osc_circ_val.clone(),
+            osc_circ_speed: self.osc_circ_speed.clone(),
+            osc_circ_dir: self.osc_circ_dir.clone(),
             osc_speed: self.osc_speed.clone(),
             osc_timer: self.osc_timer.clone(),
             osc_age: self.osc_age.clone(),
+            pre_player_y: self.pre_player_y.clone(),
             exit_signpost_x: self.exit_signpost_x.clone(),
             real_level: self.real_level.clone(),
             level_music_id: self.level_music_id.clone(),
@@ -5269,6 +6938,8 @@ impl Clone for Sonic {
             animal_art_loaded: self.animal_art_loaded.clone(),
             title_card_timer: self.title_card_timer.clone(),
             anim_sets: self.anim_sets.clone(),
+            giant_stream: self.giant_stream.clone(),
+            fz_ram_art: if self.dev_fast { Vec::new() } else { self.fz_ram_art.clone() },
             dev_fast: self.dev_fast.clone(),
             dev_strip_level: self.dev_strip_level.clone(),
         }

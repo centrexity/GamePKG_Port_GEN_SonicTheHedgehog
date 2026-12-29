@@ -142,6 +142,11 @@ pub struct Smps {
     sfx_priority: u8,
     tempo: u8,
     tempo_counter: u8,
+    /// ROM $E2/$E3 speed-shoes music speedup (v137):
+    /// set on shoes monitor, cleared on timer expiry.
+    /// Magnitude provisional (tempo interval -1, min 1)
+    /// pending Z80 driver decode; direction exact.
+    speedup: bool,
     pending_silence_music: bool,
     pending_silence_sfx: bool,
     last_overridden: Vec<(u8, u8)>, // (kind, hw) overridden last frame
@@ -186,6 +191,7 @@ impl Smps {
             sfx_priority: 0,
             tempo: 1,
             tempo_counter: 0,
+            speedup: false,
             pending_silence_music: false,
             pending_silence_sfx: false,
             last_overridden: Vec::new(),
@@ -400,6 +406,15 @@ impl Smps {
         self.tempo_counter = 0;
     }
 
+    /// ROM $E2 (true) / $E3 (false) speedup command.
+    pub fn set_speedup(&mut self, on: bool) {
+        self.speedup = on;
+    }
+
+    pub fn speedup(&self) -> bool {
+        self.speedup
+    }
+
     pub fn music_playing(&self) -> bool {
         self.music_playing
     }
@@ -479,7 +494,12 @@ impl Smps {
 
         // Music ticks every `tempo` frames; SFX ticks every frame.
         self.tempo_counter = self.tempo_counter.saturating_add(1);
-        let music_tick = self.tempo_counter >= self.tempo;
+        let interval = if self.speedup {
+            self.tempo.saturating_sub(1).max(1)
+        } else {
+            self.tempo
+        };
+        let music_tick = self.tempo_counter >= interval;
         if music_tick {
             self.tempo_counter = 0;
             if self.music_playing {
@@ -1442,6 +1462,7 @@ impl Clone for Smps {
             sfx_priority: self.sfx_priority.clone(),
             tempo: self.tempo.clone(),
             tempo_counter: self.tempo_counter.clone(),
+            speedup: self.speedup.clone(),
             pending_silence_music: self.pending_silence_music.clone(),
             pending_silence_sfx: self.pending_silence_sfx.clone(),
             last_overridden: self.last_overridden.clone(),

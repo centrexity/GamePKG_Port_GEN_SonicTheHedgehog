@@ -210,15 +210,36 @@ pub struct Boss {
     pub arena_left: i32,
     pub arena_right: i32,
     pub base_y: i32,
+    // MZ $73 timers: wait-phase $3C, lava-spawn $34.
+    pub wait_timer: i16,
+    pub lava_timer: i16,
+    // MZ flame $74 (v142 ROM $1849E/$186A4): spawned
+    // once at wait start at boss x, y+24, subtype1:
+    // hover timer $29=30 with no collision, then
+    // collision $8B and fall yvel+=$18/f, delete
+    // y>744. Floor split/spread ($18782) residual.
+    // flame_timer: -2 inactive, >=0 hover, -1 fall.
+    pub flame_x: i32,
+    pub flame_y: i32,
+    pub flame_yvel: i32,
+    pub flame_timer: i16,
 }
 
 impl Boss {
     pub fn new(zone: u8, arena_left_px: i32, arena_right_px: i32, base_y_px: i32) -> Boss {
+        // MZ boss $73 (ROM $18230, v79 decode): DynScr
+        // $708A spawns at 6640,556, entry west 1px/f
+        // to x6416, fight bounds x6192..6416 y556.
+        let (sx, sy) = if zone == ZONE_MZ {
+            (6640 * 256, 556 * 256)
+        } else {
+            ((arena_right_px + 64) * 256, (base_y_px - 96) * 256)
+        };
         Boss {
             zone: zone,
             state: BOSS_ENTER,
-            x: (arena_right_px + 64) * 256,
-            y: (base_y_px - 96) * 256,
+            x: sx,
+            y: sy,
             xvel: 0,
             yvel: 0,
             hits_left: 8,
@@ -229,6 +250,12 @@ impl Boss {
             arena_left: arena_left_px * 256,
             arena_right: arena_right_px * 256,
             base_y: base_y_px * 256,
+            wait_timer: 0,
+            lava_timer: 0,
+            flame_x: 0,
+            flame_y: 0,
+            flame_yvel: 0,
+            flame_timer: -2,
         }
     }
 
@@ -241,7 +268,13 @@ impl Boss {
         if self.hits_left > 0 {
             self.hits_left = self.hits_left - 1;
         }
-        self.invuln_timer = 32;
+        // MZ $73 hit flash $3E=40 (ROM $18364);
+        // other zones keep generic 32 (unverified).
+        self.invuln_timer = if self.zone == ZONE_MZ {
+            40
+        } else {
+            32
+        };
         if self.hits_left == 0 {
             self.state = BOSS_DEFEATED;
             self.timer = 180;
@@ -250,6 +283,15 @@ impl Boss {
     }
 
     pub fn hazard_pos(&self) -> (i32, i32) {
+        if self.zone == ZONE_MZ {
+            // $74 flame: collision only while falling
+            // (hover subtype1 has $20=0, ROM $186C0);
+            // inactive/hover hazard is off-arena.
+            if self.flame_timer == -1 {
+                return (self.flame_x, self.flame_y);
+            }
+            return (-10000 * 256, -10000 * 256);
+        }
         // Ball hangs below on a chain, swinging with angle.
         // sin table approximated by triangle wave for the
         // generic machine; zone code may override rendering.
@@ -285,16 +327,61 @@ impl Boss {
         }
         match self.state {
             BOSS_ENTER => {
-                // Fly in from the right to arena center-right.
-                let target = self.arena_right - 80 * 256;
-                if self.x > target {
-                    self.x = self.x - 2 * 256;
+                if self.zone == ZONE_MZ {
+                    // ROM $18302: xvel -1px/f, yvel
+                    // sin(angle+=2)>>2 (triangle approx,
+                    // amplitude ~5px), to x6416.
+                    self.swing_angle =
+                        self.swing_angle.wrapping_add(2);
+                    let a = self.swing_angle as i32;
+                    let s = if a < 64 {
+                        a * 4
+                    } else if a < 192 {
+                        512 - a * 4
+                    } else {
+                        a * 4 - 1024
+                    };
+                    self.xvel = -256;
+                    self.yvel = s >> 2;
+                    self.x += self.xvel;
+                    self.y += self.yvel;
+                    if self.x <= 6416 * 256 {
+                        self.x = 6416 * 256;
+                        self.xvel = 0;
+                        self.yvel = 0;
+                        self.phase = 0;
+                        self.state = BOSS_FIGHT;
+                        self.timer = 0;
+                    }
                 } else {
-                    self.state = BOSS_FIGHT;
-                    self.timer = 0;
+                    // Fly in from the right to arena center-right.
+                    let target = self.arena_right - 80 * 256;
+                    if self.x > target {
+                        self.x = self.x - 2 * 256;
+                    } else {
+                        self.state = BOSS_FIGHT;
+                        self.timer = 0;
+                    }
                 }
             }
             BOSS_FIGHT => {
+                // MZ flame $74 step (ROM $1871A): hover
+                // timer-- (30..-1), then fall with
+                // yvel+=$18/f before the move; delete
+                // y>$2E8=744. Runs in move phases too
+                // (flame outlives the 80f wait).
+                if self.zone == ZONE_MZ && self.flame_timer > -2 {
+                    if self.flame_timer >= 0 {
+                        self.flame_timer -= 1;
+                    }
+                    if self.flame_timer < 0 {
+                        self.flame_yvel += 0x18;
+                        self.flame_y += self.flame_yvel;
+                        if self.flame_y > 744 * 256 {
+                            self.flame_timer = -2;
+                        }
+                    }
+                }
                 self.timer = self.timer.wrapping_add(1);
                 self.swing_angle = self.swing_angle.wrapping_add(2);
                 match self.zone {
@@ -315,23 +402,103 @@ impl Boss {
                             + (((self.timer / 8) % 16) as i32 - 8) * 128;
                     }
                     ZONE_MZ => {
-                        // Hover, periodically dip to burn.
-                        let cycle = self.timer % 360;
-                        let dip = if cycle > 240 && cycle < 320 {
-                            48 * 256
-                        } else {
-                            0
-                        };
-                        self.y = self.base_y - 112 * 256 + dip;
-                        if self.phase == 0 {
-                            self.x = self.x - 192;
-                            if self.x <= self.arena_left + 72 * 256 {
-                                self.phase = 1;
+                        // ROM $73 fight $183AA, sub $28
+                        // cycle phase0..3 = move/wait/
+                        // move/wait. Move $183CA: settle
+                        // y556 at +-64, then xvel +-512
+                        // (phase0 west, phase2 east),
+                        // yvel256 decaying 4/f, bounds
+                        // x6192/6416 clamp -> wait with
+                        // yvel -+384. Wait $1849E: return
+                        // to y556, 80f timer (flame $74
+                        // spawn at y+24, hazard_pos),
+                        // then next move. Lava $14 spawn
+                        // timer $34 counted in lava_timer
+                        // (spawn itself residual).
+                        let home = 556 * 256;
+                        if self.phase % 2 == 0 {
+                            if self.xvel == 0 {
+                                if self.y != home {
+                                    self.yvel = if self.y < home {
+                                        64
+                                    } else {
+                                        -64
+                                    };
+                                    self.y += self.yvel;
+                                    if (self.y - home).abs() < 64 {
+                                        self.y = home;
+                                    }
+                                } else {
+                                    self.xvel = if self.phase == 0 {
+                                        -512
+                                    } else {
+                                        512
+                                    };
+                                    self.yvel = 256;
+                                }
+                            } else {
+                                // Hit flash freeze (ROM
+                                // $183FE): while $3E>=24
+                                // no move / yvel decay;
+                                // lava timer still counts.
+                                if self.invuln_timer < 24 {
+                                    self.x += self.xvel;
+                                    self.y += self.yvel;
+                                    self.yvel -= 4;
+                                }
+                                self.lava_timer -= 1;
+                                if self.lava_timer < 0 {
+                                    self.lava_timer = 64
+                                        + (self.timer & 31) as i16;
+                                }
+                                let bound = if self.xvel < 0 {
+                                    self.x <= 6192 * 256
+                                } else {
+                                    self.x >= 6416 * 256
+                                };
+                                if bound {
+                                    self.x = if self.xvel < 0 {
+                                        6192 * 256
+                                    } else {
+                                        6416 * 256
+                                    };
+                                    self.xvel = 0;
+                                    self.yvel = if self.y < home {
+                                        384
+                                    } else {
+                                        -384
+                                    };
+                                    self.phase =
+                                        (self.phase + 1) % 4;
+                                    self.wait_timer = 0;
+                                }
                             }
                         } else {
-                            self.x = self.x + 192;
-                            if self.x >= self.arena_right - 72 * 256 {
-                                self.phase = 0;
+                            self.x += self.xvel;
+                            self.y += self.yvel;
+                            if (self.yvel > 0 && self.y >= home)
+                                || (self.yvel < 0 && self.y <= home)
+                            {
+                                self.y = home;
+                                if self.yvel != 0 {
+                                    self.yvel = 0;
+                                    self.wait_timer = 80;
+                                    // Flame $74 spawn (ROM
+                                    // $184C6): boss x,
+                                    // y+24, subtype1.
+                                    self.flame_x = self.x;
+                                    self.flame_y =
+                                        self.y + 24 * 256;
+                                    self.flame_yvel = 0;
+                                    self.flame_timer = 30;
+                                }
+                            }
+                            if self.yvel == 0 && self.wait_timer > 0 {
+                                self.wait_timer -= 1;
+                                if self.wait_timer == 0 {
+                                    self.phase =
+                                        (self.phase + 1) % 4;
+                                }
                             }
                         }
                     }
@@ -511,6 +678,88 @@ mod tests {
     }
 
     #[test]
+    fn boss_mz73_rom_entry_and_bounds() {
+        // ROM $18230: spawn 6640,556, entry west
+        // 1px/f to 6416, fight bounds 6192..6416.
+        let mut boss = Boss::new(ZONE_MZ, 6144, 6720, 668);
+        assert_eq!(boss.x, 6640 * 256);
+        assert_eq!(boss.y, 556 * 256);
+        assert_eq!(boss.hits_left, 8);
+        let mut frames = 0;
+        while boss.state == BOSS_ENTER && frames < 600 {
+            boss.update(6300 * 256);
+            frames = frames + 1;
+        }
+        assert_eq!(boss.state, BOSS_FIGHT);
+        assert_eq!(boss.x, 6416 * 256);
+        assert!(frames >= 220 && frames <= 230);
+        let mut min_x = boss.x;
+        let mut max_x = boss.x;
+        for _ in 0..3600 {
+            boss.update(6300 * 256);
+            if boss.x < min_x {
+                min_x = boss.x;
+            }
+            if boss.x > max_x {
+                max_x = boss.x;
+            }
+        }
+        assert_eq!(min_x, 6192 * 256);
+        assert_eq!(max_x, 6416 * 256);
+    }
+
+    #[test]
+    fn boss_mz_flame_and_hit_flash_v142() {
+        // ROM $1849E/$186A4/$18364: flame spawns at
+        // wait start (boss x, y+24), hovers 31f with
+        // no collision, falls yvel+=$18/f, deletes
+        // y>744; hit invuln 40, move frozen $3E>=24.
+        let mut boss = Boss::new(ZONE_MZ, 6144, 6720, 668);
+        assert_eq!(boss.flame_timer, -2);
+        let mut guard = 0;
+        while boss.flame_timer == -2 && guard < 3600 {
+            boss.update(6300 * 256);
+            guard = guard + 1;
+        }
+        assert!(guard < 3600);
+        assert_eq!(boss.flame_timer, 30);
+        assert_eq!(boss.flame_x, boss.x);
+        assert_eq!(boss.flame_y, 580 * 256);
+        // Hover: no hazard.
+        assert_eq!(boss.hazard_pos().0, -10000 * 256);
+        for _ in 0..31 {
+            boss.update(6300 * 256);
+        }
+        // Falling now, hazard at flame pos.
+        assert_eq!(boss.flame_timer, -1);
+        assert!(boss.flame_y > 580 * 256);
+        assert_eq!(boss.hazard_pos(), (boss.flame_x, boss.flame_y));
+        let yvel0 = boss.flame_yvel;
+        boss.update(6300 * 256);
+        assert_eq!(boss.flame_yvel, yvel0 + 0x18);
+        // Deletes past y744.
+        guard = 0;
+        while boss.flame_timer != -2 && guard < 300 {
+            boss.update(6300 * 256);
+            guard = guard + 1;
+        }
+        assert_eq!(boss.flame_timer, -2);
+        // Hit: invuln 40 and move-phase freeze.
+        guard = 0;
+        while !(boss.phase % 2 == 0 && boss.xvel != 0) && guard < 3600 {
+            boss.update(6300 * 256);
+            guard = guard + 1;
+        }
+        assert!(boss.hit());
+        assert_eq!(boss.invuln_timer, 40);
+        let x0 = boss.x;
+        for _ in 0..10 {
+            boss.update(6300 * 256);
+        }
+        assert_eq!(boss.x, x0);
+    }
+
+    #[test]
     fn boss_stays_in_arena() {
         let mut boss = Boss::new(ZONE_SYZ, 0, 640, 512);
         let mut i = 0;
@@ -570,6 +819,12 @@ impl Clone for Boss {
             arena_left: self.arena_left.clone(),
             arena_right: self.arena_right.clone(),
             base_y: self.base_y.clone(),
+            wait_timer: self.wait_timer.clone(),
+            lava_timer: self.lava_timer.clone(),
+            flame_x: self.flame_x.clone(),
+            flame_y: self.flame_y.clone(),
+            flame_yvel: self.flame_yvel.clone(),
+            flame_timer: self.flame_timer.clone(),
         }
     }
 }
