@@ -5379,3 +5379,8 @@ Verification phase-v159/verify/final-verify.log: tests243+1 both, host0, boot600
 Lane B LZ2 COMPLETE frame18717 deaths0. Lane A MZ audit: walls ROM-solid bit14 LRB, no bug proven; progress MZ1 east shaft4181, MZ2 seg2 1621, MZ3 ckpt1536. Lane C SBZ1 best4469, SBZ3 best5461; LZ3 lower entry not found.
 Screen14/20 deaths0 failing MZ1 MZ2 MZ3 LZ3 SBZ1 SBZ3. No guest change; demos/tests as v159 (243+1, 1377/1235/1570).
 **Not complete. Open MZ shaft/gate/bypass, LZ3 lower, SBZ1 wall4469, SBZ3 shaft, residuals, no signed package/catalog.**
+
+## Phase v161 (2026-12-29, v160 pushed d9abb9a)
+MZ1 COMPLETE frame12270 deaths0. MZ2 best4069,1219 upper bypass open; MZ3 best1195,1629 north gap open; LZ3 elite5877,1132 via chute wrap/button3216, frontier sealed; SBZ1 best7151,1524 upper corridor open; SBZ3 best5577,1294 air/shaft open.
+Screen15/20 deaths0 failing MZ2 MZ3 LZ3 SBZ1 SBZ3. No guest change.
+**Not complete.**
