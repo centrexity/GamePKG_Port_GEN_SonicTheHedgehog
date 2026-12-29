@@ -5362,3 +5362,9 @@ Lane C: SLZ3 east7413,1484 via circling/springs lower route, wall7424; LZ3 east5
 Record screen18/20 but clean screen17/20 (failing LZ1-clean LZ3 SLZ3).
 Verification phase-v157/verify/final-verify.log: tests241+1, host0, demos1377/1235/1570, frametimes mean1.900-1.926 zero>10 x3 worst6.815. No guest change this phase.
 **Honest completeness: not complete, clean17/20. Open air-wall/ceiling pairing + LZ1 clean, LZ3, SLZ3, residuals, no signed package/catalog.**
+
+## Phase v158 (2026-12-29, v157 pushed bb522ec)
+Lane B LZ3 COMPLETE frame8956 deaths0 boss8 flee capsule8399,146 (top corridor/water lift). Lane C SLZ3 COMPLETE frame17016 deaths0 boss0 capsule8692,631.
+Record screen20/20 deaths0; clean19/20 (LZ1 rests on guest embedded push).
+Lane A ROM Sonic_Floor sensor pairing implemented in lane copy: demos bit-identical, tests243+1, but act screen1/20 — records exploited guest deviations. Pairing is ROM-literal; integration + full replan is next phase, screen regression expected and correct trade.
+No guest change merged this phase. **Not complete: LZ1 clean + pairing/replan + residuals + no signed package/catalog.**
