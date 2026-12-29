@@ -125,8 +125,14 @@ impl<'a> crate::player::Ground for LevelGround<'a> {
     fn wall_sensor(&self, x: i32, y: i32, left: bool, _layer: u8) -> (i32, u8) {
         self.level.wall_sensor(x, y, left)
     }
+    fn air_wall_sensor(&self, x: i32, y: i32, left: bool, _layer: u8) -> (i32, u8) {
+        self.level.wall_sensor_sides(x, y, left)
+    }
     fn floor_sensor(&self, x: i32, y: i32, up: bool, _layer: u8) -> (i32, u8) {
         self.level.floor_sensor(x, y, up)
+    }
+    fn ceil_sensor(&self, x: i32, y: i32, _layer: u8) -> (i32, u8) {
+        self.level.ceil_sensor(x, y)
     }
     fn solid_at(&self, x: i32, y: i32, layer: u8) -> bool {
         self.level.solid_at(x, y, layer)

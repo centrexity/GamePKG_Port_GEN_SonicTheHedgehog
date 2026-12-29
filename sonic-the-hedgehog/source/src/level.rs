@@ -628,8 +628,13 @@ impl Level {
     /// sign follows ROM $149CE: negated when flip Y XOR
     /// `up` (the $1000 mask for the ceiling).
     fn floor_block(&self, x: i32, y: i32, up: bool) -> Option<(i32, u8)> {
+        self.floor_block_bit(x, y, up, false)
+    }
+    fn floor_block_bit(&self, x: i32, y: i32, up: bool, sides: bool) -> Option<(i32, u8)> {
         let entry = self.entry_at(x, y);
-        if !chunk_entry_solid_top(entry) {
+        if sides {
+            if !chunk_entry_solid_sides(entry) { return None; }
+        } else if !chunk_entry_solid_top(entry) {
             return None;
         }
         let block = self.blocks.get(chunk_entry_block(entry) as usize)?;
@@ -663,10 +668,19 @@ impl Level {
     }
 
     pub fn floor_sensor(&self, x: i32, y: i32, up: bool) -> (i32, u8) {
+        self.floor_sensor_bit(x, y, up, false)
+    }
+    /// ROM ceiling pair $14F08: FindFloor with d5=14
+    /// (LRB-solid bit14), unlike the floor pair $14D70
+    /// d5=13 (top-solid). `y` low nibble mirrored.
+    pub fn ceil_sensor(&self, x: i32, y: i32) -> (i32, u8) {
+        self.floor_sensor_bit(x, y, true, true)
+    }
+    fn floor_sensor_bit(&self, x: i32, y: i32, up: bool, sides: bool) -> (i32, u8) {
         let step = if up { -16 } else { 16 };
         let ly = y & 15;
         let adjacent = |ay: i32, fallback_ang: u8| -> (i32, u8) {
-            match self.floor_block(x, ay, up) {
+            match self.floor_block_bit(x, ay, up, sides) {
                 Some((h, ang)) if h == -16 => {
                     // Full adjacent block: surface is at
                     // the shared edge. Capture GHZ demo
@@ -691,7 +705,7 @@ impl Level {
                 None => (15 - ly, fallback_ang),
             }
         };
-        match self.floor_block(x, y, up) {
+        match self.floor_block_bit(x, y, up, sides) {
             Some((h, ang)) if h != 0 => {
                 if h > 0 {
                     if h == 16 {
@@ -801,9 +815,11 @@ impl Level {
     /// has no top-solid collision shape. Width sign/row
     /// follow ROM $14B0C: row mirrored by flip Y, width
     /// negated when flip X XOR `left` (the $800 mask).
-    fn wall_block(&self, x: i32, y: i32, left: bool) -> Option<(i32, u8)> {
+    fn wall_block_bit(&self, x: i32, y: i32, left: bool, sides: bool) -> Option<(i32, u8)> {
         let entry = self.entry_at(x, y);
-        if !chunk_entry_solid_top(entry) {
+        if sides {
+            if !chunk_entry_solid_sides(entry) { return None; }
+        } else if !chunk_entry_solid_top(entry) {
             return None;
         }
         let block = self.blocks.get(chunk_entry_block(entry) as usize)?;
@@ -830,12 +846,16 @@ impl Level {
     /// coordinate (low nibble mirrored for the left
     /// wall). Distance 0 = on the surface, negative =
     /// embedded. Angle 0 = sentinel (quadrant centre).
-    pub fn wall_sensor(&self, x: i32, y: i32, left: bool) -> (i32, u8) {
+    pub fn wall_sensor(&self, x: i32, y: i32, left: bool) -> (i32, u8) { self.wall_sensor_bit(x,y,left,false) }
+    /// ROM air wall wrappers $15042/$14EB4: FindWall with
+    /// d5=14 (LRB-solid bit14), sensor x-+10 (left mirrored).
+    pub fn wall_sensor_sides(&self, x: i32, y: i32, left: bool) -> (i32, u8) { self.wall_sensor_bit(x,y,left,true) }
+    fn wall_sensor_bit(&self, x: i32, y: i32, left: bool, sides: bool) -> (i32, u8) {
         let step = if left { -16 } else { 16 };
         let lx = x & 15;
         // Adjacent-block examination (FindWall2 $14BB4).
         let adjacent = |ax: i32, fallback_ang: u8| -> (i32, u8) {
-            match self.wall_block(ax, y, left) {
+            match self.wall_block_bit(ax, y, left, sides) {
                 Some((wdt, ang)) if wdt != 0 => {
                     if wdt > 0 {
                         (15 - (lx + wdt), ang)
@@ -849,7 +869,7 @@ impl Level {
                 None => (15 - lx, fallback_ang),
             }
         };
-        match self.wall_block(x, y, left) {
+        match self.wall_block_bit(x, y, left, sides) {
             Some((wdt, ang)) if wdt != 0 => {
                 if wdt > 0 {
                     if wdt == 16 {
@@ -1857,4 +1877,50 @@ impl Clone for PaletteCycle {
             last_step: self.last_step.clone(),
         }
     }
+}
+
+#[cfg(test)]
+mod audit_v157 {
+    #[test]
+    fn air_wall_sides_f4828_v157() {
+        let rom = std::fs::read("/home/hatch/workspace/sonic-verification/rom/sonic1.md").unwrap();
+        let loaded = crate::romdata::load_level(&rom, 3, 0).unwrap();
+        let l = &loaded.level;
+        for y in [500, 505, 510, 511, 513, 515, 520, 528] {
+            println!("y={} wall_dist_left(4302)={} wall_dist_right(4324)={} wall_sensor_left(4303^15)={:?} wall_sensor_right(4323)={:?}",
+                y, l.wall_dist_left(4302, y, 0), l.wall_dist_right(4324, y, 0),
+                l.wall_sensor_sides(4303 ^ 15, y, true), l.wall_sensor_sides(4323, y, false));
+        }
+        assert_eq!(l.wall_sensor_sides(4303 ^ 15, 510, true).0, -1);
+        assert_eq!(l.wall_sensor_sides(4323, 510, false).0, -20);
+        assert_eq!(l.wall_dist_left(4302, 510, 0), -32);
+        for x in (4288..=4360).step_by(8) {
+            println!("x={} solid_at(510)={} entry={:04x}", x, l.solid_at(x, 510, 0), l.entry_at(x, 510));
+        }
+    }
+
+    #[test]
+    fn air_pairing_v158() {
+        // ROM Sonic_Floor pairing at the LZ1 f4828
+        // position (4313,510): left wall -1, right
+        // wall -20 (net -19, no +32 ejection), ceiling
+        // pair $14F08 and floor pair $14D70 both clear.
+        let rom = std::fs::read("/home/hatch/workspace/sonic-verification/rom/sonic1.md").unwrap();
+        let loaded = crate::romdata::load_level(&rom, 3, 0).unwrap();
+        let l = &loaded.level;
+        assert_eq!(l.ceil_sensor(4313 + 9, (510 - 19) ^ 15).0, 27);
+        assert_eq!(l.ceil_sensor(4313 - 9, (510 - 19) ^ 15).0, 27);
+        assert_eq!(l.floor_sensor(4313 + 9, 510 + 19, false).0, 30);
+        assert_eq!(l.floor_sensor(4313 - 9, 510 + 19, false).0, 30);
+        // GHZ3 screen-record divergence f514 (503,796):
+        // floor pair min -32 (right), max +16 (left);
+        // ROM guard $1360E lands (max >= -((vy>>8)+8))
+        // and snaps by the min, where the guest cand
+        // gate ignored the deep sensor and kept falling.
+        let loaded = crate::romdata::load_level(&rom, 0, 2).unwrap();
+        let l = &loaded.level;
+        assert_eq!(l.floor_sensor(503 + 9, 796 + 19, false).0, -32);
+        assert_eq!(l.floor_sensor(503 - 9, 796 + 19, false).0, 16);
+    }
+
 }

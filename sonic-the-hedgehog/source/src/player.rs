@@ -235,6 +235,16 @@ pub trait Ground {
             self.floor_dist(x, y, layer)
         }
     }
+    /// Air wall sensor (ROM $15042/$14EB4, d5=14).
+    fn air_wall_sensor(&self, x: i32, y: i32, left: bool, layer: u8) -> (i32, u8) {
+        self.wall_sensor(x, y, left, layer)
+    }
+    /// Air ceiling-pair sensor (ROM $14F08, FindFloor
+    /// d5=14): `y` is the ROM sensor coordinate (low
+    /// nibble mirrored). Default falls back to ceil_dist.
+    fn ceil_sensor(&self, x: i32, y: i32, layer: u8) -> (i32, u8) {
+        self.ceil_dist(x, y ^ 15, layer)
+    }
     fn wall_sensor(&self, x: i32, y: i32, left: bool, layer: u8) -> (i32, u8) {
         if left {
             let d = self.wall_dist_left(x ^ 15, y, layer);
@@ -1172,17 +1182,13 @@ impl Player {
             };
         }
 
-        let w = self.width as i32;
-        let push = PUSH_RADIUS;
         // Wall sensors. ROM $135A4 CalcAngle(vx, vy)
         // quadrant (angle-$20)&$C0 selects the sensor
         // order: $C0 (vx>0 dominant, $1373E) and $40
         // (vx<0 dominant, $13680) test the wall in the
         // vx direction first and on hit set vx=0,
-        // gsp=yvel ($13750/$13692) and return. Guest
-        // keeps its floor/ceiling test after the wall
-        // hit (demo-identical; ROM return broke the
-        // SYZ2 act record). Floor quadrant $00 (vy>0
+        // gsp=yvel ($13750/$13692) and return. Floor
+        // quadrant $00 (vy>0
         // dominant, $135DE) and ceiling $80 (vy<0
         // dominant, $136E2) zero vx on a wall hit but
         // write no gsp. MAME tap MZ pf1551 roll-jump
@@ -1203,107 +1209,168 @@ impl Player {
             } else {
                 vy_abs * 256 < 250 * vx_abs
             };
-        if self.xvel > 0 {
-            let d = ground.wall_dist_right(self.x_px() + push, self.y_px(), self.layer);
-            if d < 0 {
-                self.x += d << 8;
-                self.xvel = 0;
-                if wall_quad {
-                    self.gsp = self.yvel;
-                }
-            }
-        } else if self.xvel < 0 {
-            let d = ground.wall_dist_left(self.x_px() - push, self.y_px(), self.layer);
-            if d < 0 {
-                self.x -= d << 8;
-                self.xvel = 0;
-                if wall_quad {
-                    self.gsp = self.yvel;
-                }
-            }
-        }
-        // Ceiling sensors while rising.
-        if self.yvel < 0 {
-            let head = self.y_px() - self.height as i32;
-            // Ceiling sensors at x+-w: capture SYZ
-            // pf826 x1045 head177, left sensor1036
-            // ceil dist-1 angle$50 lands y197.652
-            // gsp-2408; x-w+1=1037 dist+1 angle$56
-            // stayed air and landed pf827 instead.
-            let (dl, al) = ground.ceil_dist(self.x_px() - w, head, self.layer);
-            let (dr, ar) = ground.ceil_dist(self.x_px() + w, head, self.layer);
-            let (d, ang) = if dl < dr { (dl, al) } else { (dr, ar) };
-            // Rising into a steep slope underside (wall
-            // quadrant angle) lands on it instead of a
-            // ceiling bonk: capture SYZ pf827 vy-2408
-            // becomes ground angle $50 gsp-2408 and runs
-            // up the curve; port zeroed vy and fell back.
-            if d <= 0 && d >= -GROUND_STICK
-                && ((ang >= 0x20 && ang <= 0x5F) || (ang >= 0xA0 && ang <= 0xDF))
-            {
-                self.y -= d << 8;
-                self.angle = ang;
-                self.gsp = if ang < 0x80 { self.yvel } else { -self.yvel };
-                self.gsp = clamp(self.gsp, -MAX_GSP, MAX_GSP);
-                self.airborne = false;
-                self.jumping = false;
-                self.roll_jump = false;
-                self.just_landed = true;
+        // ROM Sonic_Floor $135A4 quadrant dispatch,
+        // complete sensor pairing (v158): wall quads
+        // $40/$C0 ($13680/$1373E) test only the vx-side
+        // wall, return on hit with gsp=yvel, else the
+        // ceiling pair $14F08, else (vy>=0) the floor
+        // pair $14D70 with flat landing conversion.
+        // Ceiling quad $80 ($136E2) and floor quad $00
+        // ($135DE) test left wall then right wall
+        // ($15042/$14EB4, FindWall d5=14, sensors x-+10),
+        // then the ceiling/floor pair respectively:
+        // sensors x-+width, y-+height, FindFloor d5=14
+        // (ceiling) / d5=13 (floor), min distance with
+        // tie to the left sensor, odd angle -> quadrant
+        // centre ($14DD0). The old single-sided wall
+        // occupancy scan (cap 32) ejected +32 east at
+        // LZ1 f4828 where ROM left -1 / right -20 net -19
+        // (v157 audit); pairing the wall test with the
+        // ROM ceiling/floor push-out is what stops the
+        // repeated -16 wall pushes inside ceiling mass
+        // the unpaired candidate produced.
+        if wall_quad {
+            if self.air_wall_hit(ground, self.xvel < 0) {
+                self.gsp = self.yvel;
                 return;
             }
-            // Genuine ceiling hit penetrates at most jump
-            // speed (~7px). Deeper means the head sensor is
-            // side-embedded in a cliff face while jumping
-            // beside it (capture GHZ demo pf790: Sonic
-            // climbs the face, vx zeroed by wall sensor,
-            // gsp retained); pushing down there drops him
-            // through the floor. Dist0 is contact, not
-            // penetration (ROM ceiling path tst/bpl):
-            // capture SYZ pf1974 head816 left sensor
-            // dist0 angle00 vy-72 keeps rising to vy-16
-            // pf1975; guest bonk zeroed vy pf1974 and
-            // the arc diverged dx+4.3 by pf1994.
-            if d < 0 && d >= -8 {
+            // $1369A/$13758: ceiling pair; a hit pushes
+            // down out of the mass at any depth and
+            // zeroes vy only while rising.
+            let (d, _ang, _other) = self.ceil_pair(ground);
+            if d < 0 {
                 self.y -= d << 8;
-                self.yvel = 0;
+                if self.yvel < 0 {
+                    self.yvel = 0;
+                }
+                return;
+            }
+            if self.yvel < 0 {
+                return;
+            }
+            // $136BA/$13778: floor pair, flat conversion
+            // (vy=0, gsp=xvel) whatever the angle.
+            let (d, ang, _other) = self.floor_pair(ground);
+            if d < 0 || (d == 0 && self.jumping) {
+                self.land_flat(d, ang);
             }
             return;
         }
-        // Floor landing. A sensor embedded deeper than
-        // stick range is side-embedded in a wall face,
-        // not landing on its top (SYZ demo pf637: right
-        // sensor dist-22 inside the wall block while
-        // falling beside it, capture keeps falling;
-        // port landed and snapped up the wall).
-        let feet = self.y_px() + self.height as i32;
-        let (dl, al) = ground.floor_dist(self.x_px() - w, feet, self.layer);
-        let (dr, ar) = ground.floor_dist(self.x_px() + w, feet, self.layer);
-        // Non-jumping landing requires penetration
-        // (dist < -1): capture MZ pf856 hurt feet444
-        // left sensor dist0 angle8, Sonic stays air
-        // (vy1184) and lands pf858 at x1631.547;
-        // MZ pf1062 slope-slip fall feet519 left
-        // sensor dist0 angle32, stays air vy502;
-        // pf1063 dist-1 still air, lands pf1064
-        // dist-1 at x2180.512 gsp568. Jumping
-        // landing at dist0 lands (MZ pf982 left
-        // sensor1909 dist0 angle8).
-        let cand = |d: i32| {
-            (d < 0 || (d == 0 && self.jumping))
-                && d >= -GROUND_STICK
-        };
-        let chosen = match (cand(dl), cand(dr)) {
-            (true, true) => Some(if dl <= dr { (dl, al) } else { (dr, ar) }),
-            (true, false) => Some((dl, al)),
-            (false, true) => Some((dr, ar)),
-            (false, false) => None,
-        };
-        if let Some((dist, ang)) = chosen {
-            self.land(dist, ang);
+        if self.yvel < 0 {
+            // Ceiling quadrant $136E2: left wall, right
+            // wall, then ceiling pair.
+            self.air_wall_hit(ground, true);
+            self.air_wall_hit(ground, false);
+            let (d, ang, _other) = self.ceil_pair(ground);
+            if d < 0 {
+                // Steep underside ((ang+$20)&$40, $13712)
+                // lands on it: angle=ang, gsp=yvel negated
+                // when ang<0. Capture SYZ pf827 vy-2408
+                // becomes ground angle $50 gsp-2408.
+                if (ang.wrapping_add(0x20) & 0x40) != 0 {
+                    self.y -= d << 8;
+                    self.angle = ang;
+                    self.gsp = if ang < 0x80 { self.yvel } else { -self.yvel };
+                    self.gsp = clamp(self.gsp, -MAX_GSP, MAX_GSP);
+                    self.airborne = false;
+                    self.jumping = false;
+                    self.roll_jump = false;
+                    self.just_landed = true;
+                    if self.height == HEIGHT_ROLL {
+                        self.height = HEIGHT_STAND;
+                        self.width = WIDTH;
+                        self.y -= 5 << 8;
+                    }
+                    if self.hurt_state {
+                        self.hurt_state = false;
+                        self.hurt_timer = HURT_INVULN_FRAMES;
+                        self.gsp = 0;
+                        self.xvel = 0;
+                    }
+                } else {
+                    // Ceiling bonk at any depth ($1371E):
+                    // push down out, vy=0. Dist0 is contact,
+                    // not penetration (tst/bpl; capture SYZ
+                    // pf1974 dist0 vy-72 keeps rising).
+                    self.y -= d << 8;
+                    self.yvel = 0;
+                }
+            }
+            return;
+        }
+        // Floor quadrant $135DE: left wall, right wall,
+        // then floor pair. Landing guard $1360E: land
+        // unless both sensors are deeper than
+        // -((yvel>>8)+8) (high byte of vy, addq #8,
+        // neg); the snap uses the min sensor.
+        self.air_wall_hit(ground, true);
+        self.air_wall_hit(ground, false);
+        let (d, ang, other) = self.floor_pair(ground);
+        let threshold = -((self.yvel >> 8) + 8);
+        if (d < 0 && other >= threshold) || (d == 0 && self.jumping) {
+            self.land(d, ang);
         }
     }
 
+    /// One ROM air wall test ($15042 left / $14EB4
+    /// right): sensor x-+10 at centre height, FindWall
+    /// d5=14. On embed push out and zero xvel.
+    fn air_wall_hit<G: Ground>(&mut self, ground: &G, left: bool) -> bool {
+        let (d, _) = if left {
+            ground.air_wall_sensor((self.x_px() - 10) ^ 15, self.y_px(), true, self.layer)
+        } else {
+            ground.air_wall_sensor(self.x_px() + 10, self.y_px(), false, self.layer)
+        };
+        if d < 0 {
+            if left {
+                self.x -= d << 8;
+            } else {
+                self.x += d << 8;
+            }
+            self.xvel = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// ROM floor pair $14D70: FindFloor d5=13 sensors
+    /// (x+width, y+height) then (x-width, y+height);
+    /// returns (min dist, its angle, max dist), tie to
+    /// the left sensor, odd angle -> $00.
+    fn floor_pair<G: Ground>(&self, ground: &G) -> (i32, u8, i32) {
+        let w = self.width as i32;
+        let feet = self.y_px() + self.height as i32;
+        let (dr, ar) = ground.floor_sensor(self.x_px() + w, feet, false, self.layer);
+        let (dl, al) = ground.floor_sensor(self.x_px() - w, feet, false, self.layer);
+        let (d, ang, other) = if dl <= dr { (dl, al, dr) } else { (dr, ar, dl) };
+        (d, if ang & 1 != 0 { 0 } else { ang }, other)
+    }
+
+    /// ROM ceiling pair $14F08: FindFloor d5=14 sensors
+    /// (x+width, (y-height)^15) then (x-width, ...);
+    /// returns (min dist, its angle, max dist), tie to
+    /// the left sensor, odd angle -> $80.
+    fn ceil_pair<G: Ground>(&self, ground: &G) -> (i32, u8, i32) {
+        let w = self.width as i32;
+        let sy = (self.y_px() - self.height as i32) ^ 15;
+        let (dr, ar) = ground.ceil_sensor(self.x_px() + w, sy, self.layer);
+        let (dl, al) = ground.ceil_sensor(self.x_px() - w, sy, self.layer);
+        let (d, ang, other) = if dl <= dr { (dl, al, dr) } else { (dr, ar, dl) };
+        (d, if ang & 1 != 0 { 0x80 } else { ang }, other)
+    }
+
     fn land(&mut self, dist: i32, ang: u8) {
+        self.land_inner(dist, ang, false);
+    }
+
+    /// Wall-quadrant floor landing ($136D4/$13792):
+    /// vy=0, gsp=xvel whatever the surface angle.
+    fn land_flat(&mut self, dist: i32, ang: u8) {
+        self.land_inner(dist, ang, true);
+    }
+
+    fn land_inner(&mut self, dist: i32, ang: u8, flat: bool) {
         // Steep-slope dist-1 landing does not snap y:
         // capture MZ pf1063 land x2178.945 y502.371
         // gsp558, ground step to x2180.512 y503.938
@@ -1327,7 +1394,10 @@ impl Player {
         // guest flat bucket gave gsp384 vy0 and
         // lost the slope run (dg-792). GHZ $F0
         // landing gsp=xvel=1536 is the flat case.
-        if (ang.wrapping_add(0x20) & 0x40) != 0 {
+        if flat {
+            self.yvel = 0;
+            self.gsp = self.xvel;
+        } else if (ang.wrapping_add(0x20) & 0x40) != 0 {
             self.xvel = 0;
             if self.yvel > 0xFC0 {
                 self.yvel = 0xFC0;

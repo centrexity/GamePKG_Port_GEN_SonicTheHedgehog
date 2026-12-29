@@ -5368,3 +5368,9 @@ Lane B LZ3 COMPLETE frame8956 deaths0 boss8 flee capsule8399,146 (top corridor/w
 Record screen20/20 deaths0; clean19/20 (LZ1 rests on guest embedded push).
 Lane A ROM Sonic_Floor sensor pairing implemented in lane copy: demos bit-identical, tests243+1, but act screen1/20 — records exploited guest deviations. Pairing is ROM-literal; integration + full replan is next phase, screen regression expected and correct trade.
 No guest change merged this phase. **Not complete: LZ1 clean + pairing/replan + residuals + no signed package/catalog.**
+
+## Phase v159 (2026-12-29, v158 pushed 159c5ec)
+ROM Sonic_Floor sensor pairing merged (level/player/sonic). Screen20/20 record ->1/20 -> replans restored GHZ1/2/3 SYZ1/2/3+giant LZ1(clean, no pushes) SLZ1/2/3 SBZ2 FZ deaths0.
+Screen13/20 deaths0 failing MZ1 MZ2 MZ3 LZ2 LZ3 SBZ1 SBZ3. MZ walls systemic under pairing (3957/4069/1653/2037), LZ3 top pillar sealed (v158 route used embedded push), LZ2 chamber exit, SBZ1/3 entries open.
+Verification phase-v159/verify/final-verify.log: tests243+1 both, host0, boot600 740e966b/ec379659, demos1377/1235/1570 bit-identical, frametimes mean1.871-1.913 runs1/3 zero>10 run2 host spikes worst27.164.
+**Honest completeness: not complete, screen13/20 under ROM-true physics. Open MZ/LZ2/LZ3/SBZ1/SBZ3 replans or pairing solidity audit, residuals, no signed package/catalog.**
