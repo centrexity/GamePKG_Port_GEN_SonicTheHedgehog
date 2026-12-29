@@ -637,8 +637,18 @@ fn init_defaults(obj: &mut Object) {
             obj.frame = 1;
         }
         ID_SPRING => {
+            // ROM $DB08 (v144 decode): vertical width
+            // $19=$10 height $18=4, horizontal width 8;
+            // SolidObject d2 is 8 vertical/down
+            // ($DB82/$DC86), 14 horizontal ($DBEE);
+            // standing top = obj_y-d2-1 horizontal
+            // (capture SYZ pf422 feet 947.969 on spring
+            // 536,962), obj_y-8 vertical. Guest width
+            // 12 is the
+            // react extent proven by capture triggers;
+            // height carries the solid top offset.
             obj.width = 12;
-            obj.height = 8;
+            obj.height = if obj.subtype & 0x10 != 0 { 15 } else { 8 };
         }
         ID_SPIKES => {
             obj.width = 16;
@@ -2121,6 +2131,12 @@ pub fn standing_span(obj: &Object) -> i32 {
         // pf1144 dx44.2 on $21 platform2464 likewise.
         ID_MZ_PLATFORM => obj.width as i32 + 10,
         ID_LAVA_WALL => 42,
+        // $41 spring SolidObject d1 (ROM $DB7E/$DBEA/
+        // $DC82, v144): horizontal d1=$13, vertical/
+        // down d1=$1B, both exclusive.
+        ID_SPRING => {
+            if obj.subtype & 0x10 != 0 { 18 } else { 26 }
+        }
         _ => obj.width as i32,
     }
 }
@@ -2867,6 +2883,24 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                 obj.extra[0] -= 1;
             }
             obj.frame = if obj.extra[0] > 8 { 1 } else { 0 };
+            // ROM: every spring routine calls SolidObject
+            // first ($F9D6); the horizontal spring triggers
+            // only on the side-hit flag ($22 bit5), so its
+            // top is standable (capture SYZ demo pf422-428
+            // st08 on spring 536,962, feet 948 = top
+            // 962-14, walks east and falls pf429). Guest
+            // had no spring standing: port fell at pf424
+            // when the $56 block span ended. Vertical/down
+            // springs stand during bounce cooldown instead
+            // of falling through.
+            if !ctx.player_dead
+                && standing_on(obj, ctx)
+                && obj.subtype & 0x10 != 0
+            {
+                obj.standing = true;
+                emit_stand(obj, ctx, events);
+                return;
+            }
             // Vertical spring also triggers when Sonic's
             // feet reach the spring top, outside the
             // react box: capture GHZ pf1288 Sonic
@@ -7650,6 +7684,36 @@ mod tests {
         }
         assert_eq!(SPRING_YELLOW, 0xA00);
         assert_eq!(SPRING_RED, 0x1000);
+    }
+
+    #[test]
+    fn horizontal_spring_top_is_standable() {
+        // Capture SYZ demo pf422-428: Sonic stands
+        // (st08) on horizontal spring (536,962) with
+        // feet 947.969, walks east, falls pf429. ROM
+        // $DBEA SolidObject d1=$13 d2=$E.
+        for (px, expect_stand) in [(550, true), (560, false)].iter() {
+            let mut mgr = ObjectManager::new();
+            mgr.spawn(ID_SPRING, 536, 962, 0x10);
+            let mut events: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr, &ctx_at(*px, 928), &mut events);
+            let mut stand_top = None;
+            for e in events.iter() {
+                match e {
+                    ObjEvent::PlatformStand { top_y, .. } => {
+                        stand_top = Some(*top_y)
+                    }
+                    ObjEvent::SpringBounce { .. } => {
+                        panic!("standing on top must not trigger")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(stand_top.is_some(), *expect_stand);
+            if *expect_stand {
+                assert_eq!(stand_top, Some(947 << 8));
+            }
+        }
     }
 
     #[test]

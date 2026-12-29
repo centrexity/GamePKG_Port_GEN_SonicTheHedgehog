@@ -2762,12 +2762,21 @@ impl Sonic {
                 self.player.on_object = false;
                 let feet =
                     self.player.y_px() + self.player.height as i32;
+                // Spring exception (ROM $DBEA SolidObject
+                // standing-flag clear runs after Sonic's
+                // move): capture SYZ pf428 x557 st08,
+                // pf429 x561 st02 vy0 gsp1071 (one more
+                // ground-friction step), gravity pf430.
+                // Setting airborne pf428 gave vy56/gsp1083
+                // at pf429 and dg+12 thereafter.
                 let mut mz_leave = false;
                 let mut idx = 0;
                 while idx < 128 {
                     if let Some(o) = self.objects.get(idx) {
                         if o.alive
-                            && o.id == objects::ID_MZ_PLATFORM
+                            && (o.id == objects::ID_MZ_PLATFORM
+                                || (o.id == objects::ID_SPRING
+                                    && o.subtype & 0x10 != 0))
                             && (o.x_px() - self.player.x_px()).abs()
                                 <= objects::standing_span(o) + 16
                             && (feet
