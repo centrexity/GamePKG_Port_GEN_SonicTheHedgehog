@@ -2622,6 +2622,40 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
         }
         idx += 1;
     }
+    // ROM $23 $99A4: hanging missile (rout0/2)
+    // checks parent pointer $3C each tick; parent
+    // turned explosion $27 -> rout6 delete ($D640).
+    // Guest destroy frees the parent slot instead
+    // of in-place $27, so a hanging missile whose
+    // parent slot (extra[1]-1) no longer holds a
+    // live Buzz Bomber deletes before flight.
+    // Capture SYZ pf481: Buzz destroyed, missile
+    // (608,900) vanishes mid-hang, never flies.
+    {
+        let mut i = 0;
+        while i < MAX_OBJECTS {
+            let parent_gone = match mgr.get(i) {
+                Some(o) => {
+                    o.alive
+                        && o.id == ID_MISSILE
+                        && o.extra[0] > 0
+                        && o.extra[1] > 0
+                        && match mgr.get((o.extra[1] - 1) as usize) {
+                            Some(par) => {
+                                !(par.alive
+                                    && par.id == ID_BUZZ_BOMBER)
+                            }
+                            None => true,
+                        }
+                }
+                None => false,
+            };
+            if parent_gone {
+                mgr.slots[i] = None;
+            }
+            i += 1;
+        }
+    }
     let mut s = 0;
     while s < spawns.len() {
         let req = &spawns[s];
@@ -3198,18 +3232,18 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
             }
         }
         _ => {
-            update_rest(obj, ctx, events, spawns);
+            update_rest(obj, ctx, events, spawns, slot);
         }
     }
 }
 
-fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>) {
+fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>, slot: usize) {
     if is_boss(obj.id) {
         update_boss(obj, ctx, events, spawns);
         return;
     }
     if is_enemy(obj.id) {
-        update_enemy(obj, ctx, events, spawns);
+        update_enemy(obj, ctx, events, spawns, slot);
         return;
     }
     match obj.id {
@@ -6161,8 +6195,16 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 return;
             }
             if obj.id == ID_MISSILE && obj.extra[0] > 0 {
-                // Buzz Bomber missile hangs ~30f before
-                // launching (capture demo-dense).
+                // ROM $23 $9932: rout0 timer $32=14
+                // ($98B4 spawn, $994A subq/bpl), then
+                // rout2 anim0 only ($9994): script
+                // $9A2E dur7 frames0,1,$FC advance
+                // routine = 16f, then rout4 fly
+                // ($99B2, col $87). extra[0] counts
+                // both phases (30); no collision
+                // (col $00) until flight. Capture
+                // SYZ pf1078 spawn, pf1092 rout2,
+                // pf1108 rout4, pf1109 first move.
                 obj.extra[0] -= 1;
                 obj.frame = 0;
                 return;
@@ -6442,7 +6484,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
     }
 }
 
-fn update_enemy(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>) {
+fn update_enemy(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>, slot: usize) {
     // extra[0]=action timer, extra[1]=state, extra[2..3]=origin,
     // extra[4]=patrol half-range.
     match obj.id {
@@ -6549,7 +6591,7 @@ fn update_enemy(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spaw
             // |Sonic_x-x|<96 and on-screen (both
             // directions, Sonic-relative); 30f stop,
             // missile (x+dir*24,y+28) vel (dir*$200,$200)
-            // hang 14f, 60f stop, refly same direction
+            // hang 14+16f, 60f stop, refly same direction
             // ignoring proximity; 128f expiry toggles
             // direction, 60f stop. extra[0]=timer,
             // extra[1]=state, extra[6]=dir, extra[7]=flag.
@@ -6558,6 +6600,17 @@ fn update_enemy(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spaw
                 obj.extra[1] = 0;
                 obj.extra[0] = 127;
                 obj.extra[7] = 0;
+                // ROM rout0 spawn frame + rout2 init
+                // frame ($97F2/$9838) before first move:
+                // capture SYZ Buzz2224 spawn pf999,
+                // init pf1000, move pf1001. Guest
+                // stream+update same tick moved pf1000,
+                // phase 1 tick early all lifecycle.
+                obj.extra[5] = 1;
+                return;
+            }
+            if obj.extra[5] > 0 {
+                obj.extra[5] = 0;
                 return;
             }
             let dir = obj.extra[6] as i32;
@@ -6574,8 +6627,18 @@ fn update_enemy(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spaw
                     obj.xvel = dir * 0x400;
                     move_obj(obj);
                     obj.extra[0] -= 1;
+                    // Proximity reads Sonic x before
+                    // this tick's player move (capture
+                    // SYZ Buzz704 pf388 buzz508 Sonic413
+                    // dx95 no stop; pf389 buzz504 stop
+                    // with prev Sonic413 dx91).
+                    let sonic_x = if ctx.trail_len >= 2 {
+                        ctx.trail[ctx.trail_len - 2].0
+                    } else {
+                        ctx.player_x
+                    };
                     if obj.extra[7] == 0
-                        && (ctx.player_x - obj.x_px()).abs() < 96
+                        && (sonic_x - obj.x_px()).abs() < 96
                         && on_screen
                     {
                         obj.extra[7] = 2;
@@ -6604,7 +6667,8 @@ fn update_enemy(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spaw
                             dir * 0x200,
                             0x200,
                         );
-                        req.extra0 = 14;
+                        req.extra0 = 30; // 14 rout0 + 16 anim0
+                        req.extra1 = (slot + 1) as i16; // parent
                         spawns.push(req);
                         obj.extra[7] = 1;
                         obj.extra[1] = 2;

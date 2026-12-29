@@ -143,6 +143,11 @@ pub struct Placement {
     pub flip_y: bool,
     pub slot: i32,
     pub done: bool,
+    /// Object-x window delete ($F6AC) while the
+    /// placement column is still in window: do not
+    /// reload until the placement leaves the window
+    /// (ObjPosLoad loads on column entry only).
+    pub suppress: bool,
 }
 
 pub struct Sonic {
@@ -994,6 +999,7 @@ impl Sonic {
                                 flip_y: pl.flip_y,
                                 slot: -1,
                                 done: false,
+                                suppress: false,
                             });
                             k += 1;
                         }
@@ -1185,6 +1191,7 @@ impl Sonic {
             flip_y: false,
             slot: -1,
             done: false,
+            suppress: false,
         });
     }
 
@@ -1286,10 +1293,10 @@ impl Sonic {
         let cam_x = self.camera.x;
         let mut i: usize = 0;
         while i < self.placements.len() {
-            let (id, x, y, subtype, remember, slot, done, flip_x, flip_y) = {
+            let (id, x, y, subtype, remember, slot, done, flip_x, flip_y, suppress) = {
                 let p = &self.placements[i];
                 (
-                    p.id, p.x, p.y, p.subtype, p.remember, p.slot, p.done, p.flip_x, p.flip_y,
+                    p.id, p.x, p.y, p.subtype, p.remember, p.slot, p.done, p.flip_x, p.flip_y, p.suppress,
                 )
             };
             // Capture: Motobug x832 spawns at cam_x ~256
@@ -1312,6 +1319,9 @@ impl Sonic {
             let cam_col = cam_x.div_euclid(128);
             let in_window = x >= (cam_col - 1) * 128
                 && x < (cam_col + 5) * 128;
+            if !in_window && suppress {
+                self.placements[i].suppress = false;
+            }
             if slot >= 0 {
                 // Slot identity: a far-deleted placement
                 // object can have its slot reused by a
@@ -1350,14 +1360,40 @@ impl Sonic {
                         self.placements[i].done = true;
                         self.respawn.remember(i as i16);
                     }
-                } else if !in_window {
+                } else if (scoped && !in_window)
+                    || (!scoped
+                        && match self.objects.get(slot as usize) {
+                            // ROM $F6AC: delete by object
+                            // x column vs (cam-128) column,
+                            // diff > $280 unsigned; not by
+                            // placement column. Movers far
+                            // from placement (SYZ Buzz
+                            // placement1568 at x2028,
+                            // cam1793) stay alive; Buzz
+                            // placement1504 flying right
+                            // deletes crossing x1536 at
+                            // cam_col7 (capture pf837).
+                            Some(o) => {
+                                let ox = o.x_px();
+                                ox < (cam_col - 1) * 128
+                                    || ox >= (cam_col + 5) * 128
+                            }
+                            None => true,
+                        })
+                {
                     // Retire far object; placement can
                     // respawn when camera returns (unless
                     // remembered-done, handled above).
+                    // If the placement column is still
+                    // in window, suppress reload until
+                    // it leaves (ObjPosLoad entry-only).
                     self.objects.delete(slot as usize);
                     self.placements[i].slot = -1;
+                    if in_window {
+                        self.placements[i].suppress = true;
+                    }
                 }
-            } else if !done && in_window && !self.respawn.is_remembered(i as i16) {
+            } else if !done && !suppress && in_window && !self.respawn.is_remembered(i as i16) {
                 if let Some(new_slot) = self.objects.spawn(id, x, y, subtype) {
                     if let Some(obj) = self.objects.get_mut(new_slot) {
                         obj.render_flip_x = flip_x;
@@ -3292,7 +3328,18 @@ impl Sonic {
                         }
                         objects::ID_ROLLER => None,
                         objects::ID_MISSILE => {
-                            Some(if o.extra[0] > 0 { 0 } else { 1 })
+                            // Rout0 hang (extra>16): no
+                            // anim yet, frame0; rout2
+                            // anim0 last 16f; fly anim1.
+                            if o.extra[0] > 16 {
+                                None
+                            } else {
+                                Some(if o.extra[0] > 0 {
+                                    0
+                                } else {
+                                    1
+                                })
+                            }
                         }
                         objects::ID_BUMPER => {
                             Some(if o.extra[0] > 0 { 1 } else { 0 })
@@ -6441,10 +6488,20 @@ mod tests {
         // plateau, and well into the level.
         let mut sonic = Sonic::new_synthetic();
         sonic.start_level(0, 0);
+        // Isolate the slope regression from the synthetic
+        // Buzz Bomber: with the ROM-accurate 30-tick
+        // missile hang its shot knockback-loops Sonic
+        // before the plateau (v147 lane B).
+        sonic.player.invincible_timer = 60000;
         sonic.pad.right = true;
+        // Jump the solid shield monitor at x=235: the
+        // run previously cleared it only via Buzz missile
+        // knockback, which the ROM-accurate hang removed.
         let mut max_x = 0;
         let mut i = 0;
         while i < 600 {
+            sonic.pad.b = sonic.player.x_px() >= 205
+                && sonic.player.x_px() < 225;
             sonic.tick();
             if sonic.player.x_px() > max_x {
                 max_x = sonic.player.x_px();
@@ -6844,6 +6901,7 @@ impl Clone for Placement {
             flip_y: self.flip_y.clone(),
             slot: self.slot.clone(),
             done: self.done.clone(),
+            suppress: self.suppress.clone(),
         }
     }
 }
