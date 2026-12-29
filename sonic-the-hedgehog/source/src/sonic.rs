@@ -2349,6 +2349,7 @@ impl Sonic {
         ctx.player_y = self.player.y_px();
         ctx.player_rolling = self.player.rolling;
         ctx.player_jumping = self.player.jumping;
+        ctx.player_height = self.player.height as i32;
         ctx.player_yvel = pre_yvel;
         ctx.player_yvel_now = self.player.yvel;
         ctx.player_xvel = self.player.xvel;
@@ -2811,6 +2812,19 @@ impl Sonic {
                     if let Some(o) = self.objects.get(idx) {
                         if o.alive
                             && (o.id == objects::ID_MZ_PLATFORM
+                                // $56 SolidObject $F9FE
+                                // likewise clears only
+                                // standing bit3: capture
+                                // SYZ pf1259 leaves $56
+                                // platform1952 dx-44,
+                                // pf1260 ground-friction
+                                // step vx-288->-276 vy0
+                                // st03, pf1261 lands $56
+                                // block1888,351 y299.691.
+                                // Immediate airborne gave
+                                // vy56 pf1260, land pf1262
+                                // fraction .348.
+                                || o.id == objects::ID_MOVING_BLOCK
                                 || (o.id == objects::ID_SPRING
                                     && o.subtype & 0x10 != 0))
                             && (o.x_px() - self.player.x_px()).abs()

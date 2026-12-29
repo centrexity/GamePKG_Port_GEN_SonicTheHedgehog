@@ -1732,6 +1732,12 @@ pub struct ObjCtx {
     pub player_y: i32,
     pub player_rolling: bool,
     pub player_jumping: bool,
+    /// Sonic half-height byte $16 (19 standing,
+    /// 14 ball): SolidObject d2 uses the actual
+    /// byte, not rolling/jumping flags (capture
+    /// SYZ pf1202 falling ball h14, jumping flag
+    /// already clear).
+    pub player_height: i32,
     pub player_yvel: i32,
     /// Player yvel after this frame's player update
     /// (gravity applied). React/standing use this: capture
@@ -1833,6 +1839,7 @@ impl ObjCtx {
             player_y: 0,
             player_rolling: false,
             player_jumping: false,
+            player_height: 19,
             player_yvel: 0,
             player_yvel_now: 0,
             player_dead: false,
@@ -1877,6 +1884,7 @@ impl ObjCtx {
             player_y: self.player_y,
             player_rolling: self.player_rolling,
             player_jumping: self.player_jumping,
+            player_height: self.player_height,
             player_yvel: self.player_yvel,
             player_yvel_now: self.player_yvel_now,
             player_dead: self.player_dead,
@@ -2125,9 +2133,18 @@ pub fn standing_span(obj: &Object) -> i32 {
     // (|dx| < width+11), i.e. |dx| <= width+10.
     match obj.id {
         ID_MZ_PLATFORM2 | ID_MZ_BLOCK | ID_BUTTON | ID_SLIDING_BLOCK
-        | ID_PUSH_BLOCK | ID_LZ_BLOCK | ID_MOVING_BLOCK => {
+        | ID_PUSH_BLOCK | ID_LZ_BLOCK => {
             obj.width as i32 + 10
         }
+        // $56: ROM standing continuation $F9D6
+        // d0=dx_word+d1 in [0,2*d1), d1=width+11,
+        // so dx_word=-43 still stands (capture SYZ
+        // pf1258 Sonic1909.062 on $56 platform1952,
+        // dx-42.938, st09; pf1259 dx-44.062 leaves,
+        // pf1260 st03, pf1261 lands $56 block1888,
+        // 351). Guest width+10 dropped him pf1259
+        // with vy56 and fraction .910 on landing.
+        ID_MOVING_BLOCK => obj.width as i32 + 11,
         // $2F: ROM $75C0 leave check d1 = width+11
         // exclusive. Capture MZ pf1012 dx44.7 on
         // frame2 platform1952 standing clears that
@@ -2386,7 +2403,26 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
     if ctx.player_dead {
         return;
     }
-    if standing_on(obj, ctx) {
+    // $56 landing gate: ROM SolidObject d3 =
+    // (py-oy)+4+(height+player_h); capture SYZ
+    // pf1202 Sonic276.191 h14 falling vy1920 over
+    // $56 platform1952,326 (d3=0, feet 3.809 above
+    // top294) does NOT land (pf1203 y283.691
+    // vy1976 airborne, lands pf1203 tick d3=6,
+    // fraction .691). Guest standing_on window
+    // feet>=top-4 accepted d3=0 once the platform
+    // read osc_prev (326, not current-osc 327),
+    // landing a tick early with fraction .191.
+    // Require d3>=1 for a fresh $56 landing;
+    // standing continuation feet=top-1+frac has
+    // d3=3+frac and is unaffected.
+    let mb_landing_blocked = obj.id == ID_MOVING_BLOCK
+        && ctx.player_y - obj.y_px()
+            + 4
+            + obj.height as i32
+            + ctx.player_height
+            <= 0;
+    if !mb_landing_blocked && standing_on(obj, ctx) {
         obj.standing = true;
         emit_stand(obj, ctx, events);
         return;
@@ -2452,6 +2488,56 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
                 return;
             }
         }
+    }
+    if obj.id == ID_MOVING_BLOCK {
+        // ROM $56 solid call $1039C: d1=width+11,
+        // d2=height, SolidObject $F9D6/$FAD0 axis
+        // resolution. Vertical window d3=(py-oy)+4+
+        // (height+player_h) in [0,2*(height+player_h))
+        // extends below the block bottom: capture
+        // SYZ pf1216 Sonic1931.750,282.691 stopped
+        // pushing (status bit5) against $56 block
+        // (1888,240) w32 h32 while standing on the
+        // descending $56 platform1952,334. At the
+        // push tick dx42 (hp=d1-|dx|=1), dy41,
+        // d3=96, vp=2*51-(96-4)=10: vp>hp and vp>4
+        // ($FB44/$FB4A) resolves sideways, word-push
+        // x1930->1931 (fraction .750 kept), vx/gsp
+        // zeroed moving into it ($FB50-$FB70). The
+        // generic side_hit window (py < oy+height)
+        // missed dy41 >= height32 and Sonic walked
+        // through. Scoped to $56, whose ROM d1/d2
+        // match stored width/height exactly.
+        let dx = ctx.player_x - obj.x_px();
+        let d1 = obj.width as i32 + 11;
+        let d2 = obj.height as i32 + ctx.player_height;
+        let d3 = ctx.player_y - obj.y_px() + 4 + d2;
+        if dx != 0 && dx.abs() <= d1 && d3 >= 0 && d3 < 2 * d2 {
+            let hp = d1 - dx.abs();
+            let vp = if d3 < d2 {
+                d3
+            } else {
+                2 * d2 - (d3 - 4)
+            };
+            if vp > hp
+                && vp > 4
+                && ((dx < 0 && ctx.player_xvel > 0)
+                    || (dx > 0 && ctx.player_xvel < 0))
+            {
+                let push_x = if dx < 0 {
+                    obj.x_px() - d1
+                } else {
+                    obj.x_px() + d1
+                };
+                events.push(ObjEvent::SideHit { push_x });
+                return;
+            }
+        }
+        // No generic side_hit fallback: ROM axis
+        // resolution above is the whole $56 side
+        // behaviour (vp<=4 / vp<=hp resolve
+        // vertically or not at all, $FB4A/$FBB0).
+        return;
     }
     if obj.id == ID_MZ_BLOCK46 || obj.id == ID_MZ_BRICK {
         // $46/$51 stored width 27 is already the ROM
@@ -5030,18 +5116,31 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     && ctx.buttons & (1u16 << (btn as u16)) != 0;
                 let sign = btn >= 0
                     && ctx.buttons_sign & (1u16 << (btn as u16)) != 0;
+                // Oscillator update $416E runs after
+                // ExecuteObjects, so movers $103F4-$1044E
+                // read the byte advanced at the end of
+                // the previous tick (capture SYZ pf1201
+                // $56 block1952,325 = origin350 - prev
+                // osc2 byte25 while current byte is 24;
+                // pf1215 block333 vs guest-current 334
+                // put standing Sonic dy+1). Same
+                // osc_prev rule as $2F above.
                 match obj.extra[1] {
                     1 => {
-                        obj.x = (origin_x - osc_off(ctx.osc[2], 64)) << 8;
+                        obj.x =
+                            (origin_x - osc_off(ctx.osc_prev[2], 64)) << 8;
                     }
                     2 => {
-                        obj.x = (origin_x - osc_off(ctx.osc[7], 128)) << 8;
+                        obj.x =
+                            (origin_x - osc_off(ctx.osc_prev[7], 128)) << 8;
                     }
                     3 => {
-                        obj.y = (origin_y - osc_off(ctx.osc[2], 64)) << 8;
+                        obj.y =
+                            (origin_y - osc_off(ctx.osc_prev[2], 64)) << 8;
                     }
                     4 => {
-                        obj.y = (origin_y - osc_off(ctx.osc[7], 128)) << 8;
+                        obj.y =
+                            (origin_y - osc_off(ctx.osc_prev[7], 128)) << 8;
                     }
                     5 | 12 => {
                         if obj.extra[5] != 0 || pressed {
@@ -5368,7 +5467,16 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     - (solid_top_y(obj, ctx.player_x) + 1))
                     .abs()
                     <= 4;
-            if !ctx.player_dead
+            if obj.id == ID_MOVING_BLOCK {
+                // $56 ROM solid call $1039C goes
+                // through SolidObject $F9D6 axis
+                // resolution (see solid_interact):
+                // landing gate d3>=1 and side window
+                // below the block bottom, neither of
+                // which the generic standing_on /
+                // side_hit pair below reproduces.
+                solid_interact(obj, ctx, events);
+            } else if !ctx.player_dead
                 && (standing_on(obj, ctx) || jump_continuation)
             {
                 obj.standing = !jump_continuation;
@@ -8299,7 +8407,7 @@ mod tests {
         let o = mgr.get(a).unwrap();
         assert_eq!((o.frame, o.width, o.height), (7, 64, 16));
         assert_eq!((o.extra[1], o.extra[0], o.extra[4]), (12, 128, 0));
-        assert_eq!(standing_span(o), 74);
+        assert_eq!(standing_span(o), 75);
         let mut ctx = ctx_at(0, 0);
         ctx.camera_x = 1500;
         ctx.camera_y = 400;
@@ -8334,7 +8442,7 @@ mod tests {
         let mut ctx2 = ctx_at(0, 0);
         ctx2.camera_x = 3000;
         ctx2.camera_y = 300;
-        ctx2.osc[2] = 40;
+        ctx2.osc_prev[2] = 40;
         let mut ev2: Vec<ObjEvent> = Vec::new();
         update_objects(&mut mgr2, &ctx2, &mut ev2);
         assert_eq!(mgr2.get(b).unwrap().x_px(), 3088 - 40);
@@ -10460,6 +10568,7 @@ impl Clone for ObjCtx {
             player_y: self.player_y.clone(),
             player_rolling: self.player_rolling.clone(),
             player_jumping: self.player_jumping.clone(),
+            player_height: self.player_height.clone(),
             player_yvel: self.player_yvel.clone(),
             player_yvel_now: self.player_yvel_now.clone(),
             player_dead: self.player_dead.clone(),
