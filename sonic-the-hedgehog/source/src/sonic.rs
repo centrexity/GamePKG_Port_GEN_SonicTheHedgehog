@@ -2185,8 +2185,10 @@ impl Sonic {
             while idx < 128 {
                 if let Some(o) = self.objects.get(idx) {
                     if o.alive
-                        && (o.x_px() - self.player.x_px()).abs()
-                            <= objects::standing_span(o)
+                        && objects::standing_dx_ok(
+                            o,
+                            self.player.x_px(),
+                        )
                         && feet
                             >= objects::solid_top_y(o, self.player.x_px()) - 4
                         && feet

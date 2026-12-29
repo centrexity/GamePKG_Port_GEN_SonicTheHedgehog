@@ -2227,11 +2227,35 @@ pub fn standing_span(obj: &Object) -> i32 {
     }
 }
 
+/// Horizontal standing-span test. ROM $75C0 (the
+/// $2F leave check, d1=width+11 from $AF40) forms
+/// d0 = player_x_word - obj_x_word + d1 and stays
+/// iff 0 <= d0 < 2*d1, i.e. dx in [-d1, d1-1]:
+/// the west edge dx=-(width+11) still stands while
+/// the east edge dx=+(width+11) leaves. Capture MZ
+/// pf1617: Sonic x3893.664 (dx_word-43) on the
+/// frame2 $2F at 3936,920 is st09 gsp-810, then a
+/// further ground step to gsp-834 before airborne;
+/// the symmetric span width+10 dropped him at
+/// pf1618 (air vx-822, gravity pf1619) a step
+/// early. Other ids keep the symmetric span (the
+/// same ROM form is unproven per-id here; $56
+/// already carries width+11).
+pub fn standing_dx_ok(obj: &Object, player_x: i32) -> bool {
+    let dx = player_x - obj.x_px();
+    if obj.id == ID_MZ_PLATFORM {
+        let d1 = obj.width as i32 + 11;
+        dx >= -d1 && dx < d1
+    } else {
+        dx.abs() <= standing_span(obj)
+    }
+}
+
 /// Player feet are on/near the object's top surface and falling/standing.
 fn standing_on(obj: &Object, ctx: &ObjCtx) -> bool {
     let top = solid_top_y(obj, ctx.player_x);
     let feet = ctx.player_y + player_half_height(ctx);
-    (obj.x_px() - ctx.player_x).abs() <= standing_span(obj)
+    standing_dx_ok(obj, ctx.player_x)
         && feet >= top - 4
         && feet <= top + 10
         && ctx.player_yvel_now >= 0
@@ -2708,7 +2732,9 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
             }
         }
     }
-    if obj.id == ID_MOVING_BLOCK {
+    if obj.id == ID_MOVING_BLOCK
+        || obj.id == ID_MZ_PLATFORM2
+    {
         // ROM $56 solid call $1039C: d1=width+11,
         // d2=height, SolidObject $F9D6/$FAD0 axis
         // resolution. Vertical window d3=(py-oy)+4+
@@ -2727,34 +2753,72 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
         // missed dy41 >= height32 and Sonic walked
         // through. Scoped to $56, whose ROM d1/d2
         // match stored width/height exactly.
+        // $30 likewise (ROM $B490 d1=$2B d2=$48,
+        // SolidObject $F9D6/$FAD0): capture MZ
+        // pf1768 Sonic3594.875,972 gsp-48 pushing
+        // the rising $30@3552,895 (bottom967, above
+        // Sonic centre) is side-pushed to x3595.875
+        // gsp0, cycles until pillar y885 (vp=4,
+        // $FB4A) and Sonic escapes west pf1780.
+        // Guest generic window (py < oy+height)
+        // lost the push at pf1769 and Sonic ran
+        // through. At |dx|=d1 ROM $FB50 d0=0 pushes
+        // the word unchanged and keeps gsp (accel
+        // cycle at x3595.297 dx43), so $30 requires
+        // |dx| < d1; $56 keeps its proven <=.
         let dx = ctx.player_x - obj.x_px();
         let d1 = obj.width as i32 + 11;
         let d2 = obj.height as i32 + ctx.player_height;
         let d3 = ctx.player_y - obj.y_px() + 4 + d2;
-        if dx != 0 && dx.abs() <= d1 && d3 >= 0 && d3 < 2 * d2 {
+        let dx_ok = if obj.id == ID_MZ_PLATFORM2 {
+            dx.abs() < d1
+        } else {
+            dx.abs() <= d1
+        };
+        if dx != 0 && dx_ok && d3 >= 0 && d3 < 2 * d2 {
             let hp = d1 - dx.abs();
             let vp = if d3 < d2 {
                 d3
             } else {
                 2 * d2 - (d3 - 4)
             };
-            if vp > hp
-                && vp > 4
-                && ((dx < 0 && ctx.player_xvel > 0)
-                    || (dx > 0 && ctx.player_xvel < 0))
-            {
+            if vp > hp && vp > 4 {
                 let push_x = if dx < 0 {
                     obj.x_px() - d1
                 } else {
                     obj.x_px() + d1
                 };
-                events.push(ObjEvent::SideHit { push_x });
-                return;
+                if (dx < 0 && ctx.player_xvel > 0)
+                    || (dx > 0 && ctx.player_xvel < 0)
+                {
+                    events.push(ObjEvent::SideHit { push_x });
+                    return;
+                }
+                // ROM $FB50-$FB70: the word push-out
+                // runs regardless of velocity sign;
+                // only the gsp/vx zeroing is gated on
+                // moving into the block. Capture MZ
+                // pf1976 Sonic3338.355,992 vx0 (air
+                // wall hit) dx42 from $30@3296,919,
+                // pf1977 air accel vx24 east and the
+                // push word-moves him to x3339.449
+                // (fraction kept, vx/gsp kept); guest
+                // moving-into gate left him x3338.449,
+                // dx-1 sustained to pf1994. vx=0 keeps
+                // the pf1976 state (push lands with
+                // the first away step, as captured).
+                if obj.id == ID_MZ_PLATFORM2
+                    && ((dx < 0 && ctx.player_xvel < 0)
+                        || (dx > 0 && ctx.player_xvel > 0))
+                {
+                    events.push(ObjEvent::SidePush { push_x });
+                    return;
+                }
             }
         }
         // No generic side_hit fallback: ROM axis
-        // resolution above is the whole $56 side
-        // behaviour (vp<=4 / vp<=hp resolve
+        // resolution above is the whole $56/$30
+        // side behaviour (vp<=4 / vp<=hp resolve
         // vertically or not at all, $FB4A/$FBB0).
         return;
     }
@@ -5860,8 +5924,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 && (1..=4).contains(&(obj.subtype & 0x07))
                 && obj.extra[1] != 0
                 && ctx.player_jumping
-                && (obj.x_px() - ctx.player_x).abs()
-                    <= standing_span(obj)
+                && standing_dx_ok(obj, ctx.player_x)
                 && (ctx.player_y + player_half_height(ctx)
                     - (solid_top_y(obj, ctx.player_x) + 1))
                     .abs()
@@ -9797,6 +9860,55 @@ mod tests {
     }
 
     #[test]
+    fn mz_platform_30_side_push_below_bottom() {
+        // ROM $B490/$FAD0: $30 d1=43 d2=72+19.
+        // Capture MZ pf1768 Sonic3594,972 pushing
+        // $30@3552,895 (bottom967 above centre972):
+        // d3=172 vp=14 hp=1 side-push x3595 gsp0.
+        // At dx43 ROM keeps gsp (accel cycle
+        // x3595.297); at pillar y885 vp=4 ($FB4A)
+        // no push and Sonic escapes west.
+        for (obj_y, player_x, hit) in [
+            (895, 3594, true),
+            (895, 3595, false),
+            (886, 3594, true),
+            (885, 3594, false),
+        ] {
+            let mut mgr = ObjectManager::new();
+            mgr.spawn(ID_MZ_PLATFORM2, 3552, obj_y, 0)
+                .unwrap();
+            let mut ctx = ctx_at(player_x, 972);
+            ctx.player_xvel = -60;
+            let mut ev: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr, &ctx, &mut ev);
+            assert_eq!(
+                ev.iter().any(|e| matches!(
+                    e,
+                    ObjEvent::SideHit { push_x: 3595 }
+                )),
+                hit,
+                "obj_y {obj_y} player_x {player_x}"
+            );
+        }
+
+        // Moving away: word push-out, velocity kept
+        // (MZ pf1977 vx24 east, x3338.449->3339.449).
+        let mut mgr = ObjectManager::new();
+        mgr.spawn(ID_MZ_PLATFORM2, 3296, 919, 0).unwrap();
+        let mut ctx = ctx_at(3338, 995);
+        ctx.player_xvel = 24;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            ObjEvent::SidePush { push_x: 3339 }
+        )));
+        assert!(!ev
+            .iter()
+            .any(|e| matches!(e, ObjEvent::SideHit { .. })));
+    }
+
+    #[test]
     fn react_sizes_and_button_momentary_v61() {
         // React_Sizes $1AE2E (index (col&$3F)-1):
         // $6A col$A2=24x24, $6D col$A3=12x24,
@@ -9901,6 +10013,44 @@ mod tests {
         assert!(!ev2
             .iter()
             .any(|e| matches!(e, ObjEvent::PlatformStand { .. })));
+    }
+
+    #[test]
+    fn mz_platform_2f_west_edge_standing_span_asymmetric() {
+        // ROM $AF40/$75C0: d1=width+11=43 for the
+        // frame2 $2F, stay iff dx_word in [-43, 42].
+        // Capture MZ pf1617 Sonic x3893.664 on
+        // $2F@3936,920 (dx_word-43) st09 gsp-810,
+        // one more ground step to gsp-834 airborne;
+        // symmetric span 42 made pf1618 air vx-822.
+        for (player_x, stands) in [
+            (3893, true),  // dx-43 west edge
+            (3892, false), // dx-44 leaves
+            (3978, true),  // dx+42 east edge
+            (3979, false), // dx+43 leaves
+        ] {
+            let mut mgr = ObjectManager::new();
+            let a = mgr
+                .spawn(ID_MZ_PLATFORM, 3936, 920, 0x20)
+                .unwrap();
+            assert!(standing_dx_ok(
+                mgr.get(a).unwrap(),
+                player_x
+            ) == stands);
+            let mut ctx = ctx_at(player_x, 853);
+            ctx.camera_x = 3936;
+            ctx.camera_y = 920;
+            let mut ev: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr, &ctx, &mut ev);
+            assert_eq!(
+                ev.iter().any(|e| matches!(
+                    e,
+                    ObjEvent::PlatformStand { .. }
+                )),
+                stands,
+                "player_x {player_x}"
+            );
+        }
     }
 
     #[test]

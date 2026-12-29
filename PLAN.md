@@ -5331,3 +5331,11 @@ Integration screen16/20->12/20 (GHZ3/MZ1/MZ3/SBZ1 invalidated); lanes D/E replan
 Acts15+giant screen16/20 deaths0 replay-verified (passing all except LZ1 LZ2 LZ3 SLZ3).
 Verification phase-v153/verify/final-verify.log: tests235+1 both, host0, rom19/19 PLC189 music19 SFX49 DAC3 attr125, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ974 SYZ1564, frametimes mean1.874-1.895 zero>10 x3 worst5.750 hash66af75db, greps comments only, ROM MD5 ok.
 **Honest completeness: not complete, screen16/20. Open LZ1/2/3 SLZ3, MZ demo pf1618+, residuals, no signed package/catalog. Checkpoint push-ready; not 100%.**
+
+## Phase v154 (2026-12-29, v153 pushed f690758)
+Lane B MZ demo pf1618 fixed: $2F asymmetric standing span dx[-43,42] (ROM $AF40/$75C0), $30 axis side-resolution + away-push (ROM $B490/$FAD0/$FB50). MZ exact974->1235 last1994; GHZ1377 SYZ1564 preserved, no gaps>5. Rings residual MZ final guest26 vs capture14 (excluded tuple).
+Lanes A/C no completions: LZ1 clean5365 (5605 embedded-push not counted), LZ2 elite2805,492 pillar top408 apex417, LZ3 4341,736, SLZ3 2805,886 + seesaw-arc banked state.
+Integration screen16/20->14/20 (MZ1/MZ3 invalidated); lanes D/E replanned deaths0 (MZ1 3067, MZ3 33336 boss0).
+Acts15+giant screen16/20 deaths0 (failing LZ1 LZ2 LZ3 SLZ3).
+Verification phase-v154/verify/final-verify.log: tests237+1 both, host0, rom19/19, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ1235 SYZ1564 last1994, frametimes mean1.902-1.948 hash66af75db run2 zero>10, runs1/3 non-repeating host spikes worst12.770/24.634.
+**Honest completeness: not complete, screen16/20. Open LZ1/2/3 SLZ3, demo nonexact residuals/rings, asymmetric-span per-id widening evidence, residuals, no signed package/catalog. Checkpoint push-ready; not 100%.**
