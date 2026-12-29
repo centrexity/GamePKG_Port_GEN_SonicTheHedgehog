@@ -5354,3 +5354,11 @@ Integration screen16/20->15/20 (SLZ2 seesaw); lane D replanned SLZ2 deaths0. Lan
 Acts16+giant screen17/20 deaths0 (failing LZ2 LZ3 SLZ3).
 Verification phase-v156/verify/final-verify.log: tests241+1 both, host0, rom19/19, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ1235 SYZ1570, frametimes mean1.870-1.894 zero>10 x3 worst6.025.
 **Honest completeness: not complete, screen17/20. Open LZ2/LZ3/SLZ3, LZ1 clean prefix, BG SBZ/FZ seed + SYZ bg_y+-1 residuals, approximations, no signed package/catalog. Checkpoint push-ready; not 100%.**
+
+## Phase v157 (2026-12-29, v156 pushed d29d246)
+Lane A audit: LZ1 f4828 +30 is guest embedded push, not ROM ejection (ROM ceiling quadrant net -19); v156 LZ1 completion NOT clean, clean screen credit withdrawn. Fix candidate (ROM quadrant sides) regresses elites, needs ceiling/floor sensor pairing, not merged.
+Lane B LZ2 COMPLETE frame14707 deaths0 (lower floor under pillar, path2/path3 conveyor ride, bubble stops).
+Lane C: SLZ3 east7413,1484 via circling/springs lower route, wall7424; LZ3 east5877 unchanged.
+Record screen18/20 but clean screen17/20 (failing LZ1-clean LZ3 SLZ3).
+Verification phase-v157/verify/final-verify.log: tests241+1, host0, demos1377/1235/1570, frametimes mean1.900-1.926 zero>10 x3 worst6.815. No guest change this phase.
+**Honest completeness: not complete, clean17/20. Open air-wall/ceiling pairing + LZ1 clean, LZ3, SLZ3, residuals, no signed package/catalog.**
