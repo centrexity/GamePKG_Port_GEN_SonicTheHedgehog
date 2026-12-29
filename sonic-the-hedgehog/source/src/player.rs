@@ -263,6 +263,16 @@ pub struct Player {
     /// Caller sets this when standing on a solid object (platform/monitor);
     /// ground physics still runs, tile floor snapping is skipped.
     pub on_object: bool,
+    /// One ground step with AnglePos floor check
+    /// skipped after leaving a $56 block onto a
+    /// lower $56 top (caller sets; see sonic.rs
+    /// SYZ pf1259-1261). ROM standing bit clears in
+    /// the object phase after Sonic's move, so the
+    /// next ground step still runs before airborne
+    /// can set; guest floor check set airborne a
+    /// tick early and lost ground friction on the
+    /// landing tick.
+    pub leave_grace: u8,
     pub rings: u16,
     pub lives: i16,
     pub score: u32,
@@ -331,6 +341,7 @@ impl Player {
             underwater: false,
             dead: false,
             on_object: false,
+            leave_grace: 0,
             rings: 0,
             lives: 3,
             score: 0,
@@ -565,6 +576,7 @@ impl Player {
         self.airborne = true;
         self.jumping = true;
         self.on_object = false;
+        self.leave_grace = 0;
     }
 
     /// Seesaw launch (capture vx-512 vy-1024): not a
@@ -970,6 +982,11 @@ impl Player {
             self.balancing = false;
             return;
         }
+        if self.leave_grace > 0 {
+            self.leave_grace -= 1;
+            self.balancing = false;
+            return;
+        }
 
         // Ground sensors rotate by angle quadrant (loop
         // traversal). ROM AnglePos ($1460C) quadrant
@@ -1216,8 +1233,13 @@ impl Player {
             // beside it (capture GHZ demo pf790: Sonic
             // climbs the face, vx zeroed by wall sensor,
             // gsp retained); pushing down there drops him
-            // through the floor.
-            if d <= 0 && d >= -8 {
+            // through the floor. Dist0 is contact, not
+            // penetration (ROM ceiling path tst/bpl):
+            // capture SYZ pf1974 head816 left sensor
+            // dist0 angle00 vy-72 keeps rising to vy-16
+            // pf1975; guest bonk zeroed vy pf1974 and
+            // the arc diverged dx+4.3 by pf1994.
+            if d < 0 && d >= -8 {
                 self.y -= d << 8;
                 self.yvel = 0;
             }
@@ -1268,20 +1290,37 @@ impl Player {
             self.y += dist << 8;
         }
         self.angle = ang;
-        // Convert air velocity to ground speed. Documented buckets:
-        // flat-ish keeps xvel; steep slopes take yvel (signed downhill);
-        // shallow slopes use the tangent projection.
-        // Quadrant buckets (capture-proven at angle $F0:
-        // GHZ demo landing keeps gsp = xvel = 1536, not
-        // the tangent projection ~1018). Flat quadrant
-        // ($E0-$1F) keeps xvel; downhill quadrants take
-        // yvel signed toward downhill.
-        if ang <= 0x1F || ang >= 0xE0 {
-            self.gsp = self.xvel;
-        } else if ang < 0x80 {
+        // ROM $13630 landing conversion (floor
+        // quadrant path): (ang+$20)&$40 steep
+        // ($20-$5F/$A0-$DF): xvel=0, yvel capped
+        // $FC0, gsp=yvel negated if ang<0;
+        // else (ang+$10)&$20 shallow
+        // ($10-$1F/$E0-$EF): yvel asr (kept),
+        // gsp=yvel negated if ang<0; else flat
+        // ($00-$0F/$60-$9F/$F0-$FF): yvel=0,
+        // gsp=xvel. Capture SYZ pf1839 angle$10
+        // vy2352 lands gsp1176 vy1176 vx384;
+        // guest flat bucket gave gsp384 vy0 and
+        // lost the slope run (dg-792). GHZ $F0
+        // landing gsp=xvel=1536 is the flat case.
+        if (ang.wrapping_add(0x20) & 0x40) != 0 {
+            self.xvel = 0;
+            if self.yvel > 0xFC0 {
+                self.yvel = 0xFC0;
+            }
             self.gsp = self.yvel;
+            if ang >= 0x80 {
+                self.gsp = -self.gsp;
+            }
+        } else if (ang.wrapping_add(0x10) & 0x20) != 0 {
+            self.yvel >>= 1;
+            self.gsp = self.yvel;
+            if ang >= 0x80 {
+                self.gsp = -self.gsp;
+            }
         } else {
-            self.gsp = -self.yvel;
+            self.yvel = 0;
+            self.gsp = self.xvel;
         }
         self.gsp = clamp(self.gsp, -MAX_GSP, MAX_GSP);
         self.airborne = false;
@@ -1296,7 +1335,6 @@ impl Player {
             self.width = WIDTH;
             self.y -= 5 << 8;
         }
-        self.yvel = 0;
         if self.hurt_state {
             self.hurt_state = false;
             self.hurt_timer = HURT_INVULN_FRAMES;
@@ -1958,6 +1996,7 @@ impl Clone for Player {
             underwater: self.underwater.clone(),
             dead: self.dead.clone(),
             on_object: self.on_object.clone(),
+            leave_grace: self.leave_grace.clone(),
             rings: self.rings.clone(),
             lives: self.lives.clone(),
             score: self.score.clone(),

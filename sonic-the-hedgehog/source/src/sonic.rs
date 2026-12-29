@@ -1360,7 +1360,24 @@ impl Sonic {
                         self.placements[i].done = true;
                         self.respawn.remember(i as i16);
                     }
-                } else if (scoped && !in_window)
+                } else if (scoped
+                    && !in_window
+                    && match self.objects.get(slot as usize) {
+                        // ROM $BFC6/$FEC4: delete/reset
+                        // is by object x vs camera, not
+                        // placement x. A $33 block
+                        // sliding east on lava (MZ3
+                        // 752 -> 1376, v149) must not
+                        // retire when its placement
+                        // column leaves the window while
+                        // the block itself is on screen.
+                        Some(o) => {
+                            let ox = o.x_px();
+                            ox < (cam_col - 1) * 128
+                                || ox >= (cam_col + 5) * 128
+                        }
+                        None => true,
+                    })
                     || (!scoped
                         && match self.objects.get(slot as usize) {
                             // ROM $F6AC: delete by object
@@ -2359,8 +2376,14 @@ impl Sonic {
         ctx.player_shield = self.player.shield;
         ctx.player_gsp = self.player.gsp;
         ctx.player_airborne = self.player.airborne;
+        ctx.player_on_object = self.player.on_object;
+        ctx.standing_fresh = self.objects.standing_fresh();
+        ctx.stand_snap_lag = self.objects.stand_snap_lag();
         ctx.player_teleporting = self.teleport.is_some();
-        ctx.zone = romdata::play_to_rom(self.flow.zone, self.flow.act).0;
+        let rom_za =
+            romdata::play_to_rom(self.flow.zone, self.flow.act);
+        ctx.zone = rom_za.0;
+        ctx.act = rom_za.1;
         ctx.boss_defeated = match &self.boss {
             None => true,
             Some(b) => b.state >= zones::BOSS_DEFEATED,
@@ -2491,7 +2514,8 @@ impl Sonic {
             while idx < 128 {
                 let mut snap = 0i32;
                 let mut extra5_probe: Option<i16> = None;
-                let mut push_probe: Option<(i16, i16, i16)> = None;
+                let mut push_probe: Option<(i16, i16, i16, i16)> =
+                    None;
                 let mut lz_probe: Option<(i16, i16, i16)> = None;
                 let probe = match self.objects.get(idx) {
                     Some(o) if o.alive => {
@@ -2502,6 +2526,22 @@ impl Sonic {
                             // gravity and sliding.
                             let bottom = o.y_px() + o.height as i32;
                             let (mut fd, _) = level.floor_dist(o.x_px(), bottom, 0);
+                            // ROM $C07E: landing block id
+                            // (entry & $3FF) >= $16A is lava:
+                            // the block slides on it.
+                            let mut floor_block = if fd >= 0
+                                && fd <= 512
+                            {
+                                (level.entry_at(
+                                    o.x_px(),
+                                    bottom + fd,
+                                ) & 0x03FF) as i16
+                            } else if fd < 0 && fd >= -16 {
+                                (level.entry_at(o.x_px(), bottom)
+                                    & 0x03FF) as i16
+                            } else {
+                                0
+                            };
                             // Solid-object tops also support
                             // $33 (MZ1 $33@2680,976 rests on
                             // sunk $31 top 992; terrain-only
@@ -2519,6 +2559,7 @@ impl Sonic {
                                                 let cand = objects::solid_top_y(q, o.x_px()) - bottom;
                                                 if cand >= -16 && (fd > 512 || cand < fd) {
                                                     fd = cand;
+                                                    floor_block = 0;
                                                 }
                                             }
                                         }
@@ -2540,6 +2581,7 @@ impl Sonic {
                                 wr.clamp(-32, 512) as i16,
                                 wl.clamp(-32, 512) as i16,
                                 fd.clamp(-32, 512) as i16,
+                                floor_block,
                             ));
                         }
                         if o.id == objects::ID_LZ_BLOCK {
@@ -2723,10 +2765,11 @@ impl Sonic {
                                 o.extra[7] = wd;
                             }
                         }
-                        if let Some((wr, wl, fd)) = push_probe {
+                        if let Some((wr, wl, fd, fb)) = push_probe {
                             o.extra[4] = wr;
                             o.extra[5] = wl;
                             o.extra[6] = fd;
+                            o.extra[7] = fb;
                         }
                         // Only ground patrollers take
                         // the snap; writing snap=0 for
@@ -2807,6 +2850,8 @@ impl Sonic {
                 // Setting airborne pf428 gave vy56/gsp1083
                 // at pf429 and dg+12 thereafter.
                 let mut mz_leave = false;
+                let mut mb_stepdown = false;
+                let mut leave_snap_dy = 0;
                 let mut idx = 0;
                 while idx < 128 {
                     if let Some(o) = self.objects.get(idx) {
@@ -2838,9 +2883,71 @@ impl Sonic {
                                 <= 16
                         {
                             mz_leave = true;
+                            // $2F leave snap (ROM lag
+                            // phase $852A before $75C0
+                            // clears standing): capture
+                            // MZ pf1012 dx44.7 plat455
+                            // Sonic y388.172 (continuation
+                            // feet407.172) then st00
+                            // pf1013, air arc dy0; guest
+                            // span42 missed the snap and
+                            // arc was dy+1 to pf1033.
+                            if o.id
+                                == objects::ID_MZ_PLATFORM
+                                && (o.x_px()
+                                    - self.player.x_px())
+                                .abs()
+                                    <= objects::standing_span(o)
+                                        + 4
+                            {
+                                let dy = feet
+                                    - (objects::solid_top_y(
+                                        o,
+                                        self.player.x_px(),
+                                    ) + 1);
+                                if dy >= 1 && dy <= 2 {
+                                    leave_snap_dy = dy;
+                                }
+                            }
+                            // $56 step-down: another $56
+                            // top just below feet within
+                            // span (SYZ pf1259 block
+                            // 1888,352 top320, feet315,
+                            // dx19): landing tick must
+                            // still get ground friction
+                            // (pf1261 vx-264), so defer
+                            // the floor-check airborne
+                            // one ground step. Walking
+                            // off into a pit (no such
+                            // top) keeps current timing
+                            // (MZ pf1012/1144 $2F leave).
+                            if o.id
+                                == objects::ID_MOVING_BLOCK
+                                && (o.x_px()
+                                    - self.player.x_px())
+                                .abs()
+                                    <= objects::standing_span(o)
+                            {
+                                let top =
+                                    objects::solid_top_y(
+                                        o,
+                                        self.player.x_px(),
+                                    );
+                                if top > feet
+                                    && top - feet <= 8
+                                {
+                                    mb_stepdown = true;
+                                }
+                            }
                         }
                     }
                     idx += 1;
+                }
+                if leave_snap_dy != 0 {
+                    self.player.y -= leave_snap_dy * 256;
+                }
+                if mz_leave && mb_stepdown {
+                    self.player.leave_grace = 1;
                 }
                 if !mz_leave {
                     self.player.airborne = true;

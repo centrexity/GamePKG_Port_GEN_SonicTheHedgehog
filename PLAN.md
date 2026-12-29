@@ -5289,3 +5289,18 @@ Integration invalidated SYZ2+giant (7/20); lane C wait-shift/insert replans comp
 Acts8+giant screen9/20 deaths0 replay-verified (+1 vs v147 MZ2; passing GHZ1/2/3 MZ2 SYZ2+giant SBZ1 SBZ3 FZ).
 Verification phase-v148/verify/final-verify.log: tests230+1 both, host0, rom19/19, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ397 SYZ908, frametimes mean1.855-1.914 hash66af75db, run1 one non-repeating 12.553ms spike frame302, runs2-3 zero>10 worst5.444.
 **Honest completeness: not complete, screen9/20. Open: MZ3 raft rise, SBZ2 corridor gap, SLZ/MZ1/LZ/SYZ1/3 walls, SYZ pf1261, MZ standing-slot ownership, MZ flame/lava $33/$4E, residuals, no signed package/catalog. Checkpoint push-ready; not 100%.**
+
+## Phase v149 (2026-12-29, v148 pushed 1b8eee2)
+Lane A ROM-decode $33 raft ($BEEA): push over edge launch/align16, lava slide/sink, x1376/1472 subtype-0 $4C geyser spawn + parent launch; guest state machine + floor-block probe + stream retire by object x + test. MZ3 ride proven to $52 oscillator1280,1437 deaths0, act not complete. SBZ2 upper route identified ($53 chain/$68 belt/teleporter platform), entry blocked.
+Lane B demo fixes: MZ single-standing-slot ownership ($3D/$FC2C) + fresh-stand jump snap; SYZ $56 d3=0 falling-only gate + step-down leave grace. Demos GHZ1377 MZ397->599 SYZ908->1083.
+Lane C frozen-binary replans: SLZ1, SLZ2, SYZ1 COMPLETE deaths0. Integrated screen12/20 deaths0 (+3 vs v148; passing GHZ1/2/3 MZ2 SYZ1 SYZ2+giant SLZ1 SLZ2 SBZ1 SBZ3 FZ). Tests231+1, host0, rom19/19.
+**Honest completeness: not complete, screen12/20. Open MZ3 boss layer, SBZ2 entry, MZ1/SYZ3/LZ/SLZ3 walls, MZ pf1012, SYZ pf1439, residuals, no signed package/catalog.**
+
+## Phase v150 (2026-12-29)
+Lane A: MZ3 $52 pocket enclosed; geyser-rise east route to5621,1676 deaths0, boss-layer $31 lift not traversed. SBZ2 s7 teleporter requires >=50 rings; best46 at trigger, 51 east but return loop not traversed (lane F later completed SBZ2, below).
+Lane B ROM/capture demo fixes: MZ $2F leave snap; SYZ $56 d3=-1 transfer/ownership, $56/$2F lag landings, ROM $13630 landing conversion, ceiling dist0 no-bonk. Demos GHZ1377 MZ599->618 SYZ1083->1564 last1994. GHZ trajectory exact to1994 (1377 duplicate-frame ceiling); MZ pf1073 slope snapshot residual.
+Lane C walls: no new completions; elites MZ1 4213, SYZ3 7053/upper5845, LZ1 5365, LZ2 2357, LZ3 7125, SLZ3 2805.
+Integration collapsed screen12/20->1/20 (landing physics invalidated records); replan lanes D/E restored GHZ1/2/3 MZ2 SYZ1 SYZ2+giant SLZ1 SLZ2 SBZ1 SBZ3 deaths0; lane F SBZ2 COMPLETE frame29930 deaths0 via 51-ring return loop/s7/$53 chain/belt, MZ3 east prefixes invalidated (best2037,683; geyser entry replan owed).
+Acts12+giant screen13/20 deaths0 replay-verified (+1 vs v149, +4 vs v148; passing GHZ1/2/3 MZ2 SYZ1 SYZ2+giant SLZ1 SLZ2 SBZ1 SBZ2 SBZ3 FZ).
+Verification phase-v150/verify/final-verify.log: tests231+1 both, host0, rom19/19 PLC189 music19 SFX49 DAC3 attr125, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ618 SYZ1564, frametimes mean1.887-1.946 hash66af75db runs1-2 zero>10 run3 two non-repeating host spikes worst31.761, greps comments only, ROM MD5 ok.
+**Honest completeness: not complete, screen13/20. Open MZ1/MZ3/SYZ3/LZ1/2/3/SLZ3, MZ demo pf1073+, MZ flame/lava residuals, object/anim/audio approximations, no signed package/catalog. Checkpoint push-ready; not 100%.**

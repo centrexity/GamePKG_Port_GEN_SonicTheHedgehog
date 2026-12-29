@@ -393,11 +393,35 @@ pub struct ObjectManager {
     /// kind6/13 offset 0, not kind5/12 full.
     /// Cleared with the level RAM (clear()).
     slid_blocks: Vec<i16>,
+    /// Sonic's standing-object slot (ROM $3D word):
+    /// a fresh $2F landing clears the previous
+    /// owner's standing flag ($FC2C), so duplicate
+    /// $2F platforms re-land fresh every tick in
+    /// slot order and the last landing snap wins
+    /// (MAME tap MZ pf758: slots38/39 ping-pong,
+    /// feet=top-1+frac, never continuation
+    /// top+frac). -1 = none. Cleared in clear().
+    standing_owner: i32,
+    /// Owner's last $2F stand was a fresh landing
+    /// (feet=top-1+frac) rather than continuation
+    /// (feet=top+frac): jump-tick snap target.
+    standing_fresh: bool,
+    /// $2F d3=-1 lag landing (see platform branch):
+    /// next continuation snap also -1, once.
+    stand_snap_lag: bool,
 }
 
 impl ObjectManager {
     pub fn conveyor_reversed(&self) -> bool {
         self.conveyor_reversed
+    }
+
+    pub fn standing_fresh(&self) -> bool {
+        self.standing_fresh
+    }
+
+    pub fn stand_snap_lag(&self) -> bool {
+        self.stand_snap_lag
     }
 
     pub fn buttons_mask(&self) -> u16 {
@@ -433,6 +457,9 @@ impl ObjectManager {
             ring_loss_accum: 0,
             conveyor_reversed: false,
             slid_blocks: Vec::new(),
+            standing_owner: -1,
+            standing_fresh: false,
+            stand_snap_lag: false,
         }
     }
 
@@ -528,6 +555,9 @@ impl ObjectManager {
     pub fn clear(&mut self) {
         self.conveyor_reversed = false;
         self.slid_blocks.clear();
+        self.standing_owner = -1;
+        self.standing_fresh = false;
+        self.stand_snap_lag = false;
         let mut i = 0;
         while i < MAX_OBJECTS {
             self.slots[i] = None;
@@ -1780,6 +1810,10 @@ pub struct ObjCtx {
     pub osc_circ: [i32; 2],
     pub player_gsp: i32,
     pub player_airborne: bool,
+    /// Manager standing_fresh (see ObjectManager).
+    pub standing_fresh: bool,
+    /// Manager stand_snap_lag (see ObjectManager).
+    pub stand_snap_lag: bool,
     /// $72 tube transport in progress ($FFF7C8 lock).
     pub player_teleporting: bool,
     /// ROM internal zone ($FFFE10: 0 GHZ, 1 LZ, 2 MZ,
@@ -1787,6 +1821,10 @@ pub struct ObjCtx {
     /// Selects zone art variants ($15/$18/$32/$33/
     /// $14/$52/$53/$56/$57/$60/$6B/$78, v63).
     pub zone: u8,
+    /// ROM internal act ($FFFE11); 0xFF = unknown.
+    /// $33 geyser-spawn x table is act-specific
+    /// (ROM $C11A: MZ2/MZ3).
+    pub act: u8,
     /// Button bitmask ($FFF7E0); the manager ORs in
     /// its own pressed-button state.
     pub buttons: u16,
@@ -1830,6 +1868,19 @@ pub struct ObjCtx {
     /// $FFF7C0 conveyor-reversed (manager-filled);
     /// $63 belt $7F frame direction (ROM $124DE).
     pub conveyor_reversed: bool,
+    /// Player standing on a solid object (caller).
+    pub player_on_object: bool,
+    /// Slot currently updating (manager-filled).
+    pub self_slot: i32,
+    /// $56 d3=-1 transfer landing this tick: slot
+    /// and snapped feet word (manager-filled after
+    /// that slot updates; ROM $FC2C ownership: the
+    /// previous $56 owner later in slot order then
+    /// runs fresh SolidObject axis resolution
+    /// against the snapped position instead of
+    /// emitting continuation). -1 = none.
+    pub mb_transfer_slot: i32,
+    pub mb_transfer_top: i32,
 }
 
 impl ObjCtx {
@@ -1857,8 +1908,11 @@ impl ObjCtx {
             osc_circ: [0, 0],
             player_gsp: 0,
             player_airborne: false,
+            standing_fresh: false,
+            stand_snap_lag: false,
             player_teleporting: false,
             zone: 0xFF,
+            act: 0xFF,
             buttons: 0,
             buttons_sign: 0,
             trail: [(0, 0); 64],
@@ -1875,6 +1929,10 @@ impl ObjCtx {
             ring_loss_timer: 0,
             ring_loss_frame: 0,
             conveyor_reversed: false,
+            player_on_object: false,
+            self_slot: -1,
+            mb_transfer_slot: -1,
+            mb_transfer_top: 0,
         }
     }
 
@@ -1902,8 +1960,11 @@ impl ObjCtx {
             osc_circ: self.osc_circ,
             player_gsp: self.player_gsp,
             player_airborne: self.player_airborne,
+            standing_fresh: self.standing_fresh,
+            stand_snap_lag: self.stand_snap_lag,
             player_teleporting: self.player_teleporting,
             zone: self.zone,
+            act: self.act,
             buttons: self.buttons,
             buttons_sign: self.buttons_sign,
             trail: self.trail,
@@ -1920,6 +1981,10 @@ impl ObjCtx {
             ring_loss_timer: self.ring_loss_timer,
             ring_loss_frame: self.ring_loss_frame,
             conveyor_reversed: self.conveyor_reversed,
+            player_on_object: self.player_on_object,
+            self_slot: self.self_slot,
+            mb_transfer_slot: self.mb_transfer_slot,
+            mb_transfer_top: self.mb_transfer_top,
         }
     }
 }
@@ -2399,6 +2464,44 @@ fn calc_angle(dx: i32, dy: i32, atan_table: &[u8]) -> u8 {
 
 /// Solid-object interaction shared by the block objects:
 /// stand on top (with carry), else side-hit at full width.
+/// $56 vertical-osc mover y change next tick
+/// (movers read osc_prev; next tick reads osc).
+fn mb_dy_next(obj: &Object, ctx: &ObjCtx) -> i32 {
+    let (idx, range) = match obj.extra[1] {
+        3 => (2usize, 64),
+        4 => (7usize, 128),
+        _ => return 0,
+    };
+    let off = |v: i32| {
+        let v = v.clamp(0, range);
+        if obj.render_flip_x {
+            range - v
+        } else {
+            v
+        }
+    };
+    -(off(ctx.osc[idx]) - off(ctx.osc_prev[idx]))
+}
+
+/// $2F oscillator mover y change next tick.
+fn mz_dy_next(obj: &Object, ctx: &ObjCtx) -> i32 {
+    let t = obj.subtype & 0x07;
+    if !(1..=4).contains(&t) {
+        return 0;
+    }
+    let idx = (t - 1) as usize;
+    let range = [32, 48, 64, 96][idx];
+    let off = |v: i32| {
+        let v = v.clamp(0, range);
+        if obj.subtype & 0x08 != 0 {
+            range - v
+        } else {
+            v
+        }
+    };
+    -(off(ctx.osc[idx]) - off(ctx.osc_prev[idx]))
+}
+
 fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
     if ctx.player_dead {
         return;
@@ -2413,15 +2516,131 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
     // feet>=top-4 accepted d3=0 once the platform
     // read osc_prev (326, not current-osc 327),
     // landing a tick early with fraction .191.
-    // Require d3>=1 for a fresh $56 landing;
-    // standing continuation feet=top-1+frac has
-    // d3=3+frac and is unaffected.
+    // Require d3>=1 for a fresh $56 landing while
+    // falling; standing continuation feet=top-1+frac
+    // has d3=3+frac and is unaffected. Ground-mode
+    // step-down d3=0 lands (ROM $FB00/$FBB0 window
+    // 0<=d3<16): capture SYZ pf1261 Sonic296.691
+    // ground friction vx-276->-264 lands $56 block
+    // 1888,351 y299.691, d3=0, vy0. Blocking it gave
+    // airborne vy56 pf1261 and a late landing
+    // pf1263 fraction .348 vx-276. The pf1202 block
+    // is the falling case (vy1920) only.
     let mb_landing_blocked = obj.id == ID_MOVING_BLOCK
+        && ctx.player_yvel_now > 0
         && ctx.player_y - obj.y_px()
             + 4
             + obj.height as i32
             + ctx.player_height
             <= 0;
+    if obj.id == ID_MOVING_BLOCK
+        && ctx.mb_transfer_slot >= 0
+        && ctx.mb_transfer_slot != ctx.self_slot
+        && standing_on(obj, ctx)
+    {
+        // Ownership lost this tick to an earlier-slot
+        // $56 transfer landing (ROM $FC2C clears this
+        // block's $25, so it runs fresh SolidObject
+        // axis resolution against Sonic's snapped
+        // position): capture SYZ pf1439 slot35
+        // (1952,414) lands Sonic y362.691, slot74
+        // (1888,411) then side-pushes him east
+        // x1928.797->1931.797 (dx40, hp3, vp6,
+        // velocity kept), pf1440 x1933.156 v348.
+        // Guest geometric continuation from slot74
+        // overwrote the transfer stand and lost the
+        // push (dx-3 sustained from pf1440).
+        let dx = ctx.player_x - obj.x_px();
+        let d1 = obj.width as i32 + 11;
+        let d2 = obj.height as i32 + ctx.player_height;
+        let py = ctx.mb_transfer_top - ctx.player_height;
+        let d3 = py - obj.y_px() + 4 + d2;
+        if dx != 0 && dx.abs() < d1 && d3 >= 0 && d3 < 2 * d2 {
+            let hp = d1 - dx.abs();
+            let vp = if d3 < d2 {
+                d3
+            } else {
+                2 * d2 - (d3 - 4)
+            };
+            if vp > hp && vp > 4 {
+                let push_x = if dx < 0 {
+                    obj.x_px() - d1
+                } else {
+                    obj.x_px() + d1
+                };
+                events.push(ObjEvent::SidePush { push_x });
+            }
+        }
+        return;
+    }
+    if obj.id == ID_MOVING_BLOCK
+        && ctx.player_airborne
+        && ctx.player_yvel_now > 0
+        && ctx.player_y - obj.y_px()
+            + 4
+            + obj.height as i32
+            + ctx.player_height
+            == -1
+        && (obj.x_px() - ctx.player_x).abs()
+            <= standing_span(obj)
+        && mb_dy_next(obj, ctx) == -1
+    {
+        // $56 falling landing at d3=-1 (ROM lag
+        // phase, as transfer above): capture SYZ
+        // pf1615 Sonic1897.922,423.973 vy336 over
+        // slot75 (1888,479->478), d3=-1; block
+        // moves up and lands him y426.973 before
+        // his next move, pf1616 ground friction
+        // vx-396->-384 x1896.422. Guest air step
+        // pf1616 landed y426.285 frac.285 vx-396,
+        // dg-12 and dy-0.688 sustained. Land now
+        // with snap -1 (block already moved).
+        // Scoped to the block moving up next tick
+        // (osc), so static-block d3=-1 falls keep
+        // the normal next-tick landing fraction.
+        obj.standing = true;
+        emit_stand(obj, ctx, events);
+        if let Some(ObjEvent::PlatformStand {
+            top_y, ..
+        }) = events.last_mut()
+        {
+            *top_y -= 256;
+        }
+        return;
+    }
+    if obj.id == ID_MOVING_BLOCK
+        && ctx.player_on_object
+        && !ctx.player_airborne
+        && ctx.player_yvel_now == 0
+        && ctx.player_y - obj.y_px()
+            + 4
+            + obj.height as i32
+            + ctx.player_height
+            == -1
+        && (obj.x_px() - ctx.player_x).abs()
+            <= standing_span(obj)
+    {
+        // $56 transfer landing at d3=-1 (ROM lag
+        // phase: SolidObject $FAD0 d3=-1 does not
+        // land, the block then moves 1px and lands
+        // Sonic before his next move): capture SYZ
+        // pf1439 Sonic1928.797,359.691 standing on
+        // slot74 (1888,411), slot35 (1952,415->414)
+        // lands him y362.691 feet381.691. Guest
+        // standing_on (feet>=top-4) missed by 0.309
+        // and transferred pf1442 dx-3. Snap one
+        // below the emit level, as if the block
+        // had already moved.
+        obj.standing = true;
+        emit_stand(obj, ctx, events);
+        if let Some(ObjEvent::PlatformStand {
+            top_y, ..
+        }) = events.last_mut()
+        {
+            *top_y -= 256;
+        }
+        return;
+    }
     if !mb_landing_blocked && standing_on(obj, ctx) {
         obj.standing = true;
         emit_stand(obj, ctx, events);
@@ -2638,6 +2857,8 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
     let mut idx = 0;
     while idx < MAX_OBJECTS {
         let mut delete = false;
+        let mut stood_2f = false;
+        let mut stood_2f_cont = false;
         match mgr.slots[idx] {
             Some(ref mut obj) => {
                 if obj.alive {
@@ -2656,6 +2877,8 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                         delete = true;
                     } else {
                         let ev0 = events.len();
+                        let slot_id = obj.id;
+                        ctx_owned.self_slot = idx as i32;
                         update_one(obj, &ctx_owned, events, &mut spawns, idx);
                         // Button presses feed the shared
                         // $FFF7E0 state other objects read
@@ -2682,6 +2905,54 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                                         .retain(|&v| v != idx);
                                 }
                             }
+                            if let ObjEvent::PlatformStand {
+                                reset_angle: true,
+                                continuation,
+                                ..
+                            } = events[ei]
+                            {
+                                stood_2f_cont = continuation;
+                                // $2F stand (reset_angle is
+                                // $2F-only): ownership
+                                // transfer below, after
+                                // this slot's borrow ends
+                                // and before the next slot
+                                // updates (ROM $FC2C).
+                                stood_2f = true;
+                            }
+                            if slot_id == ID_MOVING_BLOCK {
+                                if let ObjEvent::PlatformStand {
+                                    top_y, ..
+                                } = events[ei]
+                                {
+                                    // d3=-1 transfer
+                                    // landing (see
+                                    // solid_interact):
+                                    // record ownership
+                                    // for later slots.
+                                    if ctx_owned.player_on_object
+                                        && !ctx_owned
+                                            .player_airborne
+                                        && ctx_owned
+                                            .player_yvel_now
+                                            == 0
+                                        && ctx_owned.player_y
+                                            - obj.y_px()
+                                            + 4
+                                            + obj.height as i32
+                                            + ctx_owned
+                                                .player_height
+                                            == -1
+                                    {
+                                        ctx_owned
+                                            .mb_transfer_slot =
+                                            idx as i32;
+                                        ctx_owned
+                                            .mb_transfer_top =
+                                            top_y >> 8;
+                                    }
+                                }
+                            }
                             if let ObjEvent::ButtonHeld(v) = events[ei] {
                                 let bit = (v & 0x0F) as usize;
                                 if v & 0x40 != 0 {
@@ -2702,6 +2973,45 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                 }
             }
             None => {}
+        }
+        if stood_2f {
+            // Single-standing-slot ownership (ROM
+            // $3D/$FC2C): this $2F landing/continuation
+            // clears the previous owner's $25 standing
+            // flag (extra[1]), so a duplicate $2F later
+            // in slot order re-lands fresh this tick
+            // instead of emitting continuation top+1.
+            // Capture/MAME MZ pf758-760 duplicate
+            // slots38/39 (1440,543): final feet
+            // top-1+frac y475.586, guest continuation
+            // from both gave dy+1 sustained.
+            let prev = mgr.standing_owner;
+            if prev >= 0 && prev as usize != idx {
+                if let Some(Some(prev_obj)) =
+                    mgr.slots.get_mut(prev as usize)
+                {
+                    if prev_obj.id == ID_MZ_PLATFORM {
+                        prev_obj.extra[1] = 0;
+                        prev_obj.standing = false;
+                    }
+                }
+            }
+            mgr.standing_owner = idx as i32;
+            mgr.standing_fresh = !stood_2f_cont;
+            mgr.stand_snap_lag = !stood_2f_cont
+                && ctx_owned.player_airborne
+                && match mgr.slots.get(idx) {
+                    Some(Some(o)) => {
+                        o.subtype >> 4 == 2
+                            && ctx_owned.player_y - o.y_px()
+                                + 4
+                                + 48
+                                + ctx_owned.player_height
+                                == -1
+                            && mz_dy_next(o, &ctx_owned) == -1
+                    }
+                    _ => false,
+                };
         }
         if delete {
             mgr.slots[idx] = None;
@@ -2738,6 +3048,39 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
             };
             if parent_gone {
                 mgr.slots[i] = None;
+            }
+            i += 1;
+        }
+    }
+    // ROM $EDF2: a subtype-0 $4C geyser (spawned by
+    // a sliding $33 push block, $C15E) sets its
+    // parent block airborne (status bit1) with
+    // yvel $FA80. Guest: geyser extra[7] = parent
+    // slot+1, extra[6] = fire flag set in update.
+    {
+        let mut i = 0;
+        while i < MAX_OBJECTS {
+            let parent = match mgr.get(i) {
+                Some(o) if o.alive
+                    && o.id == ID_LAVA_GEYSER
+                    && o.subtype == 0
+                    && o.extra[6] == 1
+                    && o.extra[7] > 0 =>
+                {
+                    Some((o.extra[7] - 1) as usize)
+                }
+                _ => None,
+            };
+            if let Some(par) = parent {
+                if let Some(o) = mgr.get_mut(i) {
+                    o.extra[6] = 2;
+                }
+                if let Some(o) = mgr.get_mut(par) {
+                    if o.alive && o.id == ID_PUSH_BLOCK {
+                        o.extra[0] = 4;
+                        o.yvel = -0x580;
+                    }
+                }
             }
             i += 1;
         }
@@ -4229,6 +4572,33 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                         }
                     }
                 }
+                1 if obj.subtype == 0 => {
+                    // ROM routine 4 ($EE3E): subtype 0
+                    // runs anim 0 ($F214: dur2, 8 frames,
+                    // $FC) before routine 6 ($EDF2)
+                    // spawns the column and launches the
+                    // parent $33 block. ~24 frames.
+                    obj.extra[1] = 3;
+                    obj.extra[0] = 24;
+                }
+                3 => {
+                    obj.extra[0] -= 1;
+                    if obj.extra[0] <= 0 {
+                        obj.extra[1] = 2;
+                        obj.extra[6] = 1;
+                        let mut req = spawn_req(
+                            ID_LAVA_GEYSER_COLUMN,
+                            obj.x_px(),
+                            obj.y_px(),
+                            obj.subtype,
+                            0,
+                            0,
+                        );
+                        req.extra1 = 0;
+                        req.extra3 = obj.y_px() as i16;
+                        spawns.push(req);
+                    }
+                }
                 1 => {
                     obj.extra[1] = 2;
                     let mut req = spawn_req(
@@ -5481,6 +5851,64 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             {
                 obj.standing = !jump_continuation;
                 emit_stand(obj, ctx, events);
+                if jump_continuation && ctx.standing_fresh {
+                    // Duplicate-$2F owner last stood via
+                    // fresh landing (feet=top-1+frac,
+                    // MZ pf760 y476.586 plat544): jump
+                    // snap target is that feet level,
+                    // not continuation top+frac. Guest
+                    // continuation snap gave dy+1 for
+                    // the whole pf762+ jump arc; capture
+                    // pf762 y475.086 = jump move from
+                    // fresh feet. Single-$2F pf491
+                    // owner last stood via continuation
+                    // and keeps the +1 snap (plat654,
+                    // y592.152).
+                    if let Some(ObjEvent::PlatformStand {
+                        top_y,
+                        ..
+                    }) = events.last_mut()
+                    {
+                        *top_y -= 256;
+                    }
+                }
+                if obj.id == ID_MZ_PLATFORM
+                    && obj.subtype >> 4 == 2
+                    && !jump_continuation
+                    && ((obj.extra[1] == 0
+                        && ctx.player_airborne
+                        && ctx.player_y - obj.y_px()
+                            + 4
+                            + 48
+                            + ctx.player_height
+                            == -1
+                        && mz_dy_next(obj, ctx) == -1)
+                        || (obj.extra[1] != 0
+                            && ctx.stand_snap_lag))
+                {
+                    // $2F frame2 landing at d3=-1
+                    // (ROM $FA62 d2=$30: d3=py-oy+4+
+                    // 48+19; lag phase platform moves
+                    // up 1px and lands Sonic before
+                    // his next move): capture MZ
+                    // pf1001 Sonic1966.152,391.172
+                    // vy913 over platform1952,463,
+                    // d3=-1, landed y394.172 feet
+                    // 413.172; guest standing_on
+                    // landed pf1001 at plat463 level
+                    // y395.172 dy+1. Snap -1 on the
+                    // landing and once on the next
+                    // continuation (pf1002 plat462
+                    // continuation feet413.172, guest
+                    // 414.172); pf1003 normal.
+                    if let Some(ObjEvent::PlatformStand {
+                        top_y,
+                        ..
+                    }) = events.last_mut()
+                    {
+                        *top_y -= 256;
+                    }
+                }
             } else {
                 side_hit(obj, ctx, events);
             }
@@ -6407,45 +6835,162 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     0x42B8
                 };
             }
+            // ROM state machine (v149 decode):
+            // extra[0] 0 normal push/solid, 1 launched
+            // (routine6 $C1F2: xvel +-4px/f, align x
+            // to 16, save xvel in $30), 2 falling
+            // (routine4 $C1AA: gravity $18, FindFloor;
+            // landing block id >= $16A = lava ->
+            // xvel = $30>>3, $32 sliding flag), 3
+            // sliding/sinking ($C046: slide until wall,
+            // then sink $2001/65536 = 0.125px/f for
+            // 160f = 32px, delete/reset), 4 geyser-
+            // launched airborne ($EDF2 yvel $FA80,
+            // gravity, land on lava -> slide again).
+            // Pushed over an edge (floor dist > 4,
+            // subtype bit7 clear, $C2B4-$C2D8) enters
+            // state 1. extra[7] = floor block id
+            // (sonic.rs probe), extra[1] = saved $30
+            // xvel / geyser spawn latch in state>=3,
+            // timer = sink frames.
             let floor_dist = obj.extra[6] as i32;
-            if floor_dist > 0 {
-                obj.yvel += 0x18;
-                let dy = obj.yvel.min(floor_dist << 8);
-                obj.y += dy;
-                obj.dy = dy;
-                if dy >= floor_dist << 8 {
-                    obj.yvel = 0;
+            let state = obj.extra[0];
+            if state == 1 {
+                obj.x += obj.xvel;
+                obj.dx = obj.xvel;
+                if obj.x_px() & 0x0C == 0 {
+                    let aligned = obj.x_px() & !0x0F;
+                    obj.dx += (aligned << 8) - obj.x;
+                    obj.x = aligned << 8;
+                    obj.extra[1] = obj.xvel as i16;
+                    obj.xvel = 0;
+                    obj.extra[0] = 2;
+                }
+            } else if state == 3 {
+                if obj.xvel != 0 {
+                    let wall = if obj.xvel > 0 {
+                        obj.extra[4] as i32
+                    } else {
+                        obj.extra[5] as i32
+                    } + 11;
+                    if wall <= 0 {
+                        obj.xvel = 0;
+                    } else {
+                        let dx =
+                            obj.xvel.clamp(-(wall << 8), wall << 8);
+                        obj.x += dx;
+                        obj.dx = dx;
+                    }
+                } else {
+                    obj.y += 0x20;
+                    obj.dy = 0x20;
+                    obj.timer += 1;
+                    if obj.timer >= 160 {
+                        let ox = obj.extra[2] as i32;
+                        if ox < ctx.camera_x - 192
+                            || ox > ctx.camera_x + 640
+                        {
+                            obj.x = ox << 8;
+                            obj.y = (obj.extra[3] as i32) << 8;
+                            obj.extra[0] = 0;
+                            obj.extra[1] = 0;
+                            obj.status = 0;
+                            obj.timer = 0;
+                            obj.xvel = 0;
+                            obj.yvel = 0;
+                        } else {
+                            obj.alive = false;
+                        }
+                    }
                 }
             } else {
-                obj.yvel = 0;
-                if floor_dist < 0 && floor_dist >= -16 {
-                    obj.y += floor_dist << 8;
-                    obj.dy = floor_dist << 8;
+                // States 0/2/4: gravity to floor probe.
+                // State 4 also keeps sliding xvel
+                // (SpeedToPos, $C046).
+                if state == 4 && obj.xvel != 0 {
+                    obj.x += obj.xvel;
+                    obj.dx = obj.xvel;
+                }
+                if floor_dist > 0 || state == 4 {
+                    obj.yvel += 0x18;
+                    let dy = if floor_dist > 0 {
+                        obj.yvel.min(floor_dist << 8)
+                    } else {
+                        obj.yvel
+                    };
+                    obj.y += dy;
+                    obj.dy = dy;
+                    if floor_dist > 0 && dy >= floor_dist << 8 {
+                        obj.yvel = 0;
+                        if state == 2 || state == 4 {
+                            if obj.extra[7] >= 0x16A {
+                                obj.xvel =
+                                    (obj.extra[1] as i32) >> 3;
+                                obj.extra[0] = 3;
+                                obj.timer = 0;
+                            } else {
+                                obj.extra[0] = 0;
+                                obj.xvel = 0;
+                            }
+                        }
+                    }
+                } else {
+                    obj.yvel = 0;
+                    if floor_dist < 0 && floor_dist >= -16 {
+                        obj.y += floor_dist << 8;
+                        obj.dy = floor_dist << 8;
+                    }
+                    if state == 2 || state == 4 {
+                        if obj.extra[7] >= 0x16A {
+                            obj.xvel = (obj.extra[1] as i32) >> 3;
+                            obj.extra[0] = 3;
+                            obj.timer = 0;
+                        } else {
+                            obj.extra[0] = 0;
+                            obj.xvel = 0;
+                        }
+                    }
                 }
             }
-            if obj.xvel != 0 {
-                // Sliding after a push/fall (routine 4).
-                let wall = if obj.xvel > 0 {
-                    obj.extra[4] as i32
-                } else {
-                    obj.extra[5] as i32
+            // ROM $C11A: sliding/sinking/launched block
+            // at act-specific x spawns a subtype-0 $4C
+            // lava geyser at x+-32, y+16, parent = this
+            // block. MZ3 ($0202): x $560/$5C0, +32.
+            // MZ2 ($0201): x $DD0/$CC0/$BA0, -32.
+            if obj.extra[0] >= 3 && ctx.zone == 2 {
+                let (xs, off): (&[i32], i32) = match ctx.act {
+                    2 => (&[0x560, 0x5C0], 32),
+                    1 => (&[0xBA0, 0xCC0, 0xDD0], -32),
+                    _ => (&[], 0),
                 };
-                if wall <= 0 {
-                    obj.xvel = 0;
-                } else {
-                    let dx = obj.xvel.clamp(-(wall << 8), wall << 8);
-                    obj.x += dx;
-                    obj.dx = dx;
-                    obj.xvel -= obj.xvel.signum() * 0x10;
-                    if obj.xvel.abs() < 0x10 {
-                        obj.xvel = 0;
+                let mut i = 0;
+                while i < xs.len() {
+                    // Spawn latch: status bits 4.. (one
+                    // per table x; ROM has no latch but
+                    // x repeats at 0.5px/f, which would
+                    // double-spawn the geyser).
+                    if obj.x_px() == xs[i]
+                        && obj.status & (0x10 << i) == 0
+                    {
+                        obj.status |= 0x10 << i;
+                        let mut req = spawn_req(
+                            ID_LAVA_GEYSER,
+                            obj.x_px() + off,
+                            obj.y_px() + 16,
+                            0,
+                            0,
+                            0,
+                        );
+                        req.extra7 = slot as i16 + 1;
+                        spawns.push(req);
                     }
+                    i += 1;
                 }
             }
             if !ctx.player_dead && standing_on(obj, ctx) {
                 obj.standing = true;
                 emit_stand(obj, ctx, events);
-            } else if !ctx.player_dead {
+            } else if !ctx.player_dead && obj.extra[0] == 0 {
                 let dx = ctx.player_x - obj.x_px();
                 let hit = side_hit_w_incl(obj, ctx, events, obj.width as i32, true);
                 // Pushing: grounded player moving into the
@@ -6463,6 +7008,15 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     if wall > 1 {
                         obj.x += dir << 8;
                         obj.dx = dir << 8;
+                        // ROM $C2B4: subtype bit7 clear and
+                        // floor dist > 4 after the push:
+                        // launch at 4px/f (routine 6).
+                        if obj.subtype & 0x80 == 0
+                            && floor_dist > 4
+                        {
+                            obj.xvel = dir * 0x400;
+                            obj.extra[0] = 1;
+                        }
                     }
                 }
             }
@@ -9704,6 +10258,84 @@ mod tests {
 
 
     #[test]
+    fn push_block_lava_slide_geyser_launch() {
+        // ROM $C2B4/$C1F2/$C1AA/$C046/$C11A/$EDF2
+        // (v149): MZ3 $33@752,1680 pushed east over
+        // the ledge launches 4px/f, aligns to 16,
+        // falls onto lava (block id $16C >= $16A),
+        // slides east 0.5px/f, at x=$560 spawns a
+        // subtype-0 $4C geyser at +32 which launches
+        // the block with yvel $FA80.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_PUSH_BLOCK, 752, 1680, 0).unwrap();
+        let mut ctx = ctx_at(752 - 26, 1680);
+        ctx.zone = 2;
+        ctx.act = 2;
+        ctx.camera_x = 700;
+        ctx.camera_y = 1600;
+        ctx.player_xvel = 0x100;
+        let mut events: Vec<ObjEvent> = Vec::new();
+        if let Some(o) = mgr.get_mut(idx) {
+            o.extra[4] = 512;
+            o.extra[5] = 512;
+            o.extra[6] = 8;
+            o.extra[7] = 0x16C;
+        }
+        update_objects(&mut mgr, &ctx, &mut events);
+        let o = mgr.get(idx).unwrap();
+        assert_eq!((o.extra[0], o.xvel), (1, 0x400));
+        // Ride it: player stands on top, floor probe
+        // tracks lava surface bottom y=1743.
+        let mut min_y = 9999;
+        let mut saw_slide = false;
+        let mut saw_geyser = false;
+        for _ in 0..4000 {
+            let (bx, by) = {
+                let o = mgr.get(idx).unwrap();
+                (o.x_px(), o.y_px())
+            };
+            ctx.player_x = bx;
+            ctx.player_y = by - 36;
+            ctx.player_xvel = 0;
+            ctx.camera_x = bx - 160;
+            ctx.camera_y = by - 112;
+            if let Some(o) = mgr.get_mut(idx) {
+                o.extra[4] = 512;
+                o.extra[5] = 512;
+                o.extra[6] =
+                    (1743 - (o.y_px() + 17)).clamp(-16, 512) as i16;
+                o.extra[7] = 0x16C;
+            }
+            events.clear();
+            update_objects(&mut mgr, &ctx, &mut events);
+            let o = mgr.get(idx).unwrap();
+            if o.extra[0] == 3 && o.xvel == 0x80 {
+                saw_slide = true;
+            }
+            if o.y_px() < min_y {
+                min_y = o.y_px();
+            }
+            for i in 0..MAX_OBJECTS {
+                if let Some(g) = mgr.get(i) {
+                    if g.id == ID_LAVA_GEYSER && g.subtype == 0 {
+                        saw_geyser = true;
+                    }
+                }
+            }
+            if saw_geyser && o.extra[0] == 4 {
+                // Let it rise to apex then stop.
+                if o.yvel >= 0 {
+                    break;
+                }
+            }
+        }
+        assert!(saw_slide);
+        assert!(saw_geyser);
+        // Launched from lava y~1726, apex >100px up.
+        assert!(min_y < 1626, "min_y {min_y}");
+    }
+
+    #[test]
     fn lava_wall_trigger_chase_stop_and_child() {
         // ROM $F05E: MZ2 placement 592,1472.
         let mut mgr = ObjectManager::new();
@@ -10520,6 +11152,9 @@ impl Clone for ObjectManager {
             ring_loss_accum: self.ring_loss_accum,
             conveyor_reversed: self.conveyor_reversed,
             slid_blocks: self.slid_blocks.clone(),
+            standing_owner: self.standing_owner,
+            standing_fresh: self.standing_fresh,
+            stand_snap_lag: self.stand_snap_lag,
         }
     }
 }
@@ -10586,8 +11221,11 @@ impl Clone for ObjCtx {
             osc_circ: self.osc_circ.clone(),
             player_gsp: self.player_gsp,
             player_airborne: self.player_airborne,
+            standing_fresh: self.standing_fresh,
+            stand_snap_lag: self.stand_snap_lag,
             player_teleporting: self.player_teleporting,
             zone: self.zone,
+            act: self.act,
             buttons: self.buttons,
             buttons_sign: self.buttons_sign,
             trail: self.trail,
@@ -10604,6 +11242,10 @@ impl Clone for ObjCtx {
             ring_loss_timer: self.ring_loss_timer,
             ring_loss_frame: self.ring_loss_frame,
             conveyor_reversed: self.conveyor_reversed,
+            player_on_object: self.player_on_object,
+            self_slot: self.self_slot,
+            mb_transfer_slot: self.mb_transfer_slot,
+            mb_transfer_top: self.mb_transfer_top,
         }
     }
 }
