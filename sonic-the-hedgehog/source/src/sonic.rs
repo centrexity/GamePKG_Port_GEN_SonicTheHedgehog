@@ -2383,6 +2383,7 @@ impl Sonic {
         ctx.player_dead = self.player.dead;
         ctx.player_rings = self.player.rings;
         ctx.player_invincible = self.player.invincible_timer > 0;
+        ctx.player_hurt_timer = self.player.hurt_timer;
         ctx.player_shield = self.player.shield;
         ctx.player_gsp = self.player.gsp;
         ctx.player_airborne = self.player.airborne;

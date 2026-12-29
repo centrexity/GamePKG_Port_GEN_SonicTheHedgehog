@@ -5339,3 +5339,11 @@ Integration screen16/20->14/20 (MZ1/MZ3 invalidated); lanes D/E replanned deaths
 Acts15+giant screen16/20 deaths0 (failing LZ1 LZ2 LZ3 SLZ3).
 Verification phase-v154/verify/final-verify.log: tests237+1 both, host0, rom19/19, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ1235 SYZ1564 last1994, frametimes mean1.902-1.948 hash66af75db run2 zero>10, runs1/3 non-repeating host spikes worst12.770/24.634.
 **Honest completeness: not complete, screen16/20. Open LZ1/2/3 SLZ3, demo nonexact residuals/rings, asymmetric-span per-id widening evidence, residuals, no signed package/catalog. Checkpoint push-ready; not 100%.**
+
+## Phase v155 (2026-12-29, v154 pushed b6c8170)
+Lane B: ring collect blocked hurt-timer>=$5A (ROM $1AEE4) MZ rings26->14=capture; $56 d3=-1 transfer scoped mb_dy_next==-1 SYZ exact1564->1570; asymmetric standing span widened $30/$31/$32/$56 (ROM SolidObject dx[-d1,d1-1]). Demos GHZ1377 MZ1235 SYZ1570 last1994.
+Lanes A/C no completions: LZ1 clean5365 west-chamber4618, LZ2 2805,492 south-pocket2741, LZ3 4341 button1168 branch, SLZ3 2805,886 $60 ledge572,334.
+Integration screen16/20->8/20 (ring gate invalidated MZ2/MZ3/SYZ1/SYZ3/SBZ1/SBZ2/SBZ3/giant); lanes D-G replanned all deaths0 (SBZ2 via s3 tube route maxrings29, giant r59 ss1).
+Acts15+giant screen16/20 deaths0 (failing LZ1 LZ2 LZ3 SLZ3).
+Verification phase-v155/verify/final-verify.log: tests239+1 both, host0, rom19/19, boot600 740e966b/ec379659 x2, demos above, frametimes mean1.850-1.878 zero>10 x3 worst4.856 hash66af75db.
+**Honest completeness: not complete, screen16/20. Open LZ1/2/3 SLZ3, demo nonexact snapshot residuals, object/anim/audio approximations, no signed package/catalog. Checkpoint push-ready; not 100%.**

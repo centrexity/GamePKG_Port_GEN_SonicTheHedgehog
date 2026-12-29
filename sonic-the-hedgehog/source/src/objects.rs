@@ -1784,6 +1784,12 @@ pub struct ObjCtx {
     pub player_xvel: i32,
     pub player_rings: u16,
     pub player_invincible: bool,
+    /// Post-hurt invulnerable timer (ROM Sonic $30,
+    /// $78 held through hurt flight, then counts down).
+    /// ReactToItem $1AEE4: type-$40 collectibles
+    /// (ring/scattered ring col $47) are not collected
+    /// while this is >= $5A.
+    pub player_hurt_timer: u16,
     /// Shield powerup active; the $38 shield object
     /// deletes itself when this clears (hurt).
     pub player_shield: bool,
@@ -1900,6 +1906,7 @@ impl ObjCtx {
             player_xvel: 0,
             player_rings: 0,
             player_invincible: false,
+            player_hurt_timer: 0,
             player_shield: false,
             boss_defeated: true,
             osc: [0; 8],
@@ -1952,6 +1959,7 @@ impl ObjCtx {
             player_xvel: self.player_xvel,
             player_rings: self.player_rings,
             player_invincible: self.player_invincible,
+            player_hurt_timer: self.player_hurt_timer,
             player_shield: self.player_shield,
             boss_defeated: self.boss_defeated,
             osc: self.osc,
@@ -2238,12 +2246,26 @@ pub fn standing_span(obj: &Object) -> i32 {
 /// further ground step to gsp-834 before airborne;
 /// the symmetric span width+10 dropped him at
 /// pf1618 (air vx-822, gravity pf1619) a step
-/// early. Other ids keep the symmetric span (the
-/// same ROM form is unproven per-id here; $56
-/// already carries width+11).
+/// early. $30/$31/$32/$56 share the form via
+/// SolidObject $F9D6 (see below); other ids keep
+/// the symmetric span.
 pub fn standing_dx_ok(obj: &Object, player_x: i32) -> bool {
     let dx = player_x - obj.x_px();
-    if obj.id == ID_MZ_PLATFORM {
+    if matches!(
+        obj.id,
+        ID_MZ_PLATFORM
+            | ID_MZ_PLATFORM2
+            | ID_MZ_BLOCK
+            | ID_BUTTON
+            | ID_MOVING_BLOCK
+    ) {
+        // ROM SolidObject standing continuation
+        // $F9D6 (all four callers pass d1=width+11:
+        // $30 $B490 d1=$2B width32, $31 $B7A2
+        // d1=$19+11, $32 button $BD7C d1=$1B
+        // width16, $56 $1039C d1=$19+11; $2F via
+        // $75C0): d0=dx_word+d1, stay iff
+        // 0 <= d0 < 2*d1, i.e. dx in [-d1, d1-1].
         let d1 = obj.width as i32 + 11;
         dx >= -d1 && dx < d1
     } else {
@@ -2643,6 +2665,7 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
             == -1
         && (obj.x_px() - ctx.player_x).abs()
             <= standing_span(obj)
+        && mb_dy_next(obj, ctx) == -1
     {
         // $56 transfer landing at d3=-1 (ROM lag
         // phase: SolidObject $FAD0 d3=-1 does not
@@ -2654,7 +2677,16 @@ fn solid_interact(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
         // standing_on (feet>=top-4) missed by 0.309
         // and transferred pf1442 dx-3. Snap one
         // below the emit level, as if the block
-        // had already moved.
+        // had already moved. Scoped to the block
+        // moving up next tick (mb_dy_next==-1, as
+        // the falling d3=-1 case above): unscoped,
+        // SYZ pf1257 Sonic1910.234,296.691 standing
+        // on $56 (1952,348) transferred early to
+        // (1888,352) at d3=-1 (y299.691/300.691
+        // pf1257-60, capture stays y296.691 until
+        // the block moves up pf1261, exact y299.691)
+        // and flickered pf1435/1437 y362.691 vs
+        // capture y359.691 before the pf1439 move.
         obj.standing = true;
         emit_stand(obj, ctx, events);
         if let Some(ObjEvent::PlatformStand {
@@ -3317,7 +3349,12 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                 return;
             }
             obj.frame = ((ctx.frame / 8) % 4) as u8;
-            if !ctx.player_dead && overlaps(obj, ctx) {
+            // ReactToItem $1AEE4 col $47: no collect
+            // while hurt timer ($30) >= $5A.
+            if !ctx.player_dead
+                && ctx.player_hurt_timer < 0x5A
+                && overlaps(obj, ctx)
+            {
                 events.push(ObjEvent::RingCollected);
                 obj.routine = 4;
                 obj.extra[0] = 0;
@@ -3330,9 +3367,12 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
             // routine8 delete). No lifespan timer or
             // blink of its own: delete when global
             // $FFFEC6 == 0 or y > camera_y + $E0.
-            // Collectible immediately (collision $47);
-            // the old 30f uncollectible window and
-            // 255f per-ring timer were invented.
+            // Collision $47, but ReactToItem $1AEE4
+            // blocks type-$40 collection while Sonic's
+            // hurt timer ($30, set $78) is >= $5A: MZ
+            // demo pf810 hurt, pf811 scatter moves,
+            // capture rings stay 0 (guest recollected
+            // all 12 at pf812 before this gate).
             if obj.routine == 4 {
                 obj.extra[1] += 1;
                 let step = obj.extra[1] as i32;
@@ -3374,7 +3414,10 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                 obj.alive = false;
                 return;
             }
-            if !ctx.player_dead && overlaps(obj, ctx) {
+            if !ctx.player_dead
+                && ctx.player_hurt_timer < 0x5A
+                && overlaps(obj, ctx)
+            {
                 events.push(ObjEvent::RingCollected);
                 obj.routine = 4;
                 obj.extra[1] = 0;
@@ -8939,6 +8982,35 @@ mod tests {
     }
 
     #[test]
+    fn ring_collect_blocked_while_hurt_timer_ge_5a() {
+        // ReactToItem $1AEE4: col $47 type-$40 collect
+        // only when Sonic hurt timer ($30) < $5A.
+        // MZ demo pf810 hurt (timer $78), pf812 guest
+        // recollected all 12 scattered rings; capture
+        // rings stay 0.
+        for id in [ID_RING, ID_RING_LOSS] {
+            for (timer, want) in [(0x78u16, false), (0x5A, false), (0x59, true)] {
+                let mut mgr = ObjectManager::new();
+                mgr.reset_ring_loss();
+                let idx = mgr.spawn(id, 100, 100, 0).unwrap();
+                let mut ctx = ctx_at(100, 100);
+                ctx.camera_y = 0;
+                ctx.player_hurt_timer = timer;
+                // $37 init frame first; $25 collects
+                // on the first update.
+                let mut events: Vec<ObjEvent> = Vec::new();
+                update_objects(&mut mgr, &ctx, &mut events);
+                update_objects(&mut mgr, &ctx, &mut events);
+                let got = events
+                    .iter()
+                    .any(|e| matches!(e, ObjEvent::RingCollected));
+                assert_eq!(got, want, "id {id:02x} timer {timer}");
+                let _ = idx;
+            }
+        }
+    }
+
+    #[test]
     fn bridge_segments_dip_standing_v72() {
         // ROM $7328: count12 span dx[-104,88), centre
         // dip at angle$40 seg6: ((255+1)*12*256)>>16
@@ -10050,6 +10122,31 @@ mod tests {
                 stands,
                 "player_x {player_x}"
             );
+        }
+    }
+
+    #[test]
+    fn solidobject_standing_span_asymmetric_30_31_32_56() {
+        // ROM SolidObject $F9D6 standing continuation:
+        // d0=dx_word+d1, stay iff 0<=d0<2*d1.
+        // d1=width+11: $30 $B490 d1=$2B (width32),
+        // $31 $B7A2 d1=$19+11, $32 button $BD7C
+        // d1=$1B (width16), $56 $1039C d1=$19+11.
+        // West dx=-d1 stands, east dx=+d1 leaves.
+        for (id, subtype) in [
+            (ID_MZ_PLATFORM2, 0u8),
+            (ID_MZ_BLOCK, 0),
+            (ID_BUTTON, 0),
+            (ID_MOVING_BLOCK, 0x13),
+        ] {
+            let mut mgr = ObjectManager::new();
+            let a = mgr.spawn(id, 1000, 1000, subtype).unwrap();
+            let o = mgr.get(a).unwrap();
+            let d1 = o.width as i32 + 11;
+            assert!(standing_dx_ok(o, 1000 - d1), "id {id:02x} west");
+            assert!(!standing_dx_ok(o, 999 - d1), "id {id:02x} west-1");
+            assert!(standing_dx_ok(o, 999 + d1), "id {id:02x} east-1");
+            assert!(!standing_dx_ok(o, 1000 + d1), "id {id:02x} east");
         }
     }
 
@@ -11555,6 +11652,7 @@ impl Clone for ObjCtx {
             player_xvel: self.player_xvel.clone(),
             player_rings: self.player_rings.clone(),
             player_invincible: self.player_invincible.clone(),
+            player_hurt_timer: self.player_hurt_timer.clone(),
             player_shield: self.player_shield.clone(),
             boss_defeated: self.boss_defeated.clone(),
             osc: self.osc.clone(),
