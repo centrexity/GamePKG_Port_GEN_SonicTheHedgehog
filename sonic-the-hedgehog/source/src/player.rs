@@ -723,43 +723,23 @@ impl Player {
     }
 
     fn update_ground<G: Ground>(&mut self, pad: &PadInput, prev_pad: &PadInput, ground: &G) {
-        let prev_xvel = self.xvel;
-        let prev_yvel = self.yvel;
         self.skidding = false;
         self.pushing = false;
 
-        // Slip off slopes/walls/ceilings at low ground
-        // speed. Capture MZ pf1060 angle $20 gsp631
-        // (<640) ground step vx446 vy446, pf1061 same
-        // x/y/vx/vy airborne gsp0 angle $20 retained;
-        // port stayed grounded gsp641+ and diverged.
-        // Flat quadrant is $E0-$1F (see land): $E0
-        // up-slope does not repel, $20 down-slope does
-        // (capture MZ pf1060). v18 inclusive $E0 broke
-        // synthetic 45-degree up-slope tests.
-        if self.control_lock == 0
-            && self.angle >= 0x20
-            && self.angle < 0xE0
-            && self.gsp.abs() < SLOPE_FALL_SPEED
-        {
-            let sin = sin256(self.angle);
-            let cos = cos256(self.angle);
-            self.xvel = (self.gsp * cos) >> 8;
-            self.yvel = (self.gsp * sin) >> 8;
-            self.gsp = 0;
-            self.airborne = true;
-            self.control_lock = CONTROL_LOCK_FRAMES;
-            return;
-        }
-
-        // Lock decrements before the locked check:
-        // capture MZ pf1092 lock1 dgsp22 (slope only),
-        // pf1093 lock0 dgsp34 (slope22+accel12);
-        // checking before decrement expired port
-        // lock one step late.
-        if self.control_lock > 0 {
-            self.control_lock -= 1;
-        }
+        // ROM ground order $12E18: jump $133EA, slope
+        // $134D4, input/friction/projection $12EB0,
+        // roll-enter $13384, $13304, SpeedToPos $D5DE,
+        // AnglePos $145EE, slip/lock $13546 last.
+        // $12EC4 tests $3E lock before $13546
+        // decrements it at the end of the tick.
+        // Capture/MAME tap MZ pf1060-73: Left braking
+        // step g737->631 moves vx446, slip sets
+        // airborne/gsp0/lock30 at its end ($13570);
+        // idle steps then run air,air,ground568..668
+        // (13 idle routines, pair63 rawDur12+1) before
+        // Right g690. Guest slip-at-start consumed the
+        // first idle tick as a no-move slip tick and
+        // reached Right at g658 (dg-10, pf1073).
         let locked = self.control_lock > 0;
 
         // Jump (button edge) BEFORE slope factor /
@@ -913,29 +893,8 @@ impl Player {
         // at angle $10 with gsp4452 (projection 4384).
         self.xvel = clamp((self.gsp * cos) >> 8, -4096, 4096);
         self.yvel = (self.gsp * sin) >> 8;
-        // Steep-slope lock direction-held move uses
-        // previous velocity: capture MZ pf1074 Right
-        // lock angle32 stored vx487, move465;
-        // pf1075 stored503, move487; position offset
-        // grew31 raw/2 steps in port otherwise.
-        if locked
-            && !self.rolling
-            && self.angle >= 0x20
-            && self.angle <= 0x5F
-            && (pad.left ^ pad.right)
-        {
-            self.x += prev_xvel;
-            self.y += prev_yvel;
-        } else {
-            self.x += self.xvel;
-            self.y += self.yvel;
-        }
-        // No extra steep-slope net after the move:
-        // capture MZ pf1073 stored gsp668 is snapshot
-        // phase (gsp one step ahead of pos/vx465);
-        // physics gsp658 (slope22-friction12) reconverges
-        // pf1098 g1250/pf1108 g1370 and route maxx3957
-        // r14 final y1004, extra+10 poisoned ledge pf1146.
+        self.x += self.xvel;
+        self.y += self.yvel;
         // Wall sensor at centre height. Skipped on slopes:
         // the original gates wall checks by angle quadrant,
         // and a centre-height point legitimately sits inside
@@ -980,11 +939,13 @@ impl Player {
 
         if self.on_object {
             self.balancing = false;
+            self.slope_slip_lock();
             return;
         }
         if self.leave_grace > 0 {
             self.leave_grace -= 1;
             self.balancing = false;
+            self.slope_slip_lock();
             return;
         }
 
@@ -1055,11 +1016,24 @@ impl Player {
             ang
         };
         if dist > GROUND_STICK {
-            // Walked/rolled off a ledge.
+            // Walked/rolled off a ledge. ROM AnglePos
+            // $14750 sets angle from the chosen sensor
+            // (odd/sentinel angle -> old quadrant
+            // centre (ang+$20)&$C0) before the dist>14
+            // airborne check, so the leave tick already
+            // carries the new angle: capture GHZ pf674
+            // angle $CC->$C0 airborne, SYZ pf858-59
+            // $88->$80 then air-rotate $82; guest
+            // retained $CC/$88 and air angle stayed
+            // +12/+8 ahead for the whole arc (pos/v/g
+            // exact). vx/vy keep the old-angle
+            // projection from $12EB0.
             self.airborne = true;
             self.jumping = false;
             self.xvel = (self.gsp * cos256(self.angle)) >> 8;
             self.yvel = (self.gsp * sin256(self.angle)) >> 8;
+            self.angle = ang;
+            self.slope_slip_lock();
             return;
         }
         // ROM AnglePos snaps only within -14..=+14; a
@@ -1074,6 +1048,33 @@ impl Player {
             }
         }
         self.angle = ang;
+        self.slope_slip_lock();
+    }
+
+    /// ROM $13546, last in ground/roll routines
+    /// ($12E36/$12E80), after AnglePos: lock
+    /// decrements here, not at tick start; with no
+    /// lock, a steep angle (flat quadrant $E0-$1F
+    /// excluded, (ang+$20)&$C0) below $280 gsp slips:
+    /// gsp=0, airborne, lock30, vx/vy retained from
+    /// this tick's projection (tap MZ pf1060 vx446).
+    /// ROM also returns early if $38(a0) is set;
+    /// guest has no proven $38 equivalent, so that
+    /// gate is not modelled here.
+    fn slope_slip_lock(&mut self) {
+        if self.control_lock > 0 {
+            self.control_lock -= 1;
+            return;
+        }
+        if self.angle >= 0x20
+            && self.angle < 0xE0
+            && self.gsp.abs() < SLOPE_FALL_SPEED
+        {
+            self.gsp = 0;
+            self.airborne = true;
+            self.jumping = false;
+            self.control_lock = CONTROL_LOCK_FRAMES;
+        }
     }
 
     fn update_air<G: Ground>(&mut self, pad: &PadInput, ground: &G) {
@@ -1563,18 +1564,23 @@ mod tests {
 
     #[test]
     fn slope_slip_boundary_e0_flat_20_repel() {
-        // Capture MZ pf1060-61: angle $20, gsp631 slips
-        // airborne, angle retained, lock set.
+        // Capture/tap MZ pf1060: angle $20, Left braking
+        // gsp737 -> slope759 -> brake631, move vx446,
+        // then ROM $13546 slip at tick end: airborne,
+        // angle/vx retained, gsp0, lock30.
         let g = Slope { angle: 0x20 };
         let mut s = Player::new(100, 100);
         s.angle = 0x20;
-        s.gsp = 631;
-        let pad = PadInput::new();
+        s.gsp = 737;
+        let mut pad = PadInput::new();
+        pad.left = true;
         s.update(&pad, &pad, &g);
         assert!(s.airborne);
         assert_eq!(s.angle, 0x20);
         assert_eq!(s.gsp, 0);
-        assert!(s.control_lock > 0);
+        assert_eq!(s.xvel, 446);
+        assert_eq!(s.control_lock, 30);
+        let pad = PadInput::new();
         // $E0 is flat-quadrant boundary: no repel.
         let g2 = Slope { angle: 0xE0 };
         let mut t = Player::new(100, 100);
@@ -1594,9 +1600,9 @@ mod tests {
 
     #[test]
     fn steep_slope_lock_idle_net_slope_minus_friction() {
-        // Capture MZ pf1073: angle $20 gsp648 lock,
+        // Tap MZ pf1072-73: angle $20 gsp648 lock,
         // idle step net +10 (slope22-friction12) to
-        // 658, not stored-snapshot 668.
+        // 658, next idle step to 668 before Right.
         let g = Slope { angle: 0x20 };
         let mut s = Player::new(100, 100);
         s.angle = 0x20;
@@ -1605,6 +1611,8 @@ mod tests {
         let pad = PadInput::new();
         s.update(&pad, &pad, &g);
         assert_eq!(s.gsp, 658);
+        // Lock decrements at tick end (ROM $13582).
+        assert_eq!(s.control_lock, 19);
     }
 
     #[test]

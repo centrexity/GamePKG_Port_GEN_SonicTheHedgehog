@@ -5304,3 +5304,12 @@ Integration collapsed screen12/20->1/20 (landing physics invalidated records); r
 Acts12+giant screen13/20 deaths0 replay-verified (+1 vs v149, +4 vs v148; passing GHZ1/2/3 MZ2 SYZ1 SYZ2+giant SLZ1 SLZ2 SBZ1 SBZ2 SBZ3 FZ).
 Verification phase-v150/verify/final-verify.log: tests231+1 both, host0, rom19/19 PLC189 music19 SFX49 DAC3 attr125, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ618 SYZ1564, frametimes mean1.887-1.946 hash66af75db runs1-2 zero>10 run3 two non-repeating host spikes worst31.761, greps comments only, ROM MD5 ok.
 **Honest completeness: not complete, screen13/20. Open MZ1/MZ3/SYZ3/LZ1/2/3/SLZ3, MZ demo pf1073+, MZ flame/lava residuals, object/anim/audio approximations, no signed package/catalog. Checkpoint push-ready; not 100%.**
+
+## Phase v151 (2026-12-29, v149-v150 pushed 2b948fe)
+Lane A MZ3 geyser/east replanned to $31@4784 (4782,765), boss-floor entry wedged4949; lane E under-slab tail slope4981,780 -> $46 top4874,717 -> boss/capsule: MZ3 COMPLETE frame24678 deaths0 boss0 rings32. SBZ2 restored pad-only (idle128->Left128 at slip divergence) frame29930 deaths0.
+Lane B ROM/MAME demo fixes: slip/lock to tick end ($13546 last), fresh $2F d3>=0 gate, ledge-leave angle from sensor. MZ exact618->651 last1130; GHZ1377/SYZ1564 preserved, angle mismatches GHZ42->1 SYZ48->1. Next MZ pf1131 dg-12.
+Lane C walls: MZ1/SYZ3/LZ1 elites restored, SYZ3 upper5877,396; LZ2 elite1525 (spring1528,496 missed), LZ3 elite4341, SLZ3 2805; mechanism gates identified, no bug proven.
+Integration screen13/20->8/20 (GHZ1/SYZ1/SYZ2+giant/SBZ2 invalidated); replan lanes D/E restored all + MZ3 complete.
+Acts13+giant screen14/20 deaths0 replay-verified (+1 vs v150; passing GHZ1/2/3 MZ2 MZ3 SYZ1 SYZ2+giant SLZ1 SLZ2 SBZ1 SBZ2 SBZ3 FZ).
+Verification phase-v151/verify/final-verify.log: tests231+1 both, host0, rom19/19 PLC189 music19 SFX49 DAC3 attr125, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ651 SYZ1564, frametimes mean1.857-1.917 zero>10 x3 worst5.409 hash66af75db, greps comments only, ROM MD5 ok.
+**Honest completeness: not complete, screen14/20. Open MZ1/SYZ3/LZ1/2/3/SLZ3, MZ demo pf1131+, residuals, no signed package/catalog. Checkpoint push-ready; not 100%.**

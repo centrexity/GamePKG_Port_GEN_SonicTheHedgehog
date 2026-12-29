@@ -5837,6 +5837,31 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     - (solid_top_y(obj, ctx.player_x) + 1))
                     .abs()
                     <= 4;
+            // Fresh $2F landing gate (ROM SolidObject
+            // $FA62/$FBB0): d3 = py-oy+4+heightmap+
+            // player_h must be in [0,16); standing_on's
+            // feet>=top-4 window is d3>=-7 and lands
+            // early. Capture MZ pf1129-31: slope run
+            // onto subtype$21 platform2464,689..691,
+            // d3=-1,-1,0, lands pf1131 logic step
+            // (snapshot pf1132 x2446.414 feet642.727
+            // st08); guest landed pf1129 feet640.754
+            // angle00, dy+5.02 sustained. Exception:
+            // v150 frame2 airborne d3=-1 with platform
+            // moving up next tick (lag-phase landing,
+            // pf1001) keeps its early stand + snap-1.
+            let mz_fresh_d3 = ctx.player_y - obj.y_px()
+                + 4
+                + mz_platform_height(obj, ctx.player_x)
+                + ctx.player_height;
+            let mz_d3_blocked = obj.id == ID_MZ_PLATFORM
+                && obj.extra[1] == 0
+                && !jump_continuation
+                && mz_fresh_d3 < 0
+                && !(obj.subtype >> 4 == 2
+                    && ctx.player_airborne
+                    && mz_fresh_d3 == -1
+                    && mz_dy_next(obj, ctx) == -1);
             if obj.id == ID_MOVING_BLOCK {
                 // $56 ROM solid call $1039C goes
                 // through SolidObject $F9D6 axis
@@ -5847,6 +5872,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 // side_hit pair below reproduces.
                 solid_interact(obj, ctx, events);
             } else if !ctx.player_dead
+                && !mz_d3_blocked
                 && (standing_on(obj, ctx) || jump_continuation)
             {
                 obj.standing = !jump_continuation;
