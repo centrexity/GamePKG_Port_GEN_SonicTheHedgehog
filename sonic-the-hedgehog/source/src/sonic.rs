@@ -3443,8 +3443,6 @@ impl Sonic {
                     } else if push_x != i32::MIN {
                         self.player.x = (push_x << 8) + (self.player.x & 0xFF);
                     }
-                    let was_stand_height =
-                        self.player.height == crate::player::HEIGHT_STAND;
                     if !bumper && vy != 0 {
                         // Height restore first: push_y is
                         // the h19 centre (spring_y-20,
@@ -3454,21 +3452,15 @@ impl Sonic {
                         self.player.spring_vertical(vy);
                     }
                     if push_y != i32::MIN {
-                        // Standing-height vertical spring
-                        // preserves the pre-update y
-                        // fraction: capture SYZ pf797
-                        // pre y555.590, air step to
-                        // 559.309, spring centre
-                        // 564.590 (fraction .590, not
-                        // .309). Rolling/jumping height
-                        // restore case preserves the
-                        // integrated fraction (GHZ
-                        // pf1289 y612.590).
-                        let frac = if !bumper && vy != 0 && was_stand_height {
-                            self.pre_player_y & 0xFF
-                        } else {
-                            self.player.y & 0xFF
-                        };
+                        // ROM spring $DB9A: SolidObject
+                        // landing snap (word move, fraction
+                        // kept) then Sonic y_word += 8.
+                        // Capture SYZ spring (1040,584):
+                        // Sonic integrated y555.590, landing
+                        // snap 556.590, launch 564.590.
+                        // The integrated fraction is kept;
+                        // GHZ pf1289 y612.590 likewise.
+                        let frac = self.player.y & 0xFF;
                         self.player.y = (push_y << 8) + frac;
                     }
                     if !bumper && vx != 0 {

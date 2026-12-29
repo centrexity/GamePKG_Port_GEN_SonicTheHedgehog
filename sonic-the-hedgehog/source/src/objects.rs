@@ -2177,10 +2177,23 @@ fn emit_stand(obj: &Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
     } else {
         0
     };
+    // ROM $56 moving block $1039C: SolidObject
+    // $F9D6 d1=width+11, d2=height, d3=height+1, so
+    // landing $FBEE and continuation $7B22 both put
+    // feet at top-1+frac. Capture SYZ $56 block
+    // (1888,267) landing/continuation feet234.691 =
+    // top235-1+frac; guest without this was dy+1
+    // sustained. $2F carries its -1 in solid_top_y
+    // with the +256 continuation above instead.
+    let landing = if obj.id == ID_MOVING_BLOCK {
+        -256
+    } else {
+        0
+    };
     events.push(ObjEvent::PlatformStand {
         dx: obj.dx,
         dy: obj.dy,
-        top_y: obj.y + continuation
+        top_y: obj.y + continuation + landing
             - (obj.height as i32) * 256
             + slope * 256,
         reset_angle: obj.id == ID_MZ_PLATFORM,
@@ -2909,20 +2922,28 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                 emit_stand(obj, ctx, events);
                 return;
             }
-            // Vertical spring also triggers when Sonic's
-            // feet reach the spring top, outside the
-            // react box: capture GHZ pf1288 Sonic
-            // (3618,610) jumping h14, spring (3628,632),
-            // dy22 > react 20, feet 624 = top 624, and
-            // it launches that step (vy-2560, y612.59).
-            // SYZ pf797 feet 578 vs top 576 likewise.
+            // Vertical spring triggers via ROM SolidObject
+            // $F9D6 (spring $DB7E: d1=27, d2=8, d3=16):
+            // d3 = py - obj_y + 4 + (8 + player_height),
+            // landing/standing when 0 <= d3 < 16 and the
+            // axis resolution is vertical (hp = 27-|dx|
+            // exceeds vp = d3). In feet terms (top =
+            // obj_y - 8): feet in [top-4, top+12).
+            // Capture SYZ spring (1040,584): Sonic feet
+            // 574 = top-2 launches that tick (vy-4096,
+            // y564.59); requiring feet >= top launched
+            // one tick late and desynced the demo input
+            // boundary at the SYZ bumpers. Capture GHZ
+            // pf1288 feet 624 = top 624 likewise.
+            let spring_top = obj.y_px() - obj.height as i32;
+            let spring_feet = ctx.player_y + player_half_height(ctx);
+            let spring_dx = (obj.x_px() - ctx.player_x).abs();
             let feet_trigger = obj.subtype & 0x10 == 0
                 && ctx.player_yvel_now >= 0
-                && (obj.x_px() - ctx.player_x).abs() <= obj.width as i32 + 8
-                && ctx.player_y + player_half_height(ctx)
-                    >= obj.y_px() - obj.height as i32
-                && ctx.player_y + player_half_height(ctx)
-                    <= obj.y_px() - obj.height as i32 + 10;
+                && spring_dx < 27
+                && spring_feet >= spring_top - 4
+                && spring_feet < spring_top + 12
+                && 27 - spring_dx > spring_feet - (spring_top - 4);
             if ctx.player_dead || obj.extra[0] > 0
                 || (!overlaps(obj, ctx) && !feet_trigger)
                 || (obj.subtype & 0x10 == 0 && ctx.player_yvel_now < 0)
