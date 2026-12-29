@@ -872,8 +872,13 @@ fn init_defaults(obj: &mut Object) {
             // flat $11974 when tilt odd). extra:
             // [0]=tilt $1A 0/1/2, [1]=target $3A,
             // [2]=0 plank / 1 visual ball,
-            // [3]=ball side $3A (0 east,1 centre,
-            // 2 west), [4]=Sonic yvel copy $38,
+            // [3]=ball side $3A (0 east, 2 west;
+            // ROM init $116D6/$117D6: ball east
+            // x+40 side0, flip west x-40 side2,
+            // plank tilt/target $1A/$3A likewise
+            // 0 / flip 2 -- guest had side1 centre,
+            // launching the ball on spawn),
+            // [4]=Sonic yvel copy $38,
             // [5]=ball flying, [6]/[7]=ball dx/dy
             // in 1/16 px, xvel/yvel = ball vel.
             obj.width = 48;
@@ -881,7 +886,7 @@ fn init_defaults(obj: &mut Object) {
             obj.extra[0] = 0;
             obj.extra[1] = 0;
             obj.extra[2] = 0;
-            obj.extra[3] = 1;
+            obj.extra[3] = 0;
             obj.extra[4] = 0;
             obj.extra[5] = 0;
             obj.extra[6] = 40 << 4;
@@ -1004,7 +1009,13 @@ fn init_defaults(obj: &mut Object) {
             obj.map_off = 0x1267C;
             obj.gfx_word = if obj.subtype == 0x7F { 0x03F6 } else { 0x43F6 };
             obj.extra[0] = ((obj.subtype & 0x0F) as i16) * 4;
-            obj.extra[1] = (obj.subtype >> 3) as i16;
+            // ROM $123F4: d0 = (subtype>>3) & $1E is a
+            // BYTE offset into the $125E8 path-offset
+            // table (entries $0C/$28/$40/$54/$68/$80),
+            // so the path index is subtype>>4. Guest
+            // used >>3 as the index, sending groups
+            // $81-$85 onto paths 2/4/5/5/5 (v156).
+            obj.extra[1] = (obj.subtype >> 4) as i16;
             obj.extra[7] = 0;
             obj.extra[5] = 4; // $3A counter step (sign flips on reversal)
             obj.extra[4] = 0; // $3B reversal latch
@@ -6320,8 +6331,9 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             // vx-512/vy-1024 at +3f was Sonic's own
             // jump, not the launch). Plank tilt $1A
             // steps 1/f toward target $3A from
-            // Sonic's side ($1174A: west 2, centre
-            // |dx|<8 is 1, east 0). Ball (separate
+            // Sonic's side ($1174A: east 2, centre
+            // |dx|<8 is 1, west 0; v156 lane-c:
+            // guest had east/west inverted). Ball (separate
             // ROM object, simulated here) launches
             // when target != ball side ($117E8):
             // diff1 vy-2072 vx276, diff2 vy-2800
@@ -6361,9 +6373,9 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     emit_stand(obj, ctx, events);
                     let dx = ctx.player_x - obj.x_px();
                     obj.extra[1] = if dx < -8 {
-                        2
-                    } else if dx > 8 {
                         0
+                    } else if dx > 8 {
+                        2
                     } else {
                         1
                     };
@@ -9070,16 +9082,30 @@ mod tests {
 
     #[test]
     fn seesaw_tilts_stands_and_launches() {
-        // ROM $1163C (v70): Sonic east of centre
-        // sets target 0, ball side 1 launches
-        // vy-2072 vx-276, lands west (side 2) and
-        // Sonic launches vy=-ball vy, vx kept.
+        // ROM $1163C/$1174A/$117E8 (v156 lane-c
+        // re-decode): ball rests east (side 0,
+        // target 0) and does not launch on spawn;
+        // Sonic standing east sets target 2,
+        // diff 2 launches the ball west
+        // (vy-2800); Sonic switching to the west
+        // end (tilt 0) before it lands west
+        // (side 2, tilt != side) launches Sonic
+        // vy=-ball vy, vx kept.
         let mut mgr = ObjectManager::new();
         let idx = mgr.spawn(ID_SEESAW, 200, 200, 0).unwrap();
         let mut launch_vy = 0;
         let mut stood = false;
         for f in 0..100u64 {
-            let mut ctx = ctx_at(224, 172);
+            // East end first, then west end.
+            let mut ctx = if f < 3 {
+                ctx_at(224, 172)
+            } else if f < 6 {
+                ctx_at(200, 160)
+            } else if f < 10 {
+                ctx_at(176, 160)
+            } else {
+                ctx_at(176, 148)
+            };
             ctx.camera_x = 100;
             ctx.camera_y = 100;
             ctx.player_yvel = 0x100;
@@ -9087,6 +9113,9 @@ mod tests {
             ctx.frame = f;
             let mut events: Vec<ObjEvent> = Vec::new();
             update_objects(&mut mgr, &ctx, &mut events);
+            if f == 0 {
+                assert_eq!(mgr.get(idx).unwrap().extra[5], 1);
+            }
             for e in events.iter() {
                 match e {
                     ObjEvent::PlatformStand { .. } => stood = true,
@@ -9101,9 +9130,20 @@ mod tests {
         assert!(stood);
         assert!(launch_vy < -1500, "vy {launch_vy}");
         assert_eq!(mgr.get(idx).unwrap().extra[3], 2);
+        // No standing Sonic: ball stays resting.
+        let mut mgr2 = ObjectManager::new();
+        let idx2 = mgr2.spawn(ID_SEESAW, 200, 200, 0).unwrap();
+        for f in 0..30u64 {
+            let mut ctx = ctx_at(0, 0);
+            ctx.camera_x = 100;
+            ctx.camera_y = 100;
+            ctx.frame = f;
+            let mut events: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr2, &ctx, &mut events);
+        }
+        assert_eq!(mgr2.get(idx2).unwrap().extra[5], 0);
+        assert_eq!(mgr2.get(idx2).unwrap().extra[3], 0);
     }
-
-
 
     #[test]
     fn invisible_block_dimensions_and_standing() {
@@ -10893,6 +10933,33 @@ mod tests {
             }
         }
         assert!(moved);
+    }
+
+    #[test]
+    fn conveyor_path_index_is_subtype_high_nibble_v156() {
+        // ROM $123F4/$125E8: (subtype>>3)&$1E is a
+        // byte offset; group $81 platforms loop path1
+        // (4734,640)-(4814,720)-(4814,1134)-
+        // (4658,1056)-(4658,716). East side s$12
+        // heads south at x4814, west side s$14 heads
+        // north at x4658 (guest >>3 sent both west/
+        // south onto path2 toward (3362,1154)).
+        let mut mgr = ObjectManager::new();
+        let east = mgr.spawn(ID_CONVEYOR, 4814, 773, 0x12).unwrap();
+        let west = mgr.spawn(ID_CONVEYOR, 4658, 906, 0x14).unwrap();
+        let mut ctx = ctx_at(4700, 900);
+        ctx.camera_x = 4600;
+        ctx.camera_y = 700;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        for _ in 0..60 {
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        let e = mgr.get(east).unwrap();
+        assert_eq!((e.x_px(), e.xvel), (4814, 0));
+        assert!(e.y_px() > 773 && e.yvel > 0);
+        let w = mgr.get(west).unwrap();
+        assert_eq!((w.x_px(), w.xvel), (4658, 0));
+        assert!(w.y_px() < 906 && w.yvel < 0);
     }
 
     #[test]

@@ -4602,25 +4602,29 @@ impl Sonic {
         }
         let cam_x = self.camera.x;
         let cam_y = self.camera.y;
-        let style = zones::zone_info(self.flow.zone).deformation_style;
+        // Engine zone: SBZ3 deforms as LZ, FZ as SBZ
+        // (ROM internal zone byte $FE10).
+        let style = zones::zone_info(zones::engine_zone(
+            self.flow.zone,
+            self.flow.act,
+        ))
+        .deformation_style;
         let mut deform = [(0i32, 0i32); 224];
         level::deformation_table(style, cam_x, cam_y, self.frame, &mut deform);
-        // BG scroll anchors (capture RAM $F708/$F710): bg1 =
-        // 3/8 cam_x, bg2 = 1/2 cam_x at GHZ/title. The BG
-        // tilemap is written for a 512px window whose origin
-        // is bg1-128 so deformation bands between bg1 and
-        // bg2 (and a margin either side) read real tiles;
-        // per-line hscroll = origin - band_scroll, wrapping
-        // in the 64-cell plane exactly as hardware does.
-        let bg1_x = if self.real_level { cam_x * 3 / 8 } else { cam_x / 2 };
+        // BG scroll anchors (ROM $F708/$F70C, level.rs
+        // bg_anchor_x/bg_scroll_y): the BG tilemap is
+        // written for a 512px window whose origin is
+        // anchor-128; per-line hscroll = origin -
+        // band_scroll, wrapping in the 64-cell plane
+        // exactly as hardware does.
+        let bg1_x = if self.real_level {
+            level::bg_anchor_x(style, cam_x)
+        } else {
+            cam_x / 2
+        };
         let bg_origin_x = (bg1_x.div_euclid(8) - 16) * 8;
         let bg_cam_y = if self.real_level {
-            let bottom = match self.level.as_ref() {
-                Some(l) => l.boundary_bottom,
-                None => cam_y,
-            };
-            // Capture $F70C = 14 at GHZ bottom/title.
-            14 + (cam_y - bottom) / 2
+            level::bg_scroll_y(style, cam_y)
         } else {
             cam_y / 2
         };

@@ -1153,71 +1153,145 @@ pub fn ease_bottom(current: i32, target: i32, cam_y: i32, airborne: bool) -> (i3
 
 /// Per-scanline horizontal scroll table: 224 (fg, bg) pairs.
 ///
-/// fg is always cam_x. bg is a banded parallax approximation of each
-/// zone's deformation routine: horizontal bands of the screen scroll the
-/// background at different fractions of cam_x. This is an APPROXIMATION
-/// pending ROM reference captures; the original routines use per-zone
-/// tables, vertical-position-dependent band boundaries, and (for water
-/// zones) sine wobble. Deterministic integer math only.
+/// fg is always cam_x. bg is the ROM deformation routine's
+/// $F708 accumulator / hscroll table ($CC00), decoded v156:
+/// dispatch $62DE by internal zone (GHZ0 LZ1 MZ2 SLZ3 SYZ4
+/// SBZ5; SBZ3 runs LZ, FZ runs SBZ). GHZ $62EC is banded
+/// (below); LZ $6396, MZ $63D6, SYZ $6506 and SBZ $6544
+/// write one uniform bg value to all 224 lines, with the
+/// accumulator advancing by that fraction of the camera
+/// delta ($6768: MZ dx*3/4, SYZ dx/4, LZ dx/2, SBZ dx/4;
+/// capture attract-dense MZ 1798f bg=floor(3*cam_x/4) and
+/// SYZ 1797f bg=floor(cam_x/4), hscroll single-valued).
+/// SLZ $642E writes 16-line bands from the $A800 table
+/// generated at $64A8 (gradient, then cam_x/8, /4, /2
+/// bands), starting at a word indexed by bg_y (below).
+/// SBZ/FZ bg_x here is cam_x/4: the ROM accumulator is
+/// seeded with the load camera x (FZ capture bg_x=cam_x=
+/// 8352 at load), so acts starting at cam_x != 0 carry
+/// that seed offset -- residual, not modelled statelessly.
 ///
-/// Styles: 0 none (bg = cam_x/2), 1 Green Hill, 2 Marble, 3 Spring Yard,
-/// 4 Labyrinth, 5 Star Light, 6 Scrap Brain. Unknown styles act as 0.
+/// Styles: 0 none (bg = cam_x/2), 1 Green Hill, 2 Marble,
+/// 3 Spring Yard, 4 Labyrinth, 5 Star Light, 6 Scrap
+/// Brain/Final. Unknown styles act as 0.
 pub fn deformation_table(style: u8, cam_x: i32, cam_y: i32, frame: u64, out: &mut [(i32, i32); 224]) {
-    // (last line of band, numerator, denominator) per style.
-    // Other styles UNVERIFIED: band approximations.
-    // GHZ (style 1) is capture-exact (hscroll table RAM
-    // $CC00): lines 0-97 bg1 = 3/8 cam_x, 98-138 bg2 =
-    // 1/2 cam_x, 139-223 water band is a fixed-point
-    // accumulator: floor(cam_x/2 - (line-138) *
-    // floor((1024-cam_x)*256/208) / 256). Exact on 100%
-    // of water lines for even cam_x in dense captures
-    // (odd cam_x leaves a -1 residual on some lines).
+    let _ = frame;
+    // GHZ (style 1) ROM $62EC, capture-exact on all
+    // 224 lines x 1149 dense frames (attract GHZ +
+    // demo-dense; guest fixed bands/water step was
+    // wrong on 83080+6780 lines): bg1 = 3/8 cam_x for
+    // 112-d4 lines, bg2 = 1/2 cam_x for 40 lines, then
+    // a 16.16 accumulator from bg2 stepping
+    // (((cam_x-512-bg2)<<8) divs 104)<<8 per line,
+    // where d4 = bg_scroll_y = 38-((cam_y&$7FF)>>5)
+    // ($6308). First water entry equals bg2.
     if style == 1 {
-        let step = ((1024 - cam_x) << 8).div_euclid(208);
+        let d4 = bg_scroll_y(style, cam_y);
+        let bg1 = cam_x * 3 / 8;
+        let bg2 = cam_x / 2;
+        let d2 = cam_x - 512 - bg2;
+        let step = (((d2 << 8) / 104) << 8) as i32;
+        let mut acc = bg2 << 16;
         for line in 0..224 {
-            let bg = if line <= 97 {
-                cam_x * 3 / 8
-            } else if line <= 138 {
-                cam_x / 2
+            let bg = if (line as i32) < 112 - d4 {
+                bg1
+            } else if (line as i32) < 152 - d4 {
+                bg2
             } else {
-                (cam_x * 128 - (line as i32 - 138) * step) >> 8
+                let v = acc >> 16;
+                acc += step;
+                v
             };
             out[line] = (cam_x, bg);
         }
         return;
     }
-    let bands: &[(usize, i32, i32)] = match style {
-        1 => &[(97, 3, 8), (223, 1, 2)],
-        2 => &[(63, 1, 4), (127, 1, 2), (191, 3, 4), (223, 1, 1)],
-        3 => &[(31, 1, 8), (79, 1, 4), (127, 3, 8), (175, 1, 2), (223, 3, 4)],
-        4 => &[(111, 1, 2), (223, 3, 4)],
-        5 => &[(63, 1, 16), (127, 1, 8), (191, 1, 4), (223, 1, 2)],
-        6 => &[(95, 1, 4), (159, 1, 2), (223, 3, 4)],
-        _ => &[(223, 1, 2)],
-    };
-    // Water wobble for Labyrinth / Green Hill lower bands: small sine
-    // offset from a 4-entry quarter table, period 64 frames.
-    // UNVERIFIED: amplitude/period are approximations.
-    let wobble = |line: usize| -> i32 {
-        if style != 4 {
-            return 0;
+    if style == 5 {
+        // SLZ $64A8 table generation (hscroll words, bg =
+        // -word): 28 gradient entries from -cam_x stepping
+        // ((7*cam_x/8)<<4 divs 28)<<12 in 16.16, then
+        // 5x -cam_x/8, 5x -cam_x/4, 30x -cam_x/2 (asr).
+        // Capture SLZ cam341: table and bands exact.
+        let d2 = -cam_x;
+        let step = ((((d2 >> 3) - d2) << 4) / 28) << 12;
+        let mut table = [0i32; 68];
+        let mut acc = d2 << 16;
+        for i in 0..28 {
+            table[i] = -(acc >> 16);
+            acc += step;
         }
-        if line < 160 {
-            return 0;
+        for i in 28..33 {
+            table[i] = -(d2 >> 3);
         }
-        let phase = ((frame / 4) as usize + line / 8) % 4;
-        [0, 1, 0, -1][phase]
-    };
-    let _ = cam_y; // Band boundaries are screen-fixed in this approximation.
+        for i in 33..38 {
+            table[i] = -(d2 >> 2);
+        }
+        for i in 38..68 {
+            table[i] = -(d2 >> 1);
+        }
+        // $6448: start word ((bg_y-192)&$3F0)>>4, first
+        // band 16-(bg_y&15) lines, then 16-line bands.
+        let bg_y = bg_scroll_y(style, cam_y);
+        let mut idx = (((bg_y - 192) & 0x3F0) >> 4) as usize;
+        let mut line = 0usize;
+        let mut run = 16 - (bg_y & 15) as usize;
+        while line < 224 {
+            let bg = table[idx.min(67)];
+            let mut n = 0;
+            while n < run && line < 224 {
+                out[line] = (cam_x, bg);
+                line += 1;
+                n += 1;
+            }
+            idx += 1;
+            run = 16;
+        }
+        return;
+    }
+    let bg = bg_anchor_x(style, cam_x);
     for line in 0..224 {
-        let mut bg = cam_x / 2;
-        for &(last, num, den) in bands {
-            if line <= last {
-                bg = cam_x * num / den;
-                break;
+        out[line] = (cam_x, bg);
+    }
+}
+
+/// BG plane scroll anchor x ($F708): the value the BG
+/// tilemap window is drawn around. GHZ bg1 3/8, MZ 3/4,
+/// SYZ 1/4, LZ 1/2, SLZ 1/2, SBZ/FZ 1/4 of cam_x (ROM
+/// $6768 accumulator fractions; see deformation_table
+/// for the SBZ load-seed residual).
+pub fn bg_anchor_x(style: u8, cam_x: i32) -> i32 {
+    match style {
+        1 => cam_x * 3 / 8,
+        2 => cam_x * 3 / 4,
+        3 => cam_x / 4,
+        5 => cam_x / 2,
+        6 => cam_x / 4,
+        _ => cam_x / 2,
+    }
+}
+
+/// BG plane scroll y ($F70C), ROM init dispatch $6216 +
+/// deformation routines: GHZ $6314 38-((cam_y&$7FF)>>5)
+/// (capture 14 at cam_y768, 29 at 314, 7 at 1022);
+/// MZ $63EA 512 + max(0, cam_y-456)*3/4 (capture exact
+/// MZ demo); SYZ $623E cam_y*3/16 (capture err -1..0,
+/// accumulator rounding); LZ $6228 cam_y/2; SLZ $6232
+/// cam_y/2+192; SBZ/FZ $6252 cam_y/8 (FZ capture
+/// 1296/8=162).
+pub fn bg_scroll_y(style: u8, cam_y: i32) -> i32 {
+    match style {
+        1 => 38 - ((cam_y & 0x7FF) >> 5),
+        2 => {
+            if cam_y < 456 {
+                512
+            } else {
+                512 + ((cam_y - 456) * 3 >> 2)
             }
         }
-        out[line] = (cam_x, bg + wobble(line));
+        3 => cam_y * 3 / 16,
+        5 => cam_y / 2 + 192,
+        6 => cam_y / 8,
+        _ => cam_y / 2,
     }
 }
 
@@ -1647,6 +1721,62 @@ mod tests {
             deformation_table(style, 333, 50, 999, &mut t);
             assert!(t.iter().all(|&(fg, _)| fg == 333));
         }
+    }
+
+    #[test]
+    fn deformation_rom_capture_values() {
+        // GHZ capture demo-dense cam603 cam_y768: bg1 226
+        // lines0-97, bg2 301 lines98-138 (first water
+        // entry = bg2), water 298,296,294,292 at 139-142.
+        let mut t = [(0, 0); 224];
+        deformation_table(1, 603, 768, 0, &mut t);
+        assert_eq!(t[0].1, 226);
+        assert_eq!(t[97].1, 226);
+        assert_eq!(t[98].1, 301);
+        assert_eq!(t[138].1, 301);
+        assert_eq!(t[139].1, 298);
+        assert_eq!(t[142].1, 292);
+        // Band boundary moves with cam_y: cam_y314 ->
+        // bg_y29, bg1 for 83 lines.
+        deformation_table(1, 603, 314, 0, &mut t);
+        assert_eq!(t[82].1, 226);
+        assert_eq!(t[83].1, 301);
+        // MZ/SYZ/LZ/SBZ uniform (attract captures).
+        deformation_table(2, 753, 464, 0, &mut t);
+        assert!(t.iter().all(|&(_, bg)| bg == 564));
+        deformation_table(3, 1749, 339, 0, &mut t);
+        assert!(t.iter().all(|&(_, bg)| bg == 437));
+        deformation_table(4, 405, 108, 0, &mut t);
+        assert!(t.iter().all(|&(_, bg)| bg == 202));
+        deformation_table(6, 800, 1296, 0, &mut t);
+        assert!(t.iter().all(|&(_, bg)| bg == 200));
+        // SLZ capture cam341 cam_y620: bands 140x10,
+        // 129,118,108,97,86,76,65,55 x16, 43x80, 86x6.
+        deformation_table(5, 341, 620, 0, &mut t);
+        assert_eq!(t[0].1, 140);
+        assert_eq!(t[9].1, 140);
+        assert_eq!(t[10].1, 129);
+        assert_eq!(t[25].1, 129);
+        assert_eq!(t[26].1, 118);
+        assert_eq!(t[137].1, 55);
+        assert_eq!(t[138].1, 43);
+        assert_eq!(t[217].1, 43);
+        assert_eq!(t[218].1, 86);
+        assert_eq!(t[223].1, 86);
+        // BG scroll y ($F70C) capture values.
+        assert_eq!(bg_scroll_y(1, 768), 14);
+        assert_eq!(bg_scroll_y(1, 314), 29);
+        assert_eq!(bg_scroll_y(1, 1022), 7);
+        assert_eq!(bg_scroll_y(2, 464), 518);
+        assert_eq!(bg_scroll_y(2, 312), 512);
+        assert_eq!(bg_scroll_y(2, 832), 794);
+        assert_eq!(bg_scroll_y(3, 861), 161);
+        assert_eq!(bg_scroll_y(4, 652), 326);
+        assert_eq!(bg_scroll_y(5, 620), 502);
+        assert_eq!(bg_scroll_y(6, 1296), 162);
+        assert_eq!(bg_anchor_x(2, 753), 564);
+        assert_eq!(bg_anchor_x(3, 1749), 437);
+        assert_eq!(bg_anchor_x(5, 341), 170);
     }
 
     #[test]

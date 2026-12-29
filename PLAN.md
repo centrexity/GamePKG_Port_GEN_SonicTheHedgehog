@@ -5347,3 +5347,10 @@ Integration screen16/20->8/20 (ring gate invalidated MZ2/MZ3/SYZ1/SYZ3/SBZ1/SBZ2
 Acts15+giant screen16/20 deaths0 (failing LZ1 LZ2 LZ3 SLZ3).
 Verification phase-v155/verify/final-verify.log: tests239+1 both, host0, rom19/19, boot600 740e966b/ec379659 x2, demos above, frametimes mean1.850-1.878 zero>10 x3 worst4.856 hash66af75db.
 **Honest completeness: not complete, screen16/20. Open LZ1/2/3 SLZ3, demo nonexact snapshot residuals, object/anim/audio approximations, no signed package/catalog. Checkpoint push-ready; not 100%.**
+
+## Phase v156 (2026-12-29, v155 pushed 4cd4297)
+Lane A proven bug: $63 conveyor path index subtype>>3 -> subtype>>4 (ROM $1233C byte-offset table); groups $81-$85 rode wrong paths. Lane B: ROM BG deformation/scroll all zones (GHZ exact 224 lines x1149 capture frames; MZ/SYZ/LZ/SBZ/SLZ formulas), replacing invented parallax. Lane C proven bug: seesaw $5E ball side/target spawn+inversion (ROM $1163C); $60=Orbinaut not platform.
+Integration screen16/20->15/20 (SLZ2 seesaw); lane D replanned SLZ2 deaths0. Lane E LZ1 COMPLETE frame9320 deaths0 intended conveyor route (caveat: one +30 spike-ejection jump f4828 in prefix, clean-prefix exit phase still open). Lane F banked LZ2 bottom2534,1516, LZ3 east5877,1102, SLZ3 plat2293,716/seesaw1856 launch.
+Acts16+giant screen17/20 deaths0 (failing LZ2 LZ3 SLZ3).
+Verification phase-v156/verify/final-verify.log: tests241+1 both, host0, rom19/19, boot600 740e966b/ec379659 x2, demos GHZ1377 MZ1235 SYZ1570, frametimes mean1.870-1.894 zero>10 x3 worst6.025.
+**Honest completeness: not complete, screen17/20. Open LZ2/LZ3/SLZ3, LZ1 clean prefix, BG SBZ/FZ seed + SYZ bg_y+-1 residuals, approximations, no signed package/catalog. Checkpoint push-ready; not 100%.**
