@@ -1677,6 +1677,10 @@ pub enum ObjEvent {
         /// (ROM $FC2C). Other PlatformStand emitters
         /// keep the pre-v33 landing behaviour.
         reset_angle: bool,
+        /// $2F standing continuation ($852A): snap
+        /// only; on the jump tick it must not cancel
+        /// airborne/jumping/yvel (capture MZ pf491).
+        continuation: bool,
     },
     AirBubble,
     ButtonPressed(u8),
@@ -2157,26 +2161,30 @@ fn emit_stand(obj: &Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>) {
     // it (capture MZ pf582 feet 616.21 on the rising
     // $2F platform; integer snap gave dy-1.21 after).
     let slope = solid_top_y(obj, ctx.player_x) - (obj.y_px() - obj.height as i32);
-    // $2F subtype3 standing carry lags the platform
-    // top by one tick: capture MZ pf1005 platform460
-    // top411, Sonic y393.172 (feet412.172, previous
-    // top412); pf1006 platform459, Sonic392.172.
-    // Snapping to the current top dropped port y one
-    // logic step early from pf1003/pf1005.
-    let lag = if obj.id == ID_MZ_PLATFORM && (obj.subtype & 0x07) == 3 {
-        // Dy0 tick: no snap-down either (pf1013
-        // platform455 dy0, Sonic stays y388.172,
-        // feet407.172 vs top406; current-top snap
-        // dropped port to387.172).
-        if obj.dy == 0 { -256 } else { obj.dy }
+    // ROM $2F: SolidObject landing $FBEE puts feet
+    // at obj_y-heightmap-1+frac; standing
+    // continuation $852A puts feet at
+    // obj_y-heightmap+frac. extra[1] is last tick's
+    // $25 standing flag at emit time (rewritten
+    // after interaction below). Capture MZ pf476
+    // landing feet601.152 on platform650, pf477
+    // continuation feet602.152, pf478 feet603.152
+    // on platform651. This replaces the subtype3
+    // lag hack: with osc_prev movement, pf1002-1014
+    // continuation is the same +1 rule.
+    let continuation = if obj.id == ID_MZ_PLATFORM && obj.extra[1] != 0 {
+        256
     } else {
         0
     };
     events.push(ObjEvent::PlatformStand {
         dx: obj.dx,
-        dy: obj.dy - lag,
-        top_y: obj.y - lag - (obj.height as i32) * 256 + slope * 256,
+        dy: obj.dy,
+        top_y: obj.y + continuation
+            - (obj.height as i32) * 256
+            + slope * 256,
         reset_angle: obj.id == ID_MZ_PLATFORM,
+        continuation: continuation != 0,
     });
 }
 
@@ -4229,6 +4237,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     dy: 0,
                     top_y: (obj.y_px() + oy + 19) << 8,
                     reset_angle: false,
+                    continuation: false,
                 });
                 return;
             }
@@ -4870,16 +4879,13 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     1 | 2 | 3 | 4 => {
                         let idx = (obj.subtype & 0x07) as usize - 1;
                         let range = [32, 48, 64, 96][idx];
-                        // Subtype3/osc2 reads pre-advance
-                        // (MZ pf1001 platform1952 y463);
-                        // subtype1/2 read post-advance
-                        // (pre-advance broke MZ pf491
-                        // platform896 subtype9 landing/jump).
-                        let oscv = if idx == 2 {
-                            ctx.osc_prev[idx]
-                        } else {
-                            ctx.osc[idx]
-                        };
+                        // Oscillator update $416E runs
+                        // after ExecuteObjects, so every
+                        // $2F type reads the byte advanced
+                        // at the end of the previous tick
+                        // (capture MZ platform increments
+                        // one snapshot after osc byte).
+                        let oscv = ctx.osc_prev[idx];
                         let mut off = oscv.clamp(0, range);
                         if obj.subtype & 0x08 != 0 {
                             off = range - off;
@@ -5291,8 +5297,26 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             } }
             obj.dx = obj.x - old_x;
             obj.dy = obj.y - old_y;
-            if !ctx.player_dead && standing_on(obj, ctx) {
-                obj.standing = true;
+            // $2F continuation on the jump tick: prior
+            // $25 standing, still in span, feet at the
+            // continuation top. ROM $852A word-moves
+            // Sonic y to obj_y-heightmap-height even
+            // though Sonic just jumped (capture MZ
+            // pf491 y592.152, vy-1664); then standing
+            // clears so it applies once.
+            let jump_continuation = obj.id == ID_MZ_PLATFORM
+                && obj.extra[1] != 0
+                && ctx.player_jumping
+                && (obj.x_px() - ctx.player_x).abs()
+                    <= standing_span(obj)
+                && (ctx.player_y + player_half_height(ctx)
+                    - (solid_top_y(obj, ctx.player_x) + 1))
+                    .abs()
+                    <= 4;
+            if !ctx.player_dead
+                && (standing_on(obj, ctx) || jump_continuation)
+            {
+                obj.standing = !jump_continuation;
                 emit_stand(obj, ctx, events);
             } else {
                 side_hit(obj, ctx, events);
@@ -5722,6 +5746,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     dy: obj.dy,
                     top_y: (top - 1) << 8,
                     reset_angle: false,
+                    continuation: false,
                 });
                 return;
             }
@@ -5750,6 +5775,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     dy: 0,
                     top_y: (parent_top - 1) << 8,
                     reset_angle: false,
+                    continuation: false,
                 });
                 return;
             }
@@ -9053,7 +9079,7 @@ mod tests {
         let a = mgr.spawn(ID_MZ_PLATFORM, 2464, 691, 0x21).unwrap();
         let mut ctx = ctx_at(2464, 500);
         ctx.camera_y = 691;
-        ctx.osc[0] = 10;
+        ctx.osc_prev[0] = 10;
         let mut ev: Vec<ObjEvent> = Vec::new();
         update_objects(&mut mgr, &ctx, &mut ev);
         assert_eq!(mgr.get(a).unwrap().y_px(), 681);
@@ -9065,7 +9091,7 @@ mod tests {
         let mut ev: Vec<ObjEvent> = Vec::new();
         update_objects(&mut mgr, &ctx, &mut ev);
         assert_eq!(mgr.get(a).unwrap().y_px(), 648);
-        ctx.osc[0] = 32;
+        ctx.osc_prev[0] = 32;
         ev.clear();
         update_objects(&mut mgr, &ctx, &mut ev);
         assert_eq!(mgr.get(a).unwrap().y_px(), 680);
@@ -9074,7 +9100,7 @@ mod tests {
         let a = mgr.spawn(ID_MZ_PLATFORM, 1000, 1000, 0x14).unwrap();
         let mut ctx = ctx_at(1000, 800);
         ctx.camera_y = 1000;
-        ctx.osc[3] = 95;
+        ctx.osc_prev[3] = 95;
         let mut ev: Vec<ObjEvent> = Vec::new();
         update_objects(&mut mgr, &ctx, &mut ev);
         assert_eq!(mgr.get(a).unwrap().y_px(), 905);
@@ -10437,11 +10463,13 @@ impl Clone for ObjEvent {
                 dy,
                 top_y,
                 reset_angle,
+                continuation,
             } => ObjEvent::PlatformStand {
                 dx: *dx,
                 dy: *dy,
                 top_y: *top_y,
                 reset_angle: *reset_angle,
+                continuation: *continuation,
             },
             ObjEvent::AirBubble => ObjEvent::AirBubble,
             ObjEvent::ButtonPressed(v) => ObjEvent::ButtonPressed(*v),

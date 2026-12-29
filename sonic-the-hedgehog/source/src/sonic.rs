@@ -3436,21 +3436,10 @@ impl Sonic {
                         self.player.yvel = vy;
                         self.player.airborne = true;
                         self.player.jumping = false;
-                        // Bumper with no direction held
-                        // locks the first direction-held
-                        // air step: capture SYZ pf869
-                        // bounce vx-721 held00, Right
-                        // from pf873 but vx stays -721
-                        // that step, accel pf874 vx-697;
-                        // port accel pf873 gave dx+24
-                        // thereafter. Second bumper pf880
-                        // bounce vx1512 with Right held:
-                        // pf881 accel+drag vx1488,
-                        // pf882 vx1465 x345180 exact
-                        // capture pf881, so no lock.
-                        if !(self.pad.left ^ self.pad.right) {
-                            self.player.bumper_lock = 1;
-                        }
+                        // ROM bumper $47 sets velocity and
+                        // clears status bit4/bit5/$3C; it
+                        // sets no air-control lock (capture
+                        // SYZ pf873 first Right step accel).
                     } else if push_x != i32::MIN {
                         self.player.x = (push_x << 8) + (self.player.x & 0xFF);
                     }
@@ -3582,10 +3571,20 @@ impl Sonic {
                     dy,
                     top_y,
                     reset_angle,
+                    continuation,
                 } => {
                     self.player.x = self.player.x + dx;
                     self.player.y = self.player.y + dy;
-                    if self.player.airborne
+                    if continuation && self.player.jumping {
+                        // $2F jump-tick continuation: snap
+                        // feet to continuation top only;
+                        // preserve jump state/yvel/height.
+                        self.player.y = ((top_y >> 8)
+                            - self.player.height as i32)
+                            * 256
+                            + (self.player.y & 0xFF);
+                        self.player.on_object = false;
+                    } else if self.player.airborne
                         || (reset_angle && !self.player.on_object)
                     {
                         // Landing on an object: gsp takes
@@ -3615,22 +3614,26 @@ impl Sonic {
                             self.player.y -= 5 * 256;
                         }
                     }
-                    // Snap feet to the platform top both
-                    // ways within the standing window
-                    // (capture SYZ block top 948, Sonic
-                    // y929; port floated 4px above).
-                    // Integer part only: the original
-                    // word-moves y, preserving the
-                    // subpixel fraction (capture MZ
-                    // pf582-593 y fraction .21 throughout
-                    // standing; full snap gave dy-1.21).
-                    self.player.y = ((top_y >> 8) - self.player.height as i32) * 256
-                        + (self.player.y & 0xFF);
-                    self.player.on_object = true;
-                    if self.player.yvel > 0 {
-                        self.player.yvel = 0;
+                    if !(continuation && self.player.jumping) {
+                        // Snap feet to the platform top
+                        // both ways within the standing
+                        // window (capture SYZ block top
+                        // 948, Sonic y929; port floated
+                        // 4px above). Integer part only:
+                        // the original word-moves y,
+                        // preserving subpixel fraction
+                        // (capture MZ pf582-593 y
+                        // fraction .21 throughout).
+                        self.player.y = ((top_y >> 8)
+                            - self.player.height as i32)
+                            * 256
+                            + (self.player.y & 0xFF);
+                        self.player.on_object = true;
+                        if self.player.yvel > 0 {
+                            self.player.yvel = 0;
+                        }
+                        self.player.airborne = false;
                     }
-                    self.player.airborne = false;
                 }
                 ObjEvent::SideHit { push_x } => {
                     // Word-move semantics: fraction kept.

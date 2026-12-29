@@ -295,12 +295,6 @@ pub struct Player {
     // --- additions beyond the core API ---
     /// Directional control lock countdown (slope slip / horizontal spring).
     pub control_lock: u16,
-    /// Bumper air-control lock: blocks the first
-    /// direction-held air step after a bumper bounce
-    /// (capture SYZ pf869 bounce, Right pf873 blocked,
-    /// pf874 accel; pf880 bounce, pf881 drag only,
-    /// pf882 accel resumes). Idle steps do not count.
-    pub bumper_lock: u16,
     pub skidding: bool,
     pub crouching: bool,
     pub looking_up: bool,
@@ -355,7 +349,6 @@ impl Player {
             height: HEIGHT_STAND,
             layer: 0,
             control_lock: 0,
-            bumper_lock: 0,
             skidding: false,
             crouching: false,
             looking_up: false,
@@ -1087,14 +1080,12 @@ impl Player {
         // ($12EC4/$1316A) but not here, and does not
         // decrement in air (capture MZ slip pf1061
         // lock30 through pf1092, expires pf1093).
-        // Bumper/hurt locks are capture-proven port
-        // state (object-order/hurt routine).
-        let locked = self.bumper_lock > 0
-            || self.roll_jump
-            || self.hurt_state;
-        if self.bumper_lock > 0 && (pad.left ^ pad.right) {
-            self.bumper_lock -= 1;
-        }
+        // Hurt state is capture-proven port state.
+        // Bumper $47 (ROM $E9E0/$EA52) clears status
+        // bit4/bit5 and $3C and sets no air lock:
+        // capture SYZ pf873 Right accelerates on the
+        // first held step after the pf869 bounce.
+        let locked = self.roll_jump || self.hurt_state;
         if !locked && (pad.left || pad.right) {
             // ROM $13248: air accel = $F762 << 1.
             let air_acc = self.speed_accel * 2;
@@ -1604,16 +1595,15 @@ mod tests {
     }
 
     #[test]
-    fn bumper_lock_blocks_first_held_air_step() {
-        // Capture SYZ pf873 Right blocked, pf874 accel.
+    fn bumper_bounce_has_no_air_control_lock() {
+        // ROM bumper $47 clears lock state; capture
+        // SYZ pf873 first Right step accelerates
+        // vx -721 -> -697.
         let g = Pit;
         let mut s = Player::new(100, 400);
         s.airborne = true;
         s.xvel = -721;
-        s.bumper_lock = 1;
         let pad = pad_right();
-        s.update(&pad, &pad, &g);
-        assert_eq!(s.xvel, -721);
         s.update(&pad, &pad, &g);
         assert_eq!(s.xvel, -721 + 24);
     }
@@ -1986,7 +1976,6 @@ impl Clone for Player {
             height: self.height.clone(),
             layer: self.layer.clone(),
             control_lock: self.control_lock.clone(),
-            bumper_lock: self.bumper_lock.clone(),
             skidding: self.skidding.clone(),
             crouching: self.crouching.clone(),
             looking_up: self.looking_up.clone(),
