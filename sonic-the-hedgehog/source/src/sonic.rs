@@ -2242,6 +2242,14 @@ impl Sonic {
         // ground move pf759); pre-landing applied
         // friction+move a step early. MZ pf582 held
         // Right pre-lands with ground accel938.
+        // Only the missed-by-one case (integer feet
+        // == top-5, outside standing_on's top-4
+        // window) pre-lands: MZ pf1132 start feet
+        // 638.73, $2F top641 (d3=0 guest, -1 ROM
+        // plat691) is a genuine airborne step --
+        // MAME tap air accel vx1306+24=1330, lands
+        // gsp1330 x2446.414 y623.727; pre-landing
+        // gave ground accel1318 and dg-12 after.
         if self.player.airborne
             && self.player.yvel > 0
             && (pad.left ^ pad.right)
@@ -2257,7 +2265,7 @@ impl Sonic {
                             <= o.width as i32
                     {
                         let top = objects::solid_top_y(o, self.player.x_px());
-                        if feet >= top - 5 && feet <= top + 10 {
+                        if feet == top - 5 {
                             land_top = Some(top);
                         }
                     }

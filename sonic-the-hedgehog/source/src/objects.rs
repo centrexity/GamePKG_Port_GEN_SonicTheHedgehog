@@ -5577,7 +5577,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                     }
                     7 => {
                         if obj.extra[5] != 0
-                            || ctx.buttons & (1u16 << 14) != 0
+                            || ctx.buttons & (1u16 << 15) != 0
                         {
                             obj.extra[5] = 1;
                             obj.x += 1 << 8;
@@ -5846,10 +5846,17 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             // d3=-1,-1,0, lands pf1131 logic step
             // (snapshot pf1132 x2446.414 feet642.727
             // st08); guest landed pf1129 feet640.754
-            // angle00, dy+5.02 sustained. Exception:
+            // angle00, dy+5.02 sustained.
+            // Effective d3 uses next tick's platform
+            // y (oscillator phase lag in tick domain):
+            // MAME tap MZ pf1131 logic step plat691,
+            // py619 d3=-1, ledge-leaves airborne
+            // vx1306 vy255 g1333, air step +24 lands
+            // g1330; guest plat690 d3=0 landed early
+            // g1306, dg-12 sustained. Symmetrically
             // v150 frame2 airborne d3=-1 with platform
-            // moving up next tick (lag-phase landing,
-            // pf1001) keeps its early stand + snap-1.
+            // moving up next tick (pf1001) lands with
+            // snap-1 below. Gate: d3-dy_next >= 0.
             let mz_fresh_d3 = ctx.player_y - obj.y_px()
                 + 4
                 + mz_platform_height(obj, ctx.player_x)
@@ -5857,11 +5864,7 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
             let mz_d3_blocked = obj.id == ID_MZ_PLATFORM
                 && obj.extra[1] == 0
                 && !jump_continuation
-                && mz_fresh_d3 < 0
-                && !(obj.subtype >> 4 == 2
-                    && ctx.player_airborne
-                    && mz_fresh_d3 == -1
-                    && mz_dy_next(obj, ctx) == -1);
+                && mz_fresh_d3 - mz_dy_next(obj, ctx) < 0;
             if obj.id == ID_MOVING_BLOCK {
                 // $56 ROM solid call $1039C goes
                 // through SolidObject $F9D6 axis
@@ -9910,6 +9913,41 @@ mod tests {
         ev.clear();
         update_objects(&mut mgr, &ctx, &mut ev);
         assert_eq!(mgr.get(a).unwrap().extra[0], 22);
+    }
+
+    #[test]
+    fn mz_platform_2f_fresh_d3_effective_phase() {
+        // MZ pf1131: origin712 subtype$21, guest
+        // plat690 (osc_prev22), dy_next+1 (osc21),
+        // player2441,619 d3=0 effective-1: no stand.
+        // Control dy_next0 stands; pf1001 mirror
+        // d3=-1 dy_next-1 stands.
+        for (osc_prev, osc, airborne, stand) in [
+            (22, 21, false, false),
+            (22, 22, false, true),
+            (21, 22, true, true),
+        ] {
+            let mut mgr = ObjectManager::new();
+            mgr.spawn(ID_MZ_PLATFORM, 2464, 712, 0x21)
+                .unwrap();
+            let mut ctx = ctx_at(2441, 619);
+            ctx.camera_x = 2464;
+            ctx.camera_y = 691;
+            ctx.player_yvel_now = 255;
+            ctx.player_airborne = airborne;
+            ctx.osc_prev[0] = osc_prev;
+            ctx.osc[0] = osc;
+            let mut ev: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr, &ctx, &mut ev);
+            assert_eq!(
+                ev.iter().any(|e| matches!(
+                    e,
+                    ObjEvent::PlatformStand { .. }
+                )),
+                stand,
+                "osc_prev{osc_prev} osc{osc}"
+            );
+        }
     }
 
     #[test]
