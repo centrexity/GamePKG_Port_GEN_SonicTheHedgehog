@@ -172,6 +172,7 @@ pub struct Sonic {
     pub respawn: RespawnTable,
     pub level: Option<Level>,
     pub camera: Camera,
+    pub bg_scroll: level::BgScroll,
     pub score: ScoreTracker,
     pub tally: Option<Tally>,
     pub special: Option<SpecialStage>,
@@ -696,6 +697,7 @@ impl Sonic {
             respawn: RespawnTable::new(),
             level: None,
             camera: Camera::new(0, 0),
+            bg_scroll: level::BgScroll::new(0, 0, 0),
             score: ScoreTracker::new(),
             tally: None,
             special: None,
@@ -1178,6 +1180,12 @@ impl Sonic {
                 );
             }
         }
+        // BG scroll accumulator seed (ROM $61EC: bg_x =
+        // load cam_x, bg_y init by engine zone).
+        let bg_style = zones::zone_info(zones::engine_zone(zone, act))
+            .deformation_style;
+        self.bg_scroll =
+            level::BgScroll::new(bg_style, self.camera.x, self.camera.y);
         self.stream_objects();
         self.tilemap_cam_cell = (i32::MIN, i32::MIN);
         self.hud_cache = (u32::MAX, u64::MAX, u16::MAX, i16::MIN, false);
@@ -3265,6 +3273,7 @@ impl Sonic {
         if shift != 0 {
             self.player.y += shift * 256;
         }
+        self.bg_scroll.update(self.camera.x, self.camera.y);
     }
 
     fn add_score(&mut self, points: u32) {
@@ -4627,24 +4636,38 @@ impl Sonic {
         ))
         .deformation_style;
         let mut deform = [(0i32, 0i32); 224];
-        level::deformation_table(style, cam_x, cam_y, self.frame, &mut deform);
         // BG scroll anchors (ROM $F708/$F70C, level.rs
         // bg_anchor_x/bg_scroll_y): the BG tilemap is
         // written for a 512px window whose origin is
         // anchor-128; per-line hscroll = origin -
         // band_scroll, wrapping in the 64-cell plane
         // exactly as hardware does.
-        let bg1_x = if self.real_level {
+        // GHZ bg scroll is direct; MZ bg_y direct; other
+        // axes are the $F708/$F70C accumulator (BgScroll).
+        let bg1_x = if !self.real_level {
+            cam_x / 2
+        } else if style == 1 {
             level::bg_anchor_x(style, cam_x)
         } else {
-            cam_x / 2
+            self.bg_scroll.x()
         };
         let bg_origin_x = (bg1_x.div_euclid(8) - 16) * 8;
-        let bg_cam_y = if self.real_level {
+        let bg_cam_y = if !self.real_level {
+            cam_y / 2
+        } else if style == 1 || style == 2 {
             level::bg_scroll_y(style, cam_y)
         } else {
-            cam_y / 2
+            self.bg_scroll.y()
         };
+        level::deformation_table_bg(
+            style,
+            cam_x,
+            cam_y,
+            bg1_x,
+            bg_cam_y,
+            self.frame,
+            &mut deform,
+        );
         let cell_x0 = cam_x.div_euclid(8);
         let cell_y0 = cam_y.div_euclid(8);
         let bg_cell_x0 = bg_origin_x.div_euclid(8);
@@ -7077,6 +7100,7 @@ impl Clone for Sonic {
             respawn: self.respawn.clone(),
             level: if self.dev_strip_level { None } else { self.level.clone() },
             camera: self.camera.clone(),
+            bg_scroll: self.bg_scroll.clone(),
             score: self.score.clone(),
             tally: self.tally.clone(),
             special: self.special.clone(),

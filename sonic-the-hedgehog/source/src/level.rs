@@ -1186,15 +1186,41 @@ pub fn ease_bottom(current: i32, target: i32, cam_y: i32, airborne: bool) -> (i3
 /// SLZ $642E writes 16-line bands from the $A800 table
 /// generated at $64A8 (gradient, then cam_x/8, /4, /2
 /// bands), starting at a word indexed by bg_y (below).
-/// SBZ/FZ bg_x here is cam_x/4: the ROM accumulator is
-/// seeded with the load camera x (FZ capture bg_x=cam_x=
-/// 8352 at load), so acts starting at cam_x != 0 carry
-/// that seed offset -- residual, not modelled statelessly.
+/// The accumulator is seeded with the load camera x
+/// (FZ capture bg_x=cam_x=8352, SBZ3 bg_x=cam_x=2784 at
+/// load); BgScroll models the seed + fractional carry,
+/// deformation_table_bg takes its values. The stateless
+/// deformation_table wrapper keeps the cam fractions.
 ///
 /// Styles: 0 none (bg = cam_x/2), 1 Green Hill, 2 Marble,
 /// 3 Spring Yard, 4 Labyrinth, 5 Star Light, 6 Scrap
 /// Brain/Final. Unknown styles act as 0.
 pub fn deformation_table(style: u8, cam_x: i32, cam_y: i32, frame: u64, out: &mut [(i32, i32); 224]) {
+    deformation_table_bg(
+        style,
+        cam_x,
+        cam_y,
+        bg_anchor_x(style, cam_x),
+        bg_scroll_y(style, cam_y),
+        frame,
+        out,
+    )
+}
+
+/// deformation_table with the ROM $F708/$F70C accumulator
+/// values (BgScroll) supplied: uniform styles write bg_x
+/// to every line and SLZ band indexing uses bg_y, instead
+/// of the stateless cam fractions (which miss the load
+/// seed and fractional carry; see BgScroll).
+pub fn deformation_table_bg(
+    style: u8,
+    cam_x: i32,
+    cam_y: i32,
+    bg_x: i32,
+    bg_y: i32,
+    frame: u64,
+    out: &mut [(i32, i32); 224],
+) {
     let _ = frame;
     // GHZ (style 1) ROM $62EC, capture-exact on all
     // 224 lines x 1149 dense frames (attract GHZ +
@@ -1251,7 +1277,6 @@ pub fn deformation_table(style: u8, cam_x: i32, cam_y: i32, frame: u64, out: &mu
         }
         // $6448: start word ((bg_y-192)&$3F0)>>4, first
         // band 16-(bg_y&15) lines, then 16-line bands.
-        let bg_y = bg_scroll_y(style, cam_y);
         let mut idx = (((bg_y - 192) & 0x3F0) >> 4) as usize;
         let mut line = 0usize;
         let mut run = 16 - (bg_y & 15) as usize;
@@ -1268,9 +1293,8 @@ pub fn deformation_table(style: u8, cam_x: i32, cam_y: i32, frame: u64, out: &mu
         }
         return;
     }
-    let bg = bg_anchor_x(style, cam_x);
     for line in 0..224 {
-        out[line] = (cam_x, bg);
+        out[line] = (cam_x, bg_x);
     }
 }
 
@@ -1294,8 +1318,9 @@ pub fn bg_anchor_x(style: u8, cam_x: i32) -> i32 {
 /// deformation routines: GHZ $6314 38-((cam_y&$7FF)>>5)
 /// (capture 14 at cam_y768, 29 at 314, 7 at 1022);
 /// MZ $63EA 512 + max(0, cam_y-456)*3/4 (capture exact
-/// MZ demo); SYZ $623E cam_y*3/16 (capture err -1..0,
-/// accumulator rounding); LZ $6228 cam_y/2; SLZ $6232
+/// MZ demo); SYZ $623E cam_y*3/16 init (then BgScroll
+/// accumulator; stateless err -1 on 755/1797 capture
+/// frames); LZ $6228 cam_y/2; SLZ $6232
 /// cam_y/2+192; SBZ/FZ $6252 cam_y/8 (FZ capture
 /// 1296/8=162).
 pub fn bg_scroll_y(style: u8, cam_y: i32) -> i32 {
@@ -1312,6 +1337,68 @@ pub fn bg_scroll_y(style: u8, cam_y: i32) -> i32 {
         5 => cam_y / 2 + 192,
         6 => cam_y / 8,
         _ => cam_y / 2,
+    }
+}
+
+
+/// ROM BG scroll accumulator ($F708/$F70C 16.16 longs,
+/// $6768): seeded at level load ($61EC: bg_x = load
+/// cam_x; bg_y = bg_scroll_y init dispatch $6216), then
+/// each frame advances by a fraction of the camera delta
+/// ($F73A/$F73C are dx/dy << 8): MZ dx*3/4 ($63D6, bg_y
+/// set directly $63EA), SYZ dx/4 + dy*3/16 ($6506),
+/// LZ dx/2 + dy/2 ($6396; SBZ3 runs LZ), SLZ dx/2 +
+/// dy/2 ($642E via $67D2), SBZ/FZ dx/4 + dy/8 ($6544).
+/// GHZ writes bg scroll directly ($62EC), no accumulator.
+/// Capture proof: SYZ attract-dense 1797f, F70C long =
+/// (161<<16) + 3*(cam_y-861)<<12 exact every frame
+/// (stateless 3*cam_y/16 is -1 on 755 frames); FZ load
+/// cam 8352,1296 -> bg 8352,162 and SBZ3 load cam
+/// 2784,0 -> bg 2784,0 (stateless would give 2088/1392).
+pub struct BgScroll {
+    pub style: u8,
+    pub x16: i32,
+    pub y16: i32,
+    prev_x: i32,
+    prev_y: i32,
+}
+
+impl BgScroll {
+    pub fn new(style: u8, cam_x: i32, cam_y: i32) -> BgScroll {
+        BgScroll {
+            style,
+            x16: cam_x << 16,
+            y16: bg_scroll_y(style, cam_y) << 16,
+            prev_x: cam_x,
+            prev_y: cam_y,
+        }
+    }
+
+    pub fn update(&mut self, cam_x: i32, cam_y: i32) {
+        let dx = cam_x - self.prev_x;
+        let dy = cam_y - self.prev_y;
+        self.prev_x = cam_x;
+        self.prev_y = cam_y;
+        self.x16 += match self.style {
+            2 => 3 * dx << 14,
+            3 | 6 => dx << 14,
+            4 | 5 => dx << 15,
+            _ => 0,
+        };
+        self.y16 += match self.style {
+            3 => 3 * dy << 12,
+            4 | 5 => dy << 15,
+            6 => dy << 13,
+            _ => 0,
+        };
+    }
+
+    pub fn x(&self) -> i32 {
+        self.x16 >> 16
+    }
+
+    pub fn y(&self) -> i32 {
+        self.y16 >> 16
     }
 }
 
@@ -1797,6 +1884,28 @@ mod tests {
         assert_eq!(bg_anchor_x(2, 753), 564);
         assert_eq!(bg_anchor_x(3, 1749), 437);
         assert_eq!(bg_anchor_x(5, 341), 170);
+        // BgScroll accumulator (v168): SYZ seed cam
+        // 0,861 -> bg_y 161; cam_y 139 -> 25 (stateless
+        // 3*139/16 = 26, capture 25), F70C long exact.
+        let mut bg = BgScroll::new(3, 0, 861);
+        assert_eq!((bg.x(), bg.y()), (0, 161));
+        bg.update(2680, 761);
+        assert_eq!((bg.x(), bg.y()), (670, 142));
+        let mut bg = BgScroll::new(3, 0, 861);
+        bg.update(1813, 139);
+        assert_eq!(bg.y(), 25);
+        assert_eq!(bg.y16, (161 << 16) + 3 * (139 - 861) * 4096);
+        // FZ/SBZ3 load seeds: bg_x = load cam_x.
+        let mut bg = BgScroll::new(6, 8352, 1296);
+        assert_eq!((bg.x(), bg.y()), (8352, 162));
+        bg.update(8352 + 400, 1296 + 80);
+        assert_eq!((bg.x(), bg.y()), (8452, 172));
+        let bg = BgScroll::new(4, 2784, 0);
+        assert_eq!((bg.x(), bg.y()), (2784, 0));
+        // Uniform deformation lines use accumulator bg_x.
+        let mut t2 = [(0, 0); 224];
+        deformation_table_bg(6, 8752, 1376, 8452, 172, 0, &mut t2);
+        assert!(t2.iter().all(|&(_, b)| b == 8452));
     }
 
     #[test]
@@ -1864,6 +1973,18 @@ impl Clone for Camera {
             y: self.y.clone(),
             look_offset: self.look_offset.clone(),
             zero_scroll: self.zero_scroll.clone(),
+        }
+    }
+}
+#[cfg(feature = "dev-tools")]
+impl Clone for BgScroll {
+    fn clone(&self) -> BgScroll {
+        BgScroll {
+            style: self.style.clone(),
+            x16: self.x16.clone(),
+            y16: self.y16.clone(),
+            prev_x: self.prev_x.clone(),
+            prev_y: self.prev_y.clone(),
         }
     }
 }
