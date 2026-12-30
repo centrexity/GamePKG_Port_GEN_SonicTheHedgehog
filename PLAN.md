@@ -5384,3 +5384,8 @@ Screen14/20 deaths0 failing MZ1 MZ2 MZ3 LZ3 SBZ1 SBZ3. No guest change; demos/te
 MZ1 COMPLETE frame12270 deaths0. MZ2 best4069,1219 upper bypass open; MZ3 best1195,1629 north gap open; LZ3 elite5877,1132 via chute wrap/button3216, frontier sealed; SBZ1 best7151,1524 upper corridor open; SBZ3 best5577,1294 air/shaft open.
 Screen15/20 deaths0 failing MZ2 MZ3 LZ3 SBZ1 SBZ3. No guest change.
 **Not complete.**
+
+## Phase v162 (2026-12-29, v161 pushed 3335ae2)
+SBZ1 COMPLETE frame6026 deaths0. MZ2 plat3829,1037; MZ3 112px step $46@1168->1296 blocker (jump95); LZ3 frontier7077,108 pillar7168 / south5493 air; SBZ3 fast5525 air/shaft.
+Screen16/20 deaths0 failing MZ2 MZ3 LZ3 SBZ3. No guest change.
+**Not complete.**
