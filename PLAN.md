@@ -5389,3 +5389,8 @@ Screen15/20 deaths0 failing MZ2 MZ3 LZ3 SBZ1 SBZ3. No guest change.
 SBZ1 COMPLETE frame6026 deaths0. MZ2 plat3829,1037; MZ3 112px step $46@1168->1296 blocker (jump95); LZ3 frontier7077,108 pillar7168 / south5493 air; SBZ3 fast5525 air/shaft.
 Screen16/20 deaths0 failing MZ2 MZ3 LZ3 SBZ3. No guest change.
 **Not complete.**
+
+## Phase v163 (2026-12-29, v162 pushed 57ecfd9)
+SBZ3 COMPLETE frame11721 deaths0 capsule1568,363. MZ3 step mechanism solved ($33 lava/geyser ride), upper4668,946; MZ2 plat3829/gate pocket1653; LZ3 float6645 crush/south air.
+Screen17/20 deaths0 failing MZ2 MZ3 LZ3. No guest change.
+**Not complete.**
