@@ -409,6 +409,10 @@ pub struct ObjectManager {
     /// $2F d3=-1 lag landing (see platform branch):
     /// next continuation snap also -1, once.
     stand_snap_lag: bool,
+    /// ROM Random seed $FFF636 (level RAM, 0 at load;
+    /// first $29B4 call seeds $2A6D365A). Bubble maker
+    /// $64 is the modelled consumer.
+    rng_state: u32,
 }
 
 impl ObjectManager {
@@ -460,6 +464,7 @@ impl ObjectManager {
             standing_owner: -1,
             standing_fresh: false,
             stand_snap_lag: false,
+            rng_state: 0,
         }
     }
 
@@ -553,6 +558,7 @@ impl ObjectManager {
     }
 
     pub fn clear(&mut self) {
+        self.rng_state = 0;
         self.conveyor_reversed = false;
         self.slid_blocks.clear();
         self.standing_owner = -1;
@@ -995,8 +1001,30 @@ fn init_defaults(obj: &mut Object) {
             obj.timer = 240;
         }
         ID_BUBBLES | ID_AIR_BUBBLE_EXT => {
-            obj.width = 8;
-            obj.height = 8;
+            // ROM $126A4: width 16, priority 1, anim 6
+            // (maker, subtype >= $80) or anim = subtype
+            // (child 0/1 small, 2 big). Maker $32/$33 =
+            // subtype&$7F (extra[0]/[1]); child origin
+            // $30 = extra[2], yvel $FF78, wobble counter
+            // $26 = extra[7] (maker draws it at spawn).
+            obj.width = 16;
+            obj.height = 16;
+            obj.priority = 1;
+            if obj.id == ID_BUBBLES && obj.subtype >= 0x80 {
+                obj.anim = 6;
+                obj.frame = 19;
+                obj.extra[0] = (obj.subtype & 0x7F) as i16;
+                obj.extra[1] = (obj.subtype & 0x7F) as i16;
+                obj.timer = 0;
+            } else {
+                obj.anim = obj.subtype.min(2);
+                obj.frame = 0;
+                obj.yvel = -136;
+                obj.extra[0] = 0; // $2E big/touchable
+                obj.extra[1] = 0; // $1B script index
+                obj.extra[4] = 0; // $1E anim timer
+                obj.extra[5] = 0; // $1D previous anim
+            }
         }
         ID_CONVEYOR => {
             // ROM $1233C: subtype >= $80 spawner, $7F
@@ -1898,6 +1926,9 @@ pub struct ObjCtx {
     /// emitting continuation). -1 = none.
     pub mb_transfer_slot: i32,
     pub mb_transfer_top: i32,
+    /// ROM Random seed $FFF636, manager-filled and
+    /// written back after the object pass.
+    pub rng_state: u32,
 }
 
 impl ObjCtx {
@@ -1951,6 +1982,7 @@ impl ObjCtx {
             self_slot: -1,
             mb_transfer_slot: -1,
             mb_transfer_top: 0,
+            rng_state: 0,
         }
     }
 
@@ -2004,6 +2036,7 @@ impl ObjCtx {
             self_slot: self.self_slot,
             mb_transfer_slot: self.mb_transfer_slot,
             mb_transfer_top: self.mb_transfer_top,
+            rng_state: self.rng_state,
         }
     }
 }
@@ -2906,6 +2939,7 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
         b += 1;
     }
     let mut ctx_owned = ctx_in.copy_ctx();
+    ctx_owned.rng_state = mgr.rng_state;
     ctx_owned.ring_loss_timer = mgr.ring_loss_timer;
     ctx_owned.ring_loss_frame = mgr.ring_loss_frame;
     ctx_owned.conveyor_reversed = mgr.conveyor_reversed;
@@ -2986,7 +3020,7 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                         let ev0 = events.len();
                         let slot_id = obj.id;
                         ctx_owned.self_slot = idx as i32;
-                        update_one(obj, &ctx_owned, events, &mut spawns, idx);
+                        update_one(obj, &mut ctx_owned, events, &mut spawns, idx);
                         // Button presses feed the shared
                         // $FFF7E0 state other objects read
                         // ($66 wheel, $6B door, $52 low7).
@@ -3233,6 +3267,7 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
         }
         s += 1;
     }
+    mgr.rng_state = ctx_owned.rng_state;
     // SyncroAnim $4250 runs after ExecuteObjects in
     // the level loop ($3B2C): $FFFEC8 += $FFFEC6,
     // $FFFEC7 = rol7(accum) & 3, $FFFEC6 -= 1.
@@ -3347,7 +3382,7 @@ fn enemy_touch(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
     }
 }
 
-fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>, slot: usize) {
+fn update_one(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>, slot: usize) {
     match obj.id {
         ID_RING => {
             // extra[0]: sparkle timer after collection (routine 4).
@@ -3625,7 +3660,18 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
                 return;
             }
             obj.frame = 0;
-            if !ctx.player_dead && (ctx.player_x - obj.x_px()).abs() < 16 {
+// ROM $16EF2 touch box: dx in [-8,7]
+            // (addq #8, cmpi #$10, bcc), dy in
+            // [-64,39] (addi #$40, cmpi #$68, bcc).
+            // Passing below on another route (MZ2
+            // bottom y1356 vs lamppost 1920,668) must
+            // not activate; guest had x-only |dx|<16.
+            let dx = ctx.player_x - obj.x_px();
+            let dy = ctx.player_y - obj.y_px();
+            if !ctx.player_dead
+                && (-8..8).contains(&dx)
+                && (-64..40).contains(&dy)
+            {
                 obj.routine = 4;
                 obj.timer = 60;
                 events.push(ObjEvent::Checkpoint {
@@ -3802,7 +3848,37 @@ fn update_one(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns
     }
 }
 
-fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>, slot: usize) {
+/// ROM RandomNumber $29B4 exact: seed $FFF636,
+/// 0 seeds $2A6D365A; d1 = rol2(seed)+seed, then
+/// rol3(d1)+seed, result word = low+high of that,
+/// stored seed = result word in both halves via
+/// swap. Returns the 16-bit result in d0.
+fn rom_random(state: &mut u32) -> u16 {
+    if *state == 0 {
+        *state = 0x2A6D_365A;
+    }
+    let seed = *state;
+    let mut d1 = seed.rotate_left(2).wrapping_add(seed);
+    d1 = d1.rotate_left(3).wrapping_add(seed);
+    let result = (d1 as u16).wrapping_add((d1 >> 16) as u16);
+    *state = ((result as u32) << 16) | result as u32;
+    result
+}
+
+/// $64 child x wobble table $13E1C (128 signed bytes,
+/// counter $26 & $7F), added to origin $30.
+const BUBBLE_WOBBLE: [i32; 128] = [
+    0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2,
+    2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+    2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+    0, -1, -1, -1, -1, -1, -2, -2, -2, -2, -2, -3, -3, -3, -3, -3,
+    -3, -3, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4,
+    -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -3,
+    -3, -3, -3, -3, -3, -3, -2, -2, -2, -2, -2, -1, -1, -1, -1, -1,
+];
+
+fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>, slot: usize) {
     if is_boss(obj.id) {
         update_boss(obj, ctx, events, spawns);
         return;
@@ -6599,38 +6675,181 @@ fn update_rest(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawn
                 ));
             }
         }
-        ID_BUBBLES => {
-            // Vent: subtype high bit = big air bubble source. Spawns a
-            // rising bubble periodically; the vent itself is inert.
-            obj.timer -= 1;
-            if obj.timer <= 0 {
-                obj.timer = 90;
-                let big = if obj.subtype & 0x80 != 0 { 1 } else { 0 };
-                spawns.push(spawn_req(
-                    ID_AIR_BUBBLE_EXT,
-                    obj.x_px(),
-                    obj.y_px(),
-                    big,
-                    0,
-                    -0x80,
-                ));
+        ID_BUBBLES if obj.subtype >= 0x80 => {
+            // ROM $12812 maker (routine 10), decoded
+            // v166: active only underwater (water >
+            // maker y skips, $12818). Burst state $36 =
+            // extra[5] (bit7 big-eligible, bit6 big
+            // spawned, bit0 burst active), $34 burst
+            // index extra[4], row $3C extra[6], $32
+            // countdown extra[0], $33 extra[1], timer
+            // $38 = obj.timer. Setup ($36=0, timer
+            // expires; initial timer 0 spawns on load):
+            // random until (r&7)<6, $34=r&7 (burst of
+            // $34+1), row=r&12 into table $1294C,
+            // $32-=1; underflow resets $32=$33 and
+            // sets bit7 (s$80 every burst, s$81 every
+            // second). Spawn: timer = random&31, child
+            // $64 subtype = row[$34] (0/1), x offset
+            // (random&15)-8; big upgrade to subtype 2
+            // once per eligible burst ($128C2: r&3==0
+            // and bit6 clear, or r&3!=0 at $34==0 with
+            // bit6 set; bit6 latches either way at
+            // $34==0). Burst end: timer += 128 +
+            // (random&127), $36=0. Anim 6 frames
+            // 19/20/21, speed 15 ($1299C script 6).
+            if ctx.water_level > obj.y_px() {
+                return;
             }
-            obj.frame = ((ctx.frame / 8) % 4) as u8;
+            obj.extra[7] += 1;
+            obj.frame = 19 + ((obj.extra[7] / 16) % 3) as u8;
+            obj.timer -= 1;
+            if obj.timer >= 0 {
+                return;
+            }
+            if obj.extra[5] == 0 {
+                obj.extra[5] = 1;
+                loop {
+                    let r = rom_random(&mut ctx.rng_state);
+                    if r & 7 < 6 {
+                        obj.extra[4] = (r & 7) as i16;
+                        obj.extra[6] = (r & 12) as i16;
+                        break;
+                    }
+                }
+                obj.extra[0] -= 1;
+                if obj.extra[0] < 0 {
+                    obj.extra[0] = obj.extra[1];
+                    obj.extra[5] |= 0x80;
+                }
+            }
+            obj.timer = (rom_random(&mut ctx.rng_state) & 31) as i16;
+            const ROW: [u8; 18] = [
+                0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1,
+                0, 0, 1, 0,
+            ];
+            let row_idx = (obj.extra[6] + obj.extra[4])
+                .clamp(0, 17) as usize;
+            let mut subtype = ROW[row_idx];
+            let x_off =
+                (rom_random(&mut ctx.rng_state) & 15) as i32 - 8;
+            if obj.extra[5] & 0x80 != 0 {
+                let r = rom_random(&mut ctx.rng_state);
+                if r & 3 == 0 {
+                    if obj.extra[5] & 0x40 == 0 {
+                        obj.extra[5] |= 0x40;
+                        subtype = 2;
+                    }
+                } else if obj.extra[4] == 0 {
+                    if obj.extra[5] & 0x40 != 0 {
+                        subtype = 2;
+                    } else {
+                        obj.extra[5] |= 0x40;
+                    }
+                }
+            }
+            let mut req = spawn_req(
+                ID_BUBBLES,
+                obj.x_px() + x_off,
+                obj.y_px(),
+                subtype,
+                0,
+                -136,
+            );
+            // Child init $12712 draws Random for the
+            // wobble counter $26; draw here so the
+            // sequence count matches.
+            req.extra7 =
+                (rom_random(&mut ctx.rng_state) & 0x7F) as i16;
+            spawns.push(req);
+            obj.extra[4] -= 1;
+            if obj.extra[4] < 0 {
+                obj.timer +=
+                    128 + (rom_random(&mut ctx.rng_state) & 127)
+                        as i16;
+                obj.extra[5] = 0;
+            }
         }
-        ID_AIR_BUBBLE_EXT => {
-            obj.yvel = -0x80;
-            obj.xvel = tri(ctx.frame, obj.extra[2] as i32) / 4;
-            move_obj(obj);
-            obj.timer += 1;
-            obj.frame = if obj.subtype != 0 { 1 } else { 0 };
-            if obj.timer > 600 {
+        ID_BUBBLES | ID_AIR_BUBBLE_EXT => {
+            // ROM $1271C/$12736 child (routine 2/4):
+            // anim = subtype, scripts $1299C speed 14:
+            // anim0 frames 0,1,2 loop; anim1 frames
+            // 1-4 then $FC routine+2; anim2 frames
+            // 2,3,4,5,6 (frame 6 sets $2E big flag,
+            // extra[0], 61 updates after spawn) then $FC. Rise
+            // yvel $FF78 (-136), x = origin + wobble
+            // table $13E1C[counter $26], deletes at
+            // water level ($12736 y <= $FFF646, routine
+            // 6 one frame). Big touch $12960: |dx|<=16
+            // and |dy|<=16, Sonic vel cleared by the
+            // AirBubble handler, sfx $AD, bubble y-=5,
+            // height 19 width 9, routine 6.
+            if obj.routine == 6 {
                 obj.alive = false;
                 return;
             }
-            if obj.subtype != 0 && !ctx.player_dead && overlaps(obj, ctx) {
-                events.push(ObjEvent::AirBubble);
-                obj.alive = false;
+            if obj.routine == 2 {
+                if obj.anim as i16 != obj.extra[5] {
+                    obj.extra[5] = obj.anim as i16;
+                    obj.extra[1] = 0;
+                    obj.extra[4] = 0;
+                }
+                obj.extra[4] -= 1;
+                if obj.extra[4] < 0 {
+                    obj.extra[4] = 14;
+                    const SCRIPTS: [&[i16]; 3] = [
+                        &[0, 1, 2, -1],
+                        &[1, 2, 3, 4, -4],
+                        &[2, 3, 4, 5, 6, -4],
+                    ];
+                    let script =
+                        SCRIPTS[(obj.anim.min(2)) as usize];
+                    let idx = (obj.extra[1] as usize)
+                        .min(script.len() - 1);
+                    let byte = script[idx];
+                    obj.extra[1] += 1;
+                    if byte == -1 {
+                        // $FF loop to first frame.
+                        obj.frame = script[0] as u8;
+                        obj.extra[1] = 1;
+                    } else if byte == -4 {
+                        // $FC routine += 2 (anim stops,
+                        // frame held).
+                        obj.routine = 4;
+                    } else {
+                        obj.frame = byte as u8;
+                    }
+                }
+                if obj.frame == 6 {
+                    obj.extra[0] = 1;
+                }
             }
+            if obj.y_px() <= ctx.water_level {
+                obj.routine = 6;
+                return;
+            }
+            obj.extra[7] = (obj.extra[7] + 1) & 0x7F;
+            obj.x = (obj.extra[2] as i32
+                + BUBBLE_WOBBLE[obj.extra[7] as usize])
+                << 8;
+            if obj.extra[0] != 0
+                && !ctx.player_dead
+                && (ctx.player_x - obj.x_px()).abs() <= 16
+                && (ctx.player_y - obj.y_px()).abs() <= 16
+            {
+                events.push(ObjEvent::AirBubble);
+                obj.y -= 5 << 8;
+                obj.width = 9;
+                obj.height = 19;
+                obj.frame = 19;
+                obj.routine = 6;
+                return;
+            }
+            obj.yvel = -136;
+            obj.xvel = 0;
+            obj.y += obj.yvel;
+            obj.dy = obj.yvel;
+            obj.dx = 0;
         }
         ID_FAN => {
             // ROM $114FC exact: subtype bit1 = always on;
@@ -8784,6 +9003,36 @@ mod tests {
             }
         }
         assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn checkpoint_touch_box_rom() {
+        // ROM $16EF2: dx [-8,7], dy [-64,39] only.
+        for (x, y, want) in [
+            (100, 100, 1),
+            (92, 36, 1),
+            (107, 139, 1),
+            (100, 788, 0), // far below (MZ2 bottom)
+            (100, 35, 0),
+            (100, 140, 0),
+            (91, 100, 0),
+            (108, 100, 0),
+        ] {
+            let mut mgr = ObjectManager::new();
+            mgr.spawn(ID_LAMPPOST, 100, 100, 0);
+            let mut total = 0;
+            for _ in 0..4 {
+                let mut events: Vec<ObjEvent> = Vec::new();
+                update_objects(&mut mgr, &ctx_at(x, y), &mut events);
+                for e in events.iter() {
+                    match e {
+                        ObjEvent::Checkpoint { .. } => total += 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(total, want, "at {x},{y}");
+        }
     }
 
     #[test]
@@ -11443,6 +11692,156 @@ mod tests {
         assert_eq!((mgr.get(c).unwrap().width, mgr.get(c).unwrap().height, mgr.get(c).unwrap().frame), (32, 12, 1));
     }
 
+
+    #[test]
+    fn bubble_maker_burst_and_child_growth_v166() {
+        // ROM $126A4/$12812: s$80 maker underwater
+        // spawns on load (timer 0), burst children
+        // subtype 0/1 with one subtype-2 big, spawn
+        // interval random&31+1, burst gap >=128.
+        let mut mgr = ObjectManager::new();
+        let maker = mgr.spawn(ID_BUBBLES, 5920, 2040, 0x80).unwrap();
+        let mut ctx = ctx_at(4000, 1500);
+        ctx.camera_x = 5700;
+        ctx.camera_y = 1900;
+        ctx.water_level = 1500;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        let mut spawns: Vec<(u64, u8)> = Vec::new();
+        let mut seen = 0usize;
+        for f in 0..900u64 {
+            ctx.frame = f;
+            update_objects(&mut mgr, &ctx, &mut ev);
+            let mut n = 0;
+            for i in 0..MAX_OBJECTS {
+                if let Some(o) = mgr.get(i) {
+                    if o.alive && o.id == ID_BUBBLES && i != maker {
+                        n += 1;
+                        if n > seen {
+                            spawns.push((f, o.subtype));
+                        }
+                    }
+                }
+            }
+            if n > seen {
+                seen = n;
+            }
+        }
+        assert!(!spawns.is_empty());
+        assert_eq!(spawns[0].0, 0, "first spawn on load");
+        assert!(spawns.iter().any(|&(_, st)| st == 2),
+            "big child in first bursts: {:?}", spawns);
+        // No fixed 90f period: some interval != 90 and
+        // a burst gap over 100 exists.
+        let gaps: Vec<u64> = spawns.windows(2)
+            .map(|w| w[1].0 - w[0].0).collect();
+        assert!(gaps.iter().any(|&g| g > 100), "{:?}", gaps);
+        assert!(gaps.iter().all(|&g| g >= 1));
+        // Above water: maker inert.
+        let mut mgr2 = ObjectManager::new();
+        mgr2.spawn(ID_BUBBLES, 5920, 1200, 0x80);
+        let mut ctx2 = ctx_at(4000, 1500);
+        ctx2.camera_x = 5700;
+        ctx2.camera_y = 1100;
+        ctx2.water_level = 1500;
+        for f in 0..200u64 {
+            ctx2.frame = f;
+            update_objects(&mut mgr2, &ctx2, &mut ev);
+        }
+        assert_eq!(mgr2.active_count(), 1);
+    }
+
+    #[test]
+    fn bubble_child_rise_water_delete_and_catch_v166() {
+        // Big child subtype 2: frame 6 / touchable at
+        // +61 updates, rise -136/256, wobble within +-4 of
+        // origin, deletes at water level, catch box
+        // |dx|<=16 |dy|<=16 (ROM $12960).
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_BUBBLES, 1000, 1800, 2).unwrap();
+        let mut ctx = ctx_at(4000, 1500);
+        ctx.camera_x = 900;
+        ctx.camera_y = 1700;
+        ctx.water_level = 1500;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        for f in 0..61u64 {
+            ctx.frame = f;
+            ctx.camera_y = mgr.get(idx).unwrap().y_px() - 100;
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        let o = mgr.get(idx).unwrap();
+        assert_eq!(o.frame, 6);
+        assert_eq!(o.extra[0], 1);
+        assert_eq!(o.y, (1800 << 8) - 136 * 61);
+        assert!((o.x_px() - 1000).abs() <= 4);
+        // dy 17: no catch. dy 16: catch.
+        ctx.player_x = o.x_px();
+        ctx.player_y = o.y_px() - 17;
+        ev.clear();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(ev.is_empty());
+        let o = mgr.get(idx).unwrap();
+        ctx.player_x = o.x_px() + 16;
+        ctx.player_y = o.y_px() + 16;
+        ev.clear();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(mgr.get(idx).unwrap().routine, 6);
+        assert_eq!(mgr.get(idx).unwrap().height, 19);
+        assert_eq!(mgr.get(idx).unwrap().width, 9);
+        // Water-level delete (no 600f cap): small
+        // child crossing y<=water goes routine 6.
+        let mut mgr2 = ObjectManager::new();
+        let j = mgr2.spawn(ID_BUBBLES, 1000, 1501, 0).unwrap();
+        let mut ctx2 = ctx_at(4000, 1400);
+        ctx2.camera_x = 900;
+        ctx2.camera_y = 1400;
+        ctx2.water_level = 1500;
+        for f in 0..10u64 {
+            ctx2.frame = f;
+            update_objects(&mut mgr2, &ctx2, &mut ev);
+            if mgr2.get(j).is_none() {
+                break;
+            }
+        }
+        assert!(mgr2.get(j).is_none());
+    }
+
+    #[test]
+    fn bubble_s81_big_every_second_burst_v166() {
+        // s$81: $32 starts 1, first burst not
+        // big-eligible, second is. Track subtype-2
+        // spawn frame vs first burst gap.
+        let mut mgr = ObjectManager::new();
+        let maker = mgr.spawn(ID_BUBBLES, 5040, 1900, 0x81).unwrap();
+        let mut ctx = ctx_at(4000, 1500);
+        ctx.camera_x = 4900;
+        ctx.camera_y = 1800;
+        ctx.water_level = 1500;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        let mut first_big: Option<u64> = None;
+        let mut seen_big = false;
+        for f in 0..1500u64 {
+            ctx.frame = f;
+            update_objects(&mut mgr, &ctx, &mut ev);
+            for i in 0..MAX_OBJECTS {
+                if let Some(o) = mgr.get(i) {
+                    if o.alive && i != maker && o.subtype == 2
+                        && !seen_big
+                    {
+                        seen_big = true;
+                        first_big = Some(f);
+                    }
+                }
+            }
+        }
+        // First burst ends by ~6*32=192, gap >=128, so
+        // a second-burst big cannot appear before the
+        // gap; assert it appears at all and not in
+        // the opening frames.
+        let fb = first_big.expect("s81 big eventually");
+        assert!(fb > 100, "first big at {}", fb);
+    }
+
     #[test]
     fn lz_block_floats_to_water_and_sinks_when_stood() {
         // s27 float: rises 2px/f toward water 184.
@@ -11661,6 +12060,7 @@ impl Clone for ObjectManager {
             standing_owner: self.standing_owner,
             standing_fresh: self.standing_fresh,
             stand_snap_lag: self.stand_snap_lag,
+            rng_state: self.rng_state,
         }
     }
 }
@@ -11753,6 +12153,7 @@ impl Clone for ObjCtx {
             self_slot: self.self_slot,
             mb_transfer_slot: self.mb_transfer_slot,
             mb_transfer_top: self.mb_transfer_top,
+            rng_state: self.rng_state,
         }
     }
 }

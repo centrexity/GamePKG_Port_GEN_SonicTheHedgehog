@@ -3836,7 +3836,12 @@ impl Sonic {
                     self.player.yvel = 0;
                 }
                 ObjEvent::AirBubble => {
+                    // ROM $1277E: sfx $AD, Sonic xvel/
+                    // yvel/gsp cleared on catch.
                     self.player.reset_air();
+                    self.player.xvel = 0;
+                    self.player.yvel = 0;
+                    self.player.gsp = 0;
                     self.play_sfx(SFX_BUBBLE);
                 }
                 ObjEvent::ButtonPressed(_) => {
