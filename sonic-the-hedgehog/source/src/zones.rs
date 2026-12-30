@@ -259,6 +259,28 @@ impl Boss {
         }
     }
 
+    // ReactToItem body overlap (ROM $1ADE6): every
+    // Eggman boss init sets collision $20=$0F (GHZ $3D
+    // $1777E, MZ $73 $18260, SYZ $75 $1912A, LZ $77
+    // $17E6A, SLZ $7A $188F4, FZ $76/$82 $1985C), and
+    // React_Sizes $1AE2E entry ($0F-1) is 24x24
+    // half-extents. Overlap is |dx| <= 24+8 and
+    // |dy| <= 24+obHeight-3 (obHeight 14 curled, 19
+    // standing), inclusive. The previous generic
+    // 28x28 box was narrower than the original on
+    // both axes (MZ boss y556-588 over arena floors
+    // 684/716 is the tightest case).
+    pub fn touches(
+        &self,
+        player_x: i32,
+        player_y: i32,
+        player_height: i32,
+    ) -> bool {
+        (player_x - self.x).abs() <= 32 * 256
+            && (player_y - self.y).abs()
+                <= (21 + player_height) * 256
+    }
+
     // Register a player hit. Returns true when the hit
     // counted (not during post-hit invulnerability).
     pub fn hit(&mut self) -> bool {
@@ -770,6 +792,24 @@ mod tests {
             }
             i = i + 1;
         }
+    }
+
+    #[test]
+    fn boss_touch_react_box_v164() {
+        // ROM ReactToItem $1ADE6 + React_Sizes $1AE2E:
+        // boss col $0F = 24x24, |dx| <= 32,
+        // |dy| <= 24+obHeight-3 (35 curled h14,
+        // 40 standing h19), inclusive.
+        let boss = Boss::new(ZONE_MZ, 6144, 6720, 668);
+        assert_eq!((boss.x, boss.y), (6640 * 256, 556 * 256));
+        assert!(boss.touches(boss.x + 32 * 256, boss.y, 14));
+        assert!(!boss.touches(boss.x + 33 * 256, boss.y, 14));
+        assert!(boss.touches(boss.x, boss.y + 35 * 256, 14));
+        assert!(!boss.touches(boss.x, boss.y + 36 * 256, 14));
+        assert!(boss.touches(boss.x, boss.y + 40 * 256, 19));
+        assert!(!boss.touches(boss.x, boss.y + 41 * 256, 19));
+        // dy33 curled now touches; old 28 box missed it.
+        assert!(boss.touches(boss.x, boss.y + 33 * 256, 14));
     }
 
     #[test]

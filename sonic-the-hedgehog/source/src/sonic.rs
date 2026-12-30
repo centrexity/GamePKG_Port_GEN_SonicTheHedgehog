@@ -2994,10 +2994,16 @@ impl Sonic {
                 self.play_music_mode(MUSIC_BOSS);
             }
             // Touch: rolling/jumping into body = hit,
-            // otherwise hazard hurts.
-            let dx = (self.player.x - boss.x).abs();
-            let dy = (self.player.y - boss.y).abs();
-            if boss.state == zones::BOSS_FIGHT && dx < 28 * 256 && dy < 28 * 256 {
+            // otherwise hazard hurts. Body box is the
+            // ROM ReactToItem overlap (zones::Boss::
+            // touches), not a generic 28x28 radius.
+            if boss.state == zones::BOSS_FIGHT
+                && boss.touches(
+                    self.player.x,
+                    self.player.y,
+                    self.player.height as i32,
+                )
+            {
                 if self.player.rolling || self.player.jumping
                     || self.player.invincible_timer > 0
                 {

@@ -5394,3 +5394,9 @@ Screen16/20 deaths0 failing MZ2 MZ3 LZ3 SBZ3. No guest change.
 SBZ3 COMPLETE frame11721 deaths0 capsule1568,363. MZ3 step mechanism solved ($33 lava/geyser ride), upper4668,946; MZ2 plat3829/gate pocket1653; LZ3 float6645 crush/south air.
 Screen17/20 deaths0 failing MZ2 MZ3 LZ3. No guest change.
 **Not complete.**
+
+## Phase v164-v165 (2026-12-29, v163 pushed 1f4e46c)
+Boss touch ROM React box fix (dx32 dy35/40); MZ3 COMPLETE14177 boss0, GHZ3/SLZ3/FZ replanned boss0. MZ2 gate/bottom states, lamppost x-pass activation flagged. LZ3 bubble audit: $61 s30 block not bubble, makers $64 s80/s81 guest period/rise/life differ ROM, catch5920 proven pit-fall.
+Screen18/20 deaths0 failing MZ2 LZ3.
+Verification phase-v164/verify/final-verify.log: tests244+1 both, host0, demos1377/1235/1570, frametimes mean2.210-2.248 (host load) run2 zero>10 runs1/3 spikes worst45.558/14.673 hash66af75db.
+**Not complete.**
