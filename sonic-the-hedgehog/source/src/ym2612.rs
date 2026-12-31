@@ -532,6 +532,9 @@ fn update_envelope(op: &mut Operator, base_freq: f64, sample_rate: u32) {
     let sr = sample_rate as f32;
     // Key-code / rate-scaling approximation: higher notes and higher RS
     // make the envelope faster. UNVERIFIED: exact key-code derivation.
+    // Dead for Sonic: RS=0 in every operator of every voice (128-voice
+    // census, v171 lane C), so rs_boost is identically 0 in this game;
+    // EG/DT/PM tables remain UNVERIFIED without hardware capture.
     let key_code = if base_freq > 1.0 {
         ((base_freq.log2() - 4.0) * 4.0).clamp(0.0, 31.0)
     } else {

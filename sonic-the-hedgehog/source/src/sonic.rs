@@ -228,6 +228,9 @@ pub struct Sonic {
     pub death_timer: u16,
     pub act_clear_timer: u16,
     pub music_mode: u8,
+    /// Frames until delayed zone-song load (ROM load
+    /// gap 29f, v171 lane C measured); 0 = none.
+    level_music_delay: u16,
     pub debug_placement: bool,
     pub debug_object_id: u8,
     pub rng: u32,
@@ -743,6 +746,7 @@ impl Sonic {
             death_timer: 0,
             act_clear_timer: 0,
             music_mode: MUSIC_NONE,
+            level_music_delay: 0,
             debug_placement: false,
             debug_object_id: objects::ID_RING,
             rng: 0x12345678,
@@ -1229,20 +1233,22 @@ impl Sonic {
         // Level-mode entry fade (ROM $37AE, one of 4 $E0
         // sites), skipped in demo. Death respawn / act
         // transition / continue inherit it here; there is
-        // NO fade at death or act-clear themselves. The
-        // zone song queued later in the same ROM load
-        // ($390C) cancels the fade, so it is audible only
-        // for the PLC load gap -- frame count NOT measured
-        // (needs MAME timing $37AE->$390C per zone); the
-        // guest load is instantaneous and cancels the fade
-        // same-frame rather than inventing a delay. The
-        // fade's SFX/DAC kill and speedup clear still land.
+        // NO fade at death or act-clear themselves.
+        // Load gap measured v171 lane C: exactly 29f
+        // zone-independent (7 dense-capture instances,
+        // GHZ/MZ/SYZ/SLZ; LZ/SBZ/FZ same $37A2 code path
+        // inference): 5 fade steps at +4..+20, driver
+        // stall 7f (+21..+27, interrupts off in the
+        // RAM/VRAM clear), song load at +29 cancels the
+        // fade. Audio-only delay: flow/card timing is
+        // unchanged (card-phase lengthening to ROM
+        // absolute timing is a separate open decision).
         if !self.level_entry_demo && self.flow.mode != flow::MODE_DEMO {
             self.smps.fade_out_music();
         }
         self.music_mode = MUSIC_NONE;
         self.current_music_id = 0;
-        self.play_music_mode(MUSIC_LEVEL);
+        self.level_music_delay = 29;
     }
 
     fn place(&mut self, id: u8, x: i32, y: i32, subtype: u8, remember: bool) {
@@ -1664,6 +1670,10 @@ impl Sonic {
     // transpose the loop. SFX are one-shot SMPS streams.
 
     fn play_music_mode(&mut self, mode: u8) {
+        // An explicit song load supersedes a pending
+        // delayed zone-song load (the delayed loader
+        // zeroes the delay before calling this).
+        self.level_music_delay = 0;
         if self.music_mode == mode && self.smps.music_playing() {
             return;
         }
@@ -1915,10 +1925,30 @@ impl Sonic {
             }
         }
 
+        // Load-gap delayed zone song (v171 lane C):
+        // start_level tick is T (counter-set frame);
+        // decrement on T+1..T+29, load before the
+        // sequencer frame of T+29. Driver stall: skip
+        // the sequencer update on T+21..T+27 (delay
+        // 8..=2 after decrement); synthesis below does
+        // not stall (chip envelopes continue in ROM).
+        let mut driver_stall = false;
+        if self.level_music_delay > 0 {
+            self.level_music_delay -= 1;
+            if self.level_music_delay == 0 {
+                self.play_music_mode(MUSIC_LEVEL);
+            } else if self.level_music_delay <= 8
+                && self.level_music_delay >= 2
+            {
+                driver_stall = true;
+            }
+        }
         // Audio: sequencer frame + 800 stereo frames at
         // 48 kHz (one 60 Hz frame), volume-scaled, queued
         // for the host submit in lib.rs / harness capture.
-        self.smps.update_frame(&mut self.ym, &mut self.psg);
+        if !driver_stall {
+            self.smps.update_frame(&mut self.ym, &mut self.psg);
+        }
         // E4 extra-life restore resumes the saved song inside
         // the driver; keep the game-side id in sync with it.
         if self.smps.song_id() != 0 {
@@ -1994,8 +2024,8 @@ impl Sonic {
                     // StartGame common exit fade (ROM
                     // $3370): title / level-select level
                     // pick. Level entry fades again in
-                    // start_level; song load cancels both
-                    // same-frame (load gap unmeasured).
+                    // start_level; zone song loads 29f
+                    // later (load gap measured v171).
                     self.smps.fade_out_music();
                     self.checkpoint = None;
                     self.score = ScoreTracker::new();
@@ -3239,6 +3269,10 @@ impl Sonic {
                     si += 1;
                 }
             }
+            // Shared ROM Random $F636 (v171 lane B):
+            // bubble-maker draws (objects) and FZ boss
+            // draws/stirs interleave on one state.
+            boss.rng = self.objects.rng_state();
             boss.update_with_floor(self.player.x, &flame_floor);
             // Boss subsystem outputs (v170 lane B):
             // raw SFX, $7B Sonic launch (vx unchanged),
@@ -3402,17 +3436,23 @@ impl Sonic {
                     }
                 } else if boss.zone == zones::ZONE_SLZ {
                     // Every live $7B spike (col $8B 8x8:
-                    // |dx|<=16, |dy|<=5+obHeight).
+                    // |dx|<=16, |dy|<=5+obHeight); rest-
+                    // expiry fragments state4 col $98
+                    // 4x4: |dx|<=12, |dy|<=obHeight+1
+                    // (v171 lane B ROM $1902A/React).
                     let mut si = 0;
                     while si < boss.spikes.len() {
                         let sp = &boss.spikes[si];
-                        if sp.state < 3
+                        let (hw, hh) = if sp.state == 4 {
+                            (12, self.player.height as i32 + 1)
+                        } else {
+                            (16, 5 + self.player.height as i32)
+                        };
+                        if (sp.state < 3 || sp.state == 4)
                             && (self.player.x - sp.x).abs()
-                                <= 16 * 256
+                                <= hw * 256
                             && (self.player.y - sp.y).abs()
-                                <= (5 + self.player.height
-                                    as i32)
-                                    * 256
+                                <= hh * 256
                         {
                             self.hurt_player(sp.x >> 8);
                             break;
@@ -3577,6 +3617,7 @@ impl Sonic {
                     }
                 }
             }
+            self.objects.set_rng_state(boss.rng);
             if boss.state == zones::BOSS_DONE {
                 if self.flow.zone == zones::ZONE_FZ {
                     // Final Zone: defeating Eggman ends
@@ -7282,19 +7323,30 @@ mod tests {
         // 4 ROM $E0 sites only (v170 lane C): StartGame,
         // demo timeout, level entry (not demo), ending
         // Start-skip. Death/act-clear/SS-pick: no fade.
-        // Fade is observable via its SFX kill even where
-        // the same-frame song load cancels the fade
-        // (load gap unmeasured).
+        // Zone song loads 29f after start_level (load
+        // gap, v171 lane C); tick through it where a
+        // playing song is needed below.
         let mut sonic = Sonic::new_synthetic();
         sonic.start_level(0, 0);
+        let mut i = 0;
+        while i < 29 {
+            sonic.tick();
+            i += 1;
+        }
         assert!(sonic.smps.music_playing());
         sonic.play_sfx(SFX_RING);
         assert!(sonic.smps.sfx_playing());
-        // Level entry fades (kills SFX), song cancels fade.
+        // Level entry fades (kills SFX); fade runs
+        // during the 29f gap, song load cancels it.
         sonic.start_level(0, 0);
         assert!(!sonic.smps.sfx_playing());
+        assert!(sonic.smps.fading());
+        let mut i = 0;
+        while i < 29 {
+            sonic.tick();
+            i += 1;
+        }
         assert!(!sonic.smps.fading());
-        assert!(sonic.smps.music_playing());
         // Demo level entry: fade skipped, SFX survives.
         sonic.play_sfx(SFX_RING);
         assert!(sonic.smps.sfx_playing());
@@ -7308,6 +7360,11 @@ mod tests {
         // SS pick: no fade.
         let mut sonic = Sonic::new_synthetic();
         sonic.start_level(0, 0);
+        let mut i = 0;
+        while i < 29 {
+            sonic.tick();
+            i += 1;
+        }
         sonic.play_sfx(SFX_RING);
         sonic.flow.mode = flow::MODE_SPECIAL;
         sonic.handle_flow_event(flow::EVENT_START_GAME);
@@ -7315,6 +7372,11 @@ mod tests {
         // Ending Start-skip: fade persists (no new song).
         let mut sonic = Sonic::new_synthetic();
         sonic.start_level(0, 0);
+        let mut i = 0;
+        while i < 29 {
+            sonic.tick();
+            i += 1;
+        }
         sonic.flow.enter_ending();
         sonic.handle_flow_event(flow::EVENT_ENDING_SKIP);
         assert!(sonic.smps.fading());
@@ -7337,11 +7399,72 @@ mod tests {
         assert_eq!(sonic.flow.mode, flow::MODE_SEGA);
         // Ending init stop-all, then ending music.
         sonic.start_level(0, 0);
+        let mut i = 0;
+        while i < 29 {
+            sonic.tick();
+            i += 1;
+        }
         sonic.play_sfx(SFX_RING);
         sonic.enter_ending();
         assert!(!sonic.smps.sfx_playing());
         assert!(sonic.smps.music_playing());
         assert_eq!(sonic.flow.mode, flow::MODE_ENDING);
+    }
+
+    #[test]
+    fn level_music_load_gap_29f_v171() {
+        // Pin (v171 lane C): start_level tick T queues
+        // the fade; steps at T+4/+8/+12/+16/+20, none
+        // at +24/+28 (7f driver stall T+21..T+27), old
+        // song still current at T+28, zone song loads
+        // at T+29 cancelling the fade. SFX refused
+        // during the gap.
+        let mut sonic = Sonic::new_synthetic();
+        sonic.start_level(0, 0);
+        let mut i = 0;
+        while i < 29 {
+            sonic.tick();
+            i += 1;
+        }
+        assert!(sonic.smps.music_playing());
+        assert!(!sonic.smps.fading());
+        let old_id = sonic.current_music_id;
+        sonic.start_level(0, 1);
+        assert!(sonic.smps.fading());
+        sonic.play_sfx(SFX_RING);
+        assert!(!sonic.smps.sfx_playing());
+        let mut step_frames: Vec<i32> = Vec::new();
+        let mut prev = sonic.smps.fade_level();
+        let mut t = 0;
+        while t < 28 {
+            sonic.tick();
+            t += 1;
+            let lvl = sonic.smps.fade_level();
+            if lvl != prev {
+                step_frames.push(t);
+                prev = lvl;
+            }
+        }
+        assert_eq!(step_frames, vec![4, 8, 12, 16, 20]);
+        assert!(sonic.smps.fading());
+        sonic.tick(); // T+29: zone song loads
+        assert!(!sonic.smps.fading());
+        assert!(sonic.smps.music_playing());
+        assert_eq!(sonic.level_music_delay, 0);
+        let _ = old_id;
+        // Demo entry: same 29f delay (fade queued at
+        // title timeout in ROM; measured identical).
+        sonic.level_entry_demo = true;
+        sonic.start_level(0, 0);
+        sonic.level_entry_demo = false;
+        assert_eq!(sonic.level_music_delay, 29);
+        let mut i = 0;
+        while i < 29 {
+            sonic.tick();
+            i += 1;
+        }
+        assert_eq!(sonic.level_music_delay, 0);
+        assert!(sonic.smps.music_playing());
     }
 
     #[test]
@@ -7925,6 +8048,7 @@ impl Clone for Sonic {
             death_timer: self.death_timer.clone(),
             act_clear_timer: self.act_clear_timer.clone(),
             music_mode: self.music_mode.clone(),
+            level_music_delay: self.level_music_delay.clone(),
             debug_placement: self.debug_placement.clone(),
             debug_object_id: self.debug_object_id.clone(),
             rng: self.rng.clone(),

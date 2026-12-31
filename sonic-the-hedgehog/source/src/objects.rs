@@ -431,6 +431,17 @@ impl ObjectManager {
         self.stand_snap_lag
     }
 
+    /// Shared ROM Random state $F636: bubble maker
+    /// here, FZ boss draws/stirs via Boss::rng sync
+    /// in sonic.rs (v171 lane B sharing).
+    pub fn rng_state(&self) -> u32 {
+        self.rng_state
+    }
+
+    pub fn set_rng_state(&mut self, v: u32) {
+        self.rng_state = v;
+    }
+
     pub fn buttons_mask(&self) -> u16 {
         self.buttons
     }
@@ -4034,11 +4045,9 @@ fn rom_random(state: &mut u32) -> u16 {
     if *state == 0 {
         *state = 0x2A6D_365A;
     }
-    let seed = *state;
-    let mut d1 = seed.rotate_left(2).wrapping_add(seed);
-    d1 = d1.rotate_left(3).wrapping_add(seed);
+    let d1 = state.wrapping_mul(41);
     let result = (d1 as u16).wrapping_add((d1 >> 16) as u16);
-    *state = ((result as u32) << 16) | result as u32;
+    *state = ((result as u32) << 16) | (d1 as u16) as u32;
     result
 }
 

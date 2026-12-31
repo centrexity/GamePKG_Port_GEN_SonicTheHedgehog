@@ -535,10 +535,10 @@ impl Boss {
         // boss spawns there in the guest).
         let (sx, sy) = match zone {
             ZONE_MZ => (6640 * 256, 556 * 256),
-            ZONE_GHZ => (11008 * 256, 760 * 256),
-            ZONE_SYZ => ((arena_right_px + 64) * 256, 1242 * 256),
+            ZONE_GHZ => (10848 * 256, 640 * 256),
+            ZONE_SYZ => (11696 * 256, 1242 * 256),
             ZONE_SLZ => (8584 * 256, 552 * 256),
-            ZONE_LZ | ZONE_SBZ => (7584 * 256, 1472 * 256),
+            ZONE_LZ | ZONE_SBZ => (7696 * 256, 1472 * 256),
             ZONE_FZ => (8544 * 256, 1444 * 256),
             _ => ((arena_right_px + 64) * 256, (base_y_px - 96) * 256),
         };
@@ -587,7 +587,7 @@ impl Boss {
             defeated_flag: false,
             pend_spawned: false,
             fz: FzState::new(),
-            rng: 0x2545_F491,
+            rng: 0,
             wait_timer: 0,
             lava_timer: 0,
             flame_x: 0,
@@ -605,15 +605,17 @@ impl Boss {
     }
 
     fn next_rng(&mut self) -> u32 {
-        // xorshift32; ROM RandomNumber seed/sequence is
-        // frame-dependent and unproven, determinism here
-        // is what the act records need.
-        let mut v = self.rng;
-        v ^= v << 13;
-        v ^= v >> 17;
-        v ^= v << 5;
-        self.rng = v;
-        v
+        // ROM RandomNumber $29B4 exact: state $F636,
+        // 0 seeds $2A6D365A; d1 = 41*state (asl2+add,
+        // asl3+add); result = low16+high16 of d1;
+        // stored state = result<<16 | low16(d1).
+        if self.rng == 0 {
+            self.rng = 0x2A6D_365A;
+        }
+        let d1 = self.rng.wrapping_mul(41);
+        let result = (d1 as u16).wrapping_add((d1 >> 16) as u16);
+        self.rng = ((result as u32) << 16) | (d1 as u16) as u32;
+        result as u32
     }
 
     // ReactToItem body overlap (ROM $1ADE6): every
@@ -1500,9 +1502,35 @@ impl Boss {
                         * 256;
                     timer -= 1;
                     if timer == 0 {
+                        // ROM $1902A routine8 ($28=$20):
+                        // parent becomes $3F explosion
+                        // (col cleared) at y=seesaw_y and
+                        // spawns 4 fragments $7B routine
+                        // 10, col $98 (4x4), vel table
+                        // $190A0. Modelled as state 4.
                         state = 3;
                         timer = 32;
                         frag = true;
+                        let fx = sx;
+                        let fy = saw.y * 256;
+                        for (vx, vy) in [
+                            (-256, -832),
+                            (-160, -576),
+                            (256, -832),
+                            (160, -576),
+                        ] {
+                            self.spikes.push(SlzSpike {
+                                x: fx,
+                                y: fy,
+                                xvel: vx,
+                                yvel: vy,
+                                state: 4,
+                                side: side,
+                                seesaw: seesaw,
+                                timer: 0,
+                                fragments: true,
+                            });
+                        }
                     }
                 }
             } else if state == 2 {
@@ -1510,6 +1538,17 @@ impl Boss {
                     &mut sx, &mut sy, &mut svx, &mut svy,
                     &mut state, &mut side, seesaw, &mut timer,
                 );
+            } else if state == 4 {
+                // Fragment routine10 $190B0: move,
+                // gravity +$18 after; ROM deletes
+                // offscreen (render bit7 clear);
+                // guest proxy: below arena.
+                sx += svx;
+                sy += svy;
+                svy += 0x18;
+                if sy > (saw.y + 256) * 256 {
+                    delete = true;
+                }
             } else {
                 timer -= 1;
                 if timer <= 0 {
@@ -1843,6 +1882,9 @@ impl Boss {
         }
         match self.fz.machine_sub {
             0 => {
+                // ROM $19EA2: addq.l #1,$F636 every
+                // frame in sub0 (seed stir).
+                self.rng = self.rng.wrapping_add(1);
                 // Wait camera x >= $2450=9296 (player
                 // proxy: camera = player_x - 160).
                 if player_x - 160 * 256 >= 9296 * 256 {
@@ -1942,28 +1984,36 @@ impl Boss {
                 }
             }
             8 => {
-                // Flee east, vx by Sonic distance
-                // (table $1A074 approximated), to
-                // x9904, then jump vx=576 vy=-1216.
+                // Flee east (ROM $1A074): move first,
+                // vy+=$10, bounce vy=-64 at y>=1443,
+                // then vx by Sonic distance dx:
+                // <0:1280, <112:1024, <120:768,
+                // <128:512, <136:384, <144:256,
+                // <200:128, else 0. Applies next frame.
+                self.fz.main_x += self.xvel;
+                self.fz.main_y += self.yvel;
+                self.yvel += 16;
+                if self.fz.main_y >= 1443 * 256 {
+                    self.yvel = -64;
+                }
                 let dx = (self.fz.main_x - player_x) >> 8;
                 self.xvel = if dx < 0 {
                     1280
                 } else if dx < 112 {
                     1024
-                } else if dx < 128 {
+                } else if dx < 120 {
                     768
-                } else if dx < 144 {
+                } else if dx < 128 {
                     512
-                } else if dx < 160 {
+                } else if dx < 136 {
                     384
-                } else if dx < 216 {
+                } else if dx < 144 {
                     256
+                } else if dx < 200 {
+                    128
                 } else {
                     0
                 };
-                self.fz.main_x += self.xvel;
-                self.fz.main_y += self.yvel;
-                self.yvel += 16;
                 if self.fz.main_x >= 9904 * 256 {
                     self.fz.main_x = 9904 * 256;
                     self.xvel = 576;
@@ -2129,8 +2179,14 @@ impl Boss {
         if self.zone != ZONE_FZ
             || self.fz.phase != 2
             || self.fz.machine_sub != 2
-            || !curled
         {
+            return None;
+        }
+        // ROM $19F50: addq.w #7,$F636.w (high word)
+        // on every standing-on-top frame, curled or
+        // not (caller verified standing geometry).
+        self.rng = self.rng.wrapping_add(7 << 16);
+        if !curled {
             return None;
         }
         let vx = if player_x >= self.fz.main_x {
@@ -2935,7 +2991,7 @@ mod tests {
             guard += 1;
         }
         assert_eq!(boss.anchor_x, 10752 * 256);
-        assert_eq!(boss.anchor_y, 760 * 256);
+        assert_eq!(boss.anchor_y, 800 * 256);
         assert!(boss.pend_spawned);
         let mut min_x = boss.x;
         let mut max_x = boss.x;

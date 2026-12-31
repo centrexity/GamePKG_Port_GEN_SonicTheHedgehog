@@ -607,8 +607,9 @@ impl Smps {
     /// (frame 160) is stop-all. Not a stream flag -- F4 is
     /// modulation off. Loading a new song cancels the fade
     /// (ROM song-load clear), so at level load the fade is
-    /// audible only for the ROM load gap (unmeasured; the
-    /// guest load is instantaneous and cancels same-frame).
+    /// audible only for the ROM load gap: 29f measured
+    /// v171 lane C (5 steps, 7f driver stall), modelled
+    /// as a delayed zone-song load in sonic.rs.
     pub fn fade_out_music(&mut self) {
         if self.sfx_playing {
             self.pending_silence_sfx = true;
@@ -645,6 +646,11 @@ impl Smps {
 
     pub fn fading(&self) -> bool {
         self.fading
+    }
+
+    /// Current fade volume offset (steps applied).
+    pub fn fade_level(&self) -> i32 {
+        self.fade_level
     }
 
     pub fn sfx_playing(&self) -> bool {
