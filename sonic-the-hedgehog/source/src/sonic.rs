@@ -1412,7 +1412,17 @@ impl Sonic {
                 // movers ROM would keep executing, and
                 // unscoped identity respawn regressed
                 // the act screen 19/20 -> 8/20 (v79).
-                let scoped = matches!(id, 0x32 | 0x33 | 0x52);
+                // $63 spawner placements (v173): slot
+                // identity like $32/$33/$52 -- the
+                // spawner deletes itself after spawning
+                // its group (ROM $12460 transforms into
+                // the first child); without identity
+                // the placement tracked a reused child
+                // slot and suppress then blocked the
+                // spawner for as long as its column
+                // stayed in window.
+                let scoped = matches!(id, 0x32 | 0x33 | 0x52)
+                    || (id == 0x63 && subtype >= 0x80);
                 let code = -(i as i16) - 2;
                 let exists = match self.objects.get(slot as usize) {
                     Some(o) => {
@@ -1427,6 +1437,14 @@ impl Sonic {
                 if !exists {
                     // Collected/destroyed while spawned.
                     self.placements[i].slot = -1;
+                    if id == 0x63 && subtype >= 0x80 && in_window {
+                        // ObjPosLoad is entry-only: the
+                        // spawner does not respawn until
+                        // its column leaves the window
+                        // (ROM group latch $F7C1 also
+                        // guards duplicates, objects.rs).
+                        self.placements[i].suppress = true;
+                    }
                     if remember {
                         self.placements[i].done = true;
                         self.respawn.remember(i as i16);
@@ -1488,7 +1506,9 @@ impl Sonic {
                         obj.render_flip_y = flip_y;
                         obj.respawn_idx = if remember {
                             i as i16
-                        } else if matches!(id, 0x32 | 0x33 | 0x52) {
+                        } else if matches!(id, 0x32 | 0x33 | 0x52)
+                            || (id == 0x63 && subtype >= 0x80)
+                        {
                             -(i as i16) - 2
                         } else {
                             -1
@@ -3273,7 +3293,12 @@ impl Sonic {
             // bubble-maker draws (objects) and FZ boss
             // draws/stirs interleave on one state.
             boss.rng = self.objects.rng_state();
-            boss.update_with_floor(self.player.x, &flame_floor);
+            boss.update_with_floor(
+                self.player.x,
+                self.camera.x,
+                self.camera.y,
+                &flame_floor,
+            );
             // Boss subsystem outputs (v170 lane B):
             // raw SFX, $7B Sonic launch (vx unchanged),
             // seesaw target write, defeat score.
@@ -3779,16 +3804,17 @@ impl Sonic {
                 return;
             }
         }
-        // Scrap Brain Act 3 exit: the final spring row
-        // (x3600-3824, y152) launches Sonic straight into
-        // Final Zone — no boss, capsule, signpost or tally.
+        // Scrap Brain Act 3 exit: ROM DynScr LZ act3
+        // handler $6F66 (v173 lane C decode): camx >=
+        // $D00 (3328) AND Sonic y < $18 (24) sets the
+        // Final Zone level -- no boss, capsule,
+        // signpost or tally. (Guest formerly used
+        // player x3540-3920/y<64/vy<0.)
         if self.flow.zone == zones::ZONE_SBZ
             && self.flow.act == 2
             && self.real_level
-            && self.player.x_px() >= 3540
-            && self.player.x_px() <= 3920
-            && self.player.y_px() < 64
-            && self.player.yvel < 0
+            && self.camera.x >= 3328
+            && self.player.y_px() < 24
         {
             self.checkpoint = None;
             self.start_level(zones::ZONE_FZ, 0);
@@ -4482,6 +4508,11 @@ impl Sonic {
                 ObjEvent::ConveyorReversed => {
                     // Manager-owned $F7C0 state
                     // (objects.rs, v126); no player
+                    // effect.
+                }
+                ObjEvent::ConveyorSpawned(_) => {
+                    // Manager-owned $F7C1 latch
+                    // (objects.rs, v173); no player
                     // effect.
                 }
                 ObjEvent::BlockSlid { .. } => {
@@ -5540,8 +5571,8 @@ impl Sonic {
             let size = self.vdp.vram[base + 2];
             gfx::write_vram_word(&mut self.vdp, base + 2, (size as u16) << 8);
         }
-        // Boss sprite.
-        if let Some(boss) = self.boss.as_ref() {
+        // Boss sprite (absent pre-spawn, v173 gating).
+        if let Some(boss) = self.boss.as_ref().filter(|b| b.activated) {
             if count < 80 {
                 let bx = (boss.x >> 8) - cam_x - 24;
                 let by = (boss.y >> 8) - cam_y - 24;
@@ -5736,7 +5767,7 @@ impl Sonic {
         // Boss: Eggman mappings attributed to id $3D (code600,
         // lower confidence); art via boss PLC not yet bound,
         // so this may show wrong tiles. Documented.
-        if let Some(boss) = self.boss.as_ref() {
+        if let Some(boss) = self.boss.as_ref().filter(|b| b.activated) {
             let bx = (boss.x >> 8) - cam_x;
             let by = (boss.y >> 8) - cam_y;
             if bx > -96 && bx < 416 && by > -96 && by < 320 {

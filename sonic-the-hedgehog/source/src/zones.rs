@@ -429,6 +429,21 @@ pub struct Boss {
     pub arena_left: i32,
     pub arena_right: i32,
     pub base_y: i32,
+    // ROM DynScrResize $6D6C spawn latch (v173 lane
+    // C decode): the boss object does not exist
+    // until its camera threshold; the guest creates
+    // it at load and parks it unactivated (no
+    // update/collision/render/solids) until then.
+    // Latches once spawned (stage $F742 never
+    // un-spawns). FZ keeps the prior player-x
+    // activation: the guest FZ boss includes the
+    // $82 intro, while ROM camx>=8960 spawns only
+    // the $85 machine (split + FZ music residual).
+    pub activated: bool,
+    // SYZ $76 blocks spawn earlier (camx>=10944)
+    // than the boss (camx>=11264); solids gate on
+    // this for SYZ, on `activated` elsewhere.
+    pub blocks_active: bool,
     // ROM sub-state $25 / SYZ attack step $28 / timer $3C.
     pub sub: u8,
     pub sub2: u8,
@@ -565,6 +580,8 @@ impl Boss {
             arena_left: arena_left_px * 256,
             arena_right: arena_right_px * 256,
             base_y: base_y_px * 256,
+            activated: false,
+            blocks_active: false,
             sub: 0,
             sub2: 0,
             sub_timer: 0,
@@ -988,7 +1005,10 @@ impl Boss {
     }
 
     pub fn update(&mut self, player_x: i32) {
-        self.update_with_floor(player_x, &[]);
+        // Test/dev entry: camera past every DynScr
+        // threshold, preserving always-active
+        // behaviour for unit tests.
+        self.update_with_floor(player_x, i32::MAX / 2, 0, &[]);
     }
 
     fn bob_offset(&mut self) -> i32 {
@@ -2231,7 +2251,10 @@ impl Boss {
     /// state, not just BOSS_FIGHT.
     pub fn solids(&self) -> Vec<(i32, i32, i32, i32)> {
         let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
-        if self.zone == ZONE_SYZ {
+        // Pre-spawn absence (v173): SYZ blocks exist
+        // from camx>=10944, FZ solids from boss
+        // activation; neither before.
+        if self.zone == ZONE_SYZ && self.blocks_active {
             let mut i = 0;
             while i < 10 {
                 if self.blocks[i].state == 0 {
@@ -2245,7 +2268,7 @@ impl Boss {
                 i += 1;
             }
         }
-        if self.zone == ZONE_FZ {
+        if self.zone == ZONE_FZ && self.activated {
             if self.fz.phase == 1 && self.fz.piston_active {
                 // Platform x=8448-(8-frame)*16,
                 // d1=11+(8-frame)*16, top 1471.
@@ -2305,17 +2328,53 @@ impl Boss {
     /// flame (aligned with `flames`, probed by the
     /// caller at flame x, y+8; negative = embedded /
     /// contact). Empty/short = no floor contact.
-    pub fn update_with_floor(&mut self, player_x: i32, floor: &[i32]) {
-        // Bosses activate at the arena (dynamic level
-        // event), not at level start: before the player
-        // approaches, the machine stays parked. MZ
-        // keeps its ROM entry travel in BOSS_ENTER;
-        // other zones run their sub-state entry inside
-        // BOSS_FIGHT (ROM collision is live from init).
-        if self.state == BOSS_ENTER
-            && player_x < self.arena_left - 320 * 256
-        {
-            return;
+    pub fn update_with_floor(
+        &mut self,
+        player_x: i32,
+        cam_x: i32,
+        cam_y: i32,
+        floor: &[i32],
+    ) {
+        // ROM DynScrResize $6D6C boss spawn thresholds
+        // (camera $F700/$F704; v173 lane C decode):
+        // GHZ $6EB0 camx>=10592; MZ $70B0 camx>=6128;
+        // SYZ $71D0 camx>=11264 ($76 blocks earlier
+        // at camx>=10944, $71B8); LZ $6F2E camx>=7344
+        // and camy<1536 (boss sub0 then waits Sonic
+        // x>=7584); SLZ $7132 camx>=8192. Boss music
+        // ($8C at the DynScr site) coincides: caller
+        // keys it to BOSS_FIGHT entry, which is the
+        // spawn frame except MZ entry travel. FZ:
+        // ROM camx>=8960 spawns the $85 machine only
+        // (no $8C); guest boss includes the $82
+        // intro, so FZ keeps player-x activation
+        // until the intro/machine split is modelled.
+        // MZ keeps its ROM entry travel in
+        // BOSS_ENTER; other zones run sub-state
+        // entry inside BOSS_FIGHT (ROM collision is
+        // live from init, and caller touch/hazard
+        // are BOSS_FIGHT-gated).
+        if self.zone == ZONE_SYZ && cam_x >= 10944 {
+            self.blocks_active = true;
+        }
+        if !self.activated {
+            let spawned = match self.zone {
+                ZONE_GHZ => cam_x >= 10592,
+                ZONE_MZ => cam_x >= 6128,
+                ZONE_SYZ => cam_x >= 11264,
+                ZONE_LZ | ZONE_SBZ => {
+                    cam_x >= 7344 && cam_y < 1536
+                }
+                ZONE_SLZ => cam_x >= 8192,
+                _ => player_x >= self.arena_left - 320 * 256,
+            };
+            if !spawned {
+                return;
+            }
+            self.activated = true;
+            if self.zone != ZONE_SYZ {
+                self.blocks_active = true;
+            }
         }
         if self.invuln_timer > 0 {
             self.invuln_timer = self.invuln_timer - 1;
@@ -2589,11 +2648,36 @@ mod tests {
     }
 
     #[test]
+    fn boss_dynscr_gating_v173() {
+        // ROM DynScrResize thresholds (v173 lane C):
+        // GHZ camx>=10592, SYZ blocks>=10944 /
+        // boss>=11264, LZ camx>=7344+camy<1536.
+        let mut ghz = Boss::new(ZONE_GHZ, 10592, 11264, 800);
+        ghz.update_with_floor(11000 * 256, 10591, 0, &[]);
+        assert!(!ghz.activated && ghz.state == BOSS_ENTER);
+        ghz.update_with_floor(11000 * 256, 10592, 0, &[]);
+        assert!(ghz.activated);
+        let mut syz = Boss::new(ZONE_SYZ, 11264, 11936, 1400);
+        assert!(syz.solids().is_empty());
+        syz.update_with_floor(11000 * 256, 10944, 0, &[]);
+        assert!(!syz.activated && syz.blocks_active);
+        assert_eq!(syz.solids().len(), 10);
+        syz.update_with_floor(11400 * 256, 11264, 0, &[]);
+        assert!(syz.activated);
+        let mut lz = Boss::new(ZONE_LZ, 7344, 8016, 1500);
+        lz.update_with_floor(7600 * 256, 7344, 1536, &[]);
+        assert!(!lz.activated);
+        lz.update_with_floor(7600 * 256, 7344, 1535, &[]);
+        assert!(lz.activated);
+    }
+
+    #[test]
     fn boss_waits_for_arena() {
         let mut boss = Boss::new(ZONE_SLZ, 8192, 8768, 735);
         let x0 = boss.x;
         for _ in 0..3600 {
-            boss.update(2800 * 256);
+            // Pre-spawn: camx below DynScr 8192 (v173).
+            boss.update_with_floor(2800 * 256, 2800, 0, &[]);
         }
         assert_eq!(boss.state, BOSS_ENTER);
         assert_eq!(boss.x, x0);
@@ -2601,7 +2685,7 @@ mod tests {
         // Approaching the arena activates the entry.
         let mut frames = 0;
         while boss.state == BOSS_ENTER && frames < 600 {
-            boss.update(8200 * 256);
+            boss.update_with_floor(8200 * 256, 8192, 0, &[]);
             frames = frames + 1;
         }
         assert_eq!(boss.state, BOSS_FIGHT);
@@ -2900,9 +2984,9 @@ mod tests {
         fl.yvel = 0x100;
         boss.flames.push(fl);
         // Contact (dist<0) -> split next frame.
-        boss.update_with_floor(6300 * 256, &[-1]);
+        boss.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]);
         assert_eq!(boss.flames[0].state, FLAME_SPLIT);
-        boss.update_with_floor(6300 * 256, &[-1, -1]);
+        boss.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1, -1]);
         assert_eq!(boss.flames.len(), 2);
         assert_eq!(boss.flames[0].xvel, 0xA0);
         assert_eq!(boss.flames[1].xvel, -0xA0);
@@ -2915,7 +2999,7 @@ mod tests {
         let mut saw_stationary = false;
         for _ in 0..200 {
             let probes = vec![-1; boss.flames.len()];
-            boss.update_with_floor(6300 * 256, &probes);
+            boss.update_with_floor(6300 * 256, i32::MAX / 2, 0, &probes);
             for f in boss.flames.iter() {
                 if f.state == FLAME_STATIONARY && f.timer > 90 {
                     saw_stationary = true;
@@ -2938,7 +3022,7 @@ mod tests {
         east.xvel = 0xA0;
         east.timer = 3;
         boss2.flames.push(east);
-        boss2.update_with_floor(6300 * 256, &[-1]);
+        boss2.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]);
         assert_eq!(boss2.flames[0].state, FLAME_STATIONARY);
         // West spreader: fall, respawn at spawn_x,
         // timer 3 -> 2 -> 1 -> delete on 3rd contact.
@@ -2951,17 +3035,17 @@ mod tests {
         boss2.flames.clear();
         boss2.flames.push(west);
         for expect_timer in [2, 1] {
-            boss2.update_with_floor(6300 * 256, &[10]); // ran off
+            boss2.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[10]); // ran off
             assert_eq!(boss2.flames[0].state, FLAME_FALL);
-            boss2.update_with_floor(6300 * 256, &[-1]); // contact
+            boss2.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]); // contact
             assert_eq!(boss2.flames[0].state, FLAME_SPREAD);
             assert_eq!(boss2.flames[0].timer, expect_timer);
             // Respawned at spawn_x (then one spread step).
             assert_eq!(boss2.flames[0].x, 6256 * 256 - 0xA0);
             assert_eq!(boss2.flames[0].y, 674 * 256);
         }
-        boss2.update_with_floor(6300 * 256, &[10]);
-        boss2.update_with_floor(6300 * 256, &[-1]);
+        boss2.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[10]);
+        boss2.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]);
         assert!(boss2.flames.is_empty());
         // Stationary life 103 then expire (no hazard).
         let mut st = Flame::new(6300 * 256, 674 * 256);
@@ -2969,7 +3053,7 @@ mod tests {
         st.timer = 103;
         boss2.flames.push(st);
         for _ in 0..103 {
-            boss2.update_with_floor(6300 * 256, &[-1]);
+            boss2.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]);
         }
         assert_eq!(boss2.flames[0].state, FLAME_EXPIRE);
         assert!(!boss2.flames[0].hazardous());
@@ -3016,6 +3100,8 @@ mod tests {
         // stays ON, rise vy-1024, timer8).
         let mut boss =
             Boss::new(ZONE_SYZ, 11232, 11808, 1340);
+        boss.activated = true;
+        boss.blocks_active = true;
         boss.state = BOSS_FIGHT;
         boss.sub = 2;
         boss.anchor_x = 11406 * 256;
@@ -3325,6 +3411,7 @@ mod tests {
         // the player on boss defeat is gone.
         let mut syz =
             Boss::new(ZONE_SYZ, 11232, 11808, 1340);
+        syz.blocks_active = true; // post DynScr spawn
         for st in [
             BOSS_ENTER,
             BOSS_FIGHT,
@@ -3352,6 +3439,7 @@ mod tests {
         // it ($1A838).
         let mut fz =
             Boss::new(ZONE_FZ, 8320, 9312, 1471);
+        fz.activated = true; // post-spawn
         fz.fz.phase = 2;
         fz.fz.main_x = 9488 * 256;
         fz.fz.main_y = 1390 * 256;
@@ -3398,13 +3486,13 @@ mod tests {
         fl.state = FLAME_STATIONARY;
         fl.timer = 1;
         boss.flames.push(fl);
-        boss.update_with_floor(6300 * 256, &[-1]);
+        boss.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]);
         assert_eq!(boss.flames[0].state, FLAME_EXPIRE);
         for _ in 0..6 {
-            boss.update_with_floor(6300 * 256, &[-1]);
+            boss.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]);
         }
         assert_eq!(boss.flames.len(), 1);
-        boss.update_with_floor(6300 * 256, &[-1]);
+        boss.update_with_floor(6300 * 256, i32::MAX / 2, 0, &[-1]);
         assert_eq!(boss.flames.len(), 0);
     }
 
@@ -3455,6 +3543,8 @@ impl Clone for Boss {
             arena_left: self.arena_left.clone(),
             arena_right: self.arena_right.clone(),
             base_y: self.base_y.clone(),
+            activated: self.activated,
+            blocks_active: self.blocks_active,
             sub: self.sub,
             sub2: self.sub2,
             sub_timer: self.sub_timer,

@@ -388,6 +388,14 @@ pub struct ObjectManager {
     /// $3A=-4, counter advanced one step, $1241A).
     /// Cleared with the level RAM (clear()).
     conveyor_reversed: bool,
+    /// $F7C1+group bit0 (ROM $12460/$12378, v173):
+    /// $63 spawner group latch. Spawner sets it and
+    /// transforms into the first platform child
+    /// ($2F stays >=$80); that child clears it on
+    /// out-of-range delete. A respawned spawner with
+    /// the latch set deletes without spawning, so a
+    /// group never duplicates. Bit g = group g.
+    conveyor_latch: u8,
     /// $FC00 bit0 per placement index for $56
     /// button-slide blocks (ROM $1035A init,
     /// $104DC/$105D4 set on slide complete,
@@ -474,6 +482,7 @@ impl ObjectManager {
             ring_loss_frame: 0,
             ring_loss_accum: 0,
             conveyor_reversed: false,
+            conveyor_latch: 0,
             slid_blocks: Vec::new(),
             standing_owner: -1,
             standing_fresh: false,
@@ -574,6 +583,7 @@ impl ObjectManager {
     pub fn clear(&mut self) {
         self.rng_state = 0;
         self.conveyor_reversed = false;
+        self.conveyor_latch = 0;
         self.slid_blocks.clear();
         self.standing_owner = -1;
         self.standing_fresh = false;
@@ -1806,6 +1816,8 @@ pub enum ObjEvent {
     /// sets $FFF7C0 so later $63 spawns start
     /// reversed (ROM $12514/$1241A, v126).
     ConveyorReversed,
+    /// $63 group spawned: manager sets $F7C1 latch.
+    ConveyorSpawned(u8),
     /// $56 button-slide completed (slid=true,
     /// ROM $104DC/$105D4) or returned (false,
     /// $10540/$10638): manager updates the
@@ -1966,6 +1978,8 @@ pub struct ObjCtx {
     /// $FFF7C0 conveyor-reversed (manager-filled);
     /// $63 belt $7F frame direction (ROM $124DE).
     pub conveyor_reversed: bool,
+    /// $F7C1 group latch mask, manager-filled (v173).
+    pub conveyor_latch: u8,
     /// Player standing on a solid object (caller).
     pub player_on_object: bool,
     /// Slot currently updating (manager-filled).
@@ -2042,6 +2056,7 @@ impl ObjCtx {
             ring_loss_timer: 0,
             ring_loss_frame: 0,
             conveyor_reversed: false,
+            conveyor_latch: 0,
             player_on_object: false,
             self_slot: -1,
             mb_transfer_slot: -1,
@@ -2100,6 +2115,7 @@ impl ObjCtx {
             ring_loss_timer: self.ring_loss_timer,
             ring_loss_frame: self.ring_loss_frame,
             conveyor_reversed: self.conveyor_reversed,
+            conveyor_latch: self.conveyor_latch,
             player_on_object: self.player_on_object,
             self_slot: self.self_slot,
             mb_transfer_slot: self.mb_transfer_slot,
@@ -3031,6 +3047,7 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
     ctx_owned.ring_loss_timer = mgr.ring_loss_timer;
     ctx_owned.ring_loss_frame = mgr.ring_loss_frame;
     ctx_owned.conveyor_reversed = mgr.conveyor_reversed;
+    ctx_owned.conveyor_latch = mgr.conveyor_latch;
     ctx_owned.buttons |= mgr.buttons;
     ctx_owned.buttons_sign |= mgr.buttons_sign;
     ctx_owned.trail = mgr.trail;
@@ -3103,11 +3120,44 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                     // $37 has no x despawn: only the
                     // $FFFEC6 countdown and y > camera
                     // $F72E+$E0 delete it ($9DC8).
-                    let far = obj.id != ID_RING_LOSS
-                        && (obj.x_px() < ctx_owned.camera_x - 192
-                            || obj.x_px() > ctx_owned.camera_x + 640
-                            || (obj.y_px() - ctx_owned.camera_y).abs() > 384);
+                    // $63 (ROM $1234A, v173): range is
+                    // x-column only on the group origin
+                    // $30 (path-table word: 4208/4736/
+                    // 3432/3488/3328/4864; belt $7F via
+                    // $F6AC on own x): keep while
+                    // ((origin&$FF80)-((camx-$80)&$FF80))
+                    // unsigned <= $280. No y test: the
+                    // guest |y-camy|>384 delete killed
+                    // pulley platforms approached from
+                    // below (LZ2 pulley-3 never existed
+                    // on the lower route).
+                    let far = if obj.id == ID_CONVEYOR {
+                        const ORIGIN: [i32; 6] =
+                            [4208, 4736, 3432, 3488, 3328, 4864];
+                        let origin = if obj.subtype < 0x7F {
+                            ORIGIN[(obj.extra[1] as usize).min(5)]
+                        } else {
+                            obj.x_px()
+                        };
+                        let d = (origin & !127)
+                            - ((ctx_owned.camera_x - 128) & !127);
+                        !(0..=0x280).contains(&d)
+                    } else {
+                        obj.id != ID_RING_LOSS
+                            && (obj.x_px() < ctx_owned.camera_x - 192
+                                || obj.x_px() > ctx_owned.camera_x + 640
+                                || (obj.y_px() - ctx_owned.camera_y).abs() > 384)
+                    };
                     if far && obj.respawn_idx < 0 {
+                        // Latch owner (ex-spawner first
+                        // child, extra[7]=group+1) clears
+                        // $F7C1 on range delete ($12388).
+                        if obj.id == ID_CONVEYOR && obj.extra[7] > 0 {
+                            mgr.conveyor_latch &=
+                                !(1u8 << (obj.extra[7] - 1));
+                            ctx_owned.conveyor_latch =
+                                mgr.conveyor_latch;
+                        }
                         delete = true;
                     } else {
                         let ev0 = events.len();
@@ -3124,6 +3174,13 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                             {
                                 mgr.conveyor_reversed = true;
                                 ctx_owned.conveyor_reversed = true;
+                            }
+                            if let ObjEvent::ConveyorSpawned(g) =
+                                events[ei]
+                            {
+                                mgr.conveyor_latch |= 1u8 << g;
+                                ctx_owned.conveyor_latch =
+                                    mgr.conveyor_latch;
                             }
                             if let ObjEvent::BlockSlid {
                                 idx,
@@ -7197,13 +7254,26 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
                   (4690, 650, 0x50)],
             ];
             if obj.subtype >= 0x80 {
-                if obj.extra[7] == 0 {
-                    obj.extra[7] = 1;
-                    let g = ((obj.subtype & 0x7F) as usize).min(5);
+                // ROM $12460 (v173): bset $F7C1+group;
+                // if already set, DeleteObject with no
+                // spawn. Else spawn the group; the
+                // spawner slot becomes the first child
+                // in ROM ($2F stays >=$80), modelled
+                // by marking the first child latch
+                // owner extra[7]=group+1 (clears the
+                // latch on its range delete, $12388).
+                let g = ((obj.subtype & 0x7F) as usize).min(5);
+                if ctx.conveyor_latch & (1u8 << g) == 0 {
+                    events.push(ObjEvent::ConveyorSpawned(g as u8));
+                    let mut first = true;
                     for &(x, y, st) in GROUPS[g] {
-                        spawns.push(spawn_req(
-                            ID_CONVEYOR, x, y, st, 0, 0,
-                        ));
+                        let mut req =
+                            spawn_req(ID_CONVEYOR, x, y, st, 0, 0);
+                        if first {
+                            req.extra7 = g as i16 + 1;
+                            first = false;
+                        }
+                        spawns.push(req);
                     }
                 }
                 obj.alive = false;
@@ -11460,6 +11530,42 @@ mod tests {
     }
 
     #[test]
+    fn conveyor_group_latch_and_y_range_v173() {
+        // ROM $12460/$1234A (v173): spawner sets the
+        // $F7C1 group latch; a second spawner while
+        // latched spawns nothing. Platforms have no
+        // y range delete (x-column on group origin
+        // only), so pulley-3 group $83 platforms
+        // exist when approached from far below.
+        let mut mgr = ObjectManager::new();
+        mgr.spawn(ID_CONVEYOR, 3488, 896, 0x83);
+        let mut ctx = ctx_at(3400, 1600);
+        ctx.camera_x = 3200;
+        ctx.camera_y = 1400;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.active_count(), 8);
+        // Far below for a while: still 8 (no y delete).
+        for _ in 0..120 {
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        assert_eq!(mgr.active_count(), 8);
+        // Duplicate spawner while latched: no group.
+        mgr.spawn(ID_CONVEYOR, 3488, 896, 0x83);
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.active_count(), 8);
+        // Camera leaves origin column range: group
+        // deletes and latch clears; spawner re-arms.
+        ctx.camera_x = 2000;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.active_count(), 0);
+        ctx.camera_x = 3200;
+        mgr.spawn(ID_CONVEYOR, 3488, 896, 0x83);
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.active_count(), 8);
+    }
+
+    #[test]
     fn conveyor_path_index_is_subtype_high_nibble_v156() {
         // ROM $123F4/$125E8: (subtype>>3)&$1E is a
         // byte offset; group $81 platforms loop path1
@@ -12523,6 +12629,7 @@ impl Clone for ObjectManager {
             ring_loss_frame: self.ring_loss_frame,
             ring_loss_accum: self.ring_loss_accum,
             conveyor_reversed: self.conveyor_reversed,
+            conveyor_latch: self.conveyor_latch,
             slid_blocks: self.slid_blocks.clone(),
             standing_owner: self.standing_owner,
             standing_fresh: self.standing_fresh,
@@ -12616,6 +12723,7 @@ impl Clone for ObjCtx {
             ring_loss_timer: self.ring_loss_timer,
             ring_loss_frame: self.ring_loss_frame,
             conveyor_reversed: self.conveyor_reversed,
+            conveyor_latch: self.conveyor_latch,
             player_on_object: self.player_on_object,
             self_slot: self.self_slot,
             mb_transfer_slot: self.mb_transfer_slot,
@@ -12690,6 +12798,7 @@ impl Clone for ObjEvent {
             ObjEvent::ButtonPressed(v) => ObjEvent::ButtonPressed(*v),
             ObjEvent::ButtonHeld(v) => ObjEvent::ButtonHeld(*v),
             ObjEvent::ConveyorReversed => ObjEvent::ConveyorReversed,
+            ObjEvent::ConveyorSpawned(g) => ObjEvent::ConveyorSpawned(*g),
             ObjEvent::BlockSlid { idx, slid } => ObjEvent::BlockSlid { idx: *idx, slid: *slid },
             ObjEvent::Teleport { subtype, x, y } => ObjEvent::Teleport { subtype: *subtype, x: *x, y: *y },
             ObjEvent::Push { vx, vy } => ObjEvent::Push { vx: *vx, vy: *vy },
