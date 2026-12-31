@@ -1971,6 +1971,10 @@ pub struct ObjCtx {
     /// i32::MAX = no probe this frame (bounce gate
     /// (frame_counter + slot) & 3 != 0 or rising).
     pub ring_floor: [i32; 128],
+    /// Ending animal $28 subtype10-20 FindFloor
+    /// distance at predicted post-move x, y+12,
+    /// per slot; i32::MAX = no probe.
+    pub animal_floor: [i32; 128],
     /// $FFFEC6/$FFFEC7 snapshot for $37 update,
     /// manager-filled from its global state.
     pub ring_loss_timer: u8,
@@ -2053,6 +2057,7 @@ impl ObjCtx {
             orb_parents: [(0, 0, 0, 1); 4],
             orb_parent_count: 0,
             ring_floor: [i32::MAX; 128],
+            animal_floor: [i32::MAX; 128],
             ring_loss_timer: 0,
             ring_loss_frame: 0,
             conveyor_reversed: false,
@@ -2112,6 +2117,7 @@ impl ObjCtx {
             orb_parents: self.orb_parents,
             orb_parent_count: self.orb_parent_count,
             ring_floor: self.ring_floor,
+            animal_floor: self.animal_floor,
             ring_loss_timer: self.ring_loss_timer,
             ring_loss_frame: self.ring_loss_frame,
             conveyor_reversed: self.conveyor_reversed,
@@ -3142,6 +3148,11 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                         let d = (origin & !127)
                             - ((ctx_owned.camera_x - 128) & !127);
                         !(0..=0x280).contains(&d)
+                    } else if obj.id == ID_ANIMALS && obj.subtype >= 10 {
+                        // Ending animals persist in ROM
+                        // slots32+; only $9224 deletes
+                        // them (see ID_ANIMALS branch).
+                        false
                     } else {
                         obj.id != ID_RING_LOSS
                             && (obj.x_px() < ctx_owned.camera_x - 192
@@ -7486,30 +7497,135 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
             }
         }
         ID_ANIMALS => {
-            // Hop away with gravity, bounce on spawn floor
-            // (extra[3]) at the per-type hop velocity
-            // (extra[4], set from the ROM animal tables by
-            // the caller; 0 = synthetic fallback). Type,
-            // velocity, mappings and gfx are bound in
-            // sonic.rs init_new_animals (closeout s.4).
-            obj.yvel += 0x38;
-            move_obj(obj);
-            let floor = obj.extra[3] as i32;
-            if obj.y_px() > floor && obj.yvel > 0 {
-                obj.y = floor << 8;
-                obj.yvel = if obj.extra[4] != 0 {
-                    obj.extra[4] as i32
-                } else {
-                    -0x300
-                };
-                if obj.xvel == 0 {
-                    obj.xvel = 0x100;
+            if obj.subtype >= 10 {
+                // Ending animals ROM $8F22/$900C:
+                // routine=subtype*2, saved vel
+                // extra[5]/extra[4] ($32/$34), frame
+                // timer extra[7] ($1E), bounce toggle
+                // extra[1] ($29), activated extra[0].
+                // Wait helper $9404: d=Sonic_x-x-$B8.
+                // Subtype10/11 bcc wait (activate only
+                // 0<=Sonic_x-x<184); others bpl wait
+                // (activate Sonic_x-x<184). Subtype20
+                // has no wait. Delete/display $9224:
+                // delete only when 0<=x-Sonic_x<384
+                // and not visible last frame; guest
+                // visibility = on-screen sprite box.
+                let subtype = obj.subtype;
+                let diff = ctx.player_x - obj.x_px();
+                let active = obj.extra[0] != 0
+                    || subtype == 20
+                    || if subtype <= 11 {
+                        (0..184).contains(&diff)
+                    } else {
+                        diff < 184
+                    };
+                if active && obj.extra[0] == 0 {
+                    obj.extra[0] = 1;
+                    match subtype {
+                        10 | 11 | 13 => {
+                            obj.xvel = obj.extra[5] as i32;
+                            obj.yvel = obj.extra[4] as i32;
+                            obj.routine = if subtype == 13 { 4 } else { 14 };
+                        }
+                        12 | 14 | 16 | 18 => {
+                            obj.xvel = 0;
+                            obj.extra[5] = 0;
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            obj.frame = ((ctx.frame / 6) % 2) as u8;
-            obj.timer += 1;
-            if obj.timer > 600 {
-                obj.alive = false;
+                if active {
+                    let floor = if ctx.self_slot >= 0
+                        && (ctx.self_slot as usize) < 128
+                    {
+                        ctx.animal_floor[ctx.self_slot as usize]
+                    } else {
+                        i32::MAX
+                    };
+                    // Gravity: $D5B2 routines add $38
+                    // after move; $D5DE routines add
+                    // $18 after move.
+                    let grav38 = matches!(subtype, 13 | 14 | 15 | 16 | 17 | 18 | 20);
+                    move_obj(obj);
+                    obj.yvel += if grav38 { 0x38 } else { 0x18 };
+                    let falling = obj.yvel >= 0;
+                    // Frame rules: $9184/$92D6/$9332/
+                    // $93C4 frame1 rising, frame0
+                    // falling; timer-toggle routines
+                    // $91C0/$9280/$9370 below.
+                    if matches!(subtype, 12 | 13 | 14 | 15 | 16 | 17 | 18 | 20) {
+                        obj.frame = if falling { 0 } else { 1 };
+                    }
+                    if falling && floor < 0 && floor != i32::MAX {
+                        obj.y += floor << 8;
+                        obj.yvel = obj.extra[4] as i32;
+                        obj.frame = 1;
+                        match subtype {
+                            10 => {}
+                            11 | 15 | 17 => {
+                                obj.xvel = -obj.xvel;
+                                obj.render_flip_x = !obj.render_flip_x;
+                            }
+                            13 => {
+                                obj.xvel = obj.extra[5] as i32;
+                            }
+                            19 | 20 => {
+                                obj.extra[1] = if obj.extra[1] == 0 { -1 } else { 0 };
+                                if obj.extra[1] == 0 {
+                                    obj.xvel = -obj.xvel;
+                                    obj.render_flip_x = !obj.render_flip_x;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Face Sonic $93EC (in-place
+                    // subtypes): render bit0 set when
+                    // animal x >= Sonic x. Guest base
+                    // art faces left, flip_x=true is
+                    // bit0 set (init $05).
+                    if matches!(subtype, 12 | 14 | 16 | 18) {
+                        obj.render_flip_x = obj.x_px() >= ctx.player_x;
+                    }
+                    if matches!(subtype, 10 | 11 | 12 | 19) {
+                        obj.extra[7] -= 1;
+                        if obj.extra[7] < 0 {
+                            obj.extra[7] = 1;
+                            obj.frame = (obj.frame + 1) & 1;
+                        }
+                    }
+                }
+                let east = obj.x_px() - ctx.player_x;
+                let visible = obj.x_px() - ctx.camera_x > -32
+                    && obj.x_px() - ctx.camera_x < 352
+                    && obj.y_px() - ctx.camera_y > -32
+                    && obj.y_px() - ctx.camera_y < 256;
+                if (0..384).contains(&east) && !visible {
+                    obj.alive = false;
+                }
+            } else {
+                // Generic freed animal (subtype0):
+                // hop away, bounce on spawn floor.
+                obj.yvel += 0x38;
+                move_obj(obj);
+                let floor = obj.extra[3] as i32;
+                if obj.y_px() > floor && obj.yvel > 0 {
+                    obj.y = floor << 8;
+                    obj.yvel = if obj.extra[4] != 0 {
+                        obj.extra[4] as i32
+                    } else {
+                        -0x300
+                    };
+                    if obj.xvel == 0 {
+                        obj.xvel = 0x100;
+                    }
+                }
+                obj.frame = ((ctx.frame / 6) % 2) as u8;
+                obj.timer += 1;
+                if obj.timer > 600 {
+                    obj.alive = false;
+                }
             }
         }
         ID_PUSH_BLOCK => {
@@ -12720,6 +12836,7 @@ impl Clone for ObjCtx {
             orb_parents: self.orb_parents,
             orb_parent_count: self.orb_parent_count,
             ring_floor: self.ring_floor,
+            animal_floor: self.animal_floor,
             ring_loss_timer: self.ring_loss_timer,
             ring_loss_frame: self.ring_loss_frame,
             conveyor_reversed: self.conveyor_reversed,

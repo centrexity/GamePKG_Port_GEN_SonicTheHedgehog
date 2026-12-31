@@ -1303,6 +1303,36 @@ pub fn deformation_table_bg(
 /// SYZ 1/4, LZ 1/2, SLZ 1/2, SBZ/FZ 1/4 of cam_x (ROM
 /// $6768 accumulator fractions; see deformation_table
 /// for the SBZ load-seed residual).
+/// GHZ deformation with ROM $F708/$F710 accumulator
+/// values (ending load cam_x is east, so bg1/bg2 are
+/// history-dependent: capture emerald final cam0
+/// bg1=800 bg2=640; non-emerald cam2 bg1=2200
+/// bg2=1761). Bands/water step as $62EC.
+pub fn deformation_table_ghz_accum(
+    cam_x: i32,
+    cam_y: i32,
+    bg1: i32,
+    bg2: i32,
+    out: &mut [(i32, i32); 224],
+) {
+    let d4 = bg_scroll_y(1, cam_y);
+    let d2 = cam_x - 512 - bg2;
+    let step = (((d2 << 8) / 104) << 8) as i32;
+    let mut acc = bg2 << 16;
+    for line in 0..224 {
+        let bg = if (line as i32) < 112 - d4 {
+            bg1
+        } else if (line as i32) < 152 - d4 {
+            bg2
+        } else {
+            let v = acc >> 16;
+            acc += step;
+            v
+        };
+        out[line] = (cam_x, bg);
+    }
+}
+
 pub fn bg_anchor_x(style: u8, cam_x: i32) -> i32 {
     match style {
         1 => cam_x * 3 / 8,

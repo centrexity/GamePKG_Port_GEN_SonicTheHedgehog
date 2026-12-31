@@ -186,6 +186,15 @@ pub struct EndingState {
     pub fade_phase: u8,
     pub fade_counter: i32,
     pub stall: i32,
+    // v177 lane E: ROM $FE04 main/fade-loop counter
+    // (frozen in redraw stall), PalCycle call count
+    // (main loop only), and GHZ BG accumulators
+    // $F708/$F710 seeded at load camera x ($61EC).
+    pub tick: i32,
+    pub pal_tick: i32,
+    pub bg1_16: i32,
+    pub bg2_16: i32,
+    pub prev_camx: i32,
 }
 
 impl Clone for EndingState {
@@ -211,6 +220,11 @@ impl Clone for EndingState {
             fade_phase: self.fade_phase,
             fade_counter: self.fade_counter,
             stall: self.stall,
+            tick: self.tick,
+            pal_tick: self.pal_tick,
+            bg1_16: self.bg1_16,
+            bg2_16: self.bg2_16,
+            prev_camx: self.prev_camx,
         }
     }
 }
@@ -238,6 +252,11 @@ impl EndingState {
             fade_phase: 0,
             fade_counter: 0,
             stall: 0,
+            tick: 0,
+            pal_tick: 0,
+            bg1_16: 0,
+            bg2_16: 0,
+            prev_camx: 0,
         }
     }
 }
@@ -385,8 +404,9 @@ pub struct Sonic {
     // per level when the card is gone (timer 318).
     animal_art_loaded: bool,
     // Frames since level start (real mode): card phase
-    // 0-197 frozen on black, gameplay from 198, card slides
-    // out and is gone by ~318. Capture-derived, PLAN.md.
+    // frozen until card_frames() (zone-dependent,
+    // 213-231), card slides out and is gone by
+    // card_frames()+120. Capture-derived, PLAN.md.
     title_card_timer: u16,
     // Animated level art sets (AnimateLevelGfx): per set
     // (src, vram_dest, tiles, frame_bytes, mask, reload,
@@ -1423,7 +1443,24 @@ impl Sonic {
                             o.xvel = p.xvel;
                             o.yvel = p.yvel;
                             o.extra[4] = p.bounce_yvel as i16;
+                            o.extra[5] = p.xvel as i16;
                             o.extra[6] = p.animal_type as i16;
+                            if subtype >= 10 {
+                                // ROM $900C subtype init:
+                                // routine=subtype*2,
+                                // priority6, anim timer7.
+                                // extra[0]=activated,
+                                // extra[1]=$29 bounce
+                                // toggle, extra[7]=frame
+                                // timer ($1E).
+                                o.routine = subtype * 2;
+                                o.priority = 6;
+                                o.extra[0] = 0;
+                                o.extra[1] = 0;
+                                o.extra[7] = 7;
+                                o.frame = 0;
+                                o.render_flip_x = true;
+                            }
                             o.map_off = p.map_off;
                             o.gfx_word = p.gfx_word;
                             // Base art faces the table xvel
@@ -1525,6 +1562,18 @@ impl Sonic {
                 if !exists {
                     // Collected/destroyed while spawned.
                     self.placements[i].slot = -1;
+                    if self.ending.is_some()
+                        && id == objects::ID_ANIMALS
+                        && subtype >= 10
+                        && in_window
+                    {
+                        // ObjPosLoad entry-only: an
+                        // ending animal that deleted
+                        // itself ($9224) does not
+                        // respawn while its placement
+                        // column stays in window.
+                        self.placements[i].suppress = true;
+                    }
                     if id == 0x63 && subtype >= 0x80 && in_window {
                         // ObjPosLoad is entry-only: the
                         // spawner does not respawn until
@@ -1537,7 +1586,10 @@ impl Sonic {
                         self.placements[i].done = true;
                         self.respawn.remember(i as i16);
                     }
-                } else if (scoped
+                } else if !(self.ending.is_some()
+                    && id == objects::ID_ANIMALS
+                    && subtype >= 10)
+                    && ((scoped
                     && !in_window
                     && match self.objects.get(slot as usize) {
                         // ROM $BFC6/$FEC4: delete/reset
@@ -1573,7 +1625,7 @@ impl Sonic {
                                     || ox >= (cam_col + 5) * 128
                             }
                             None => true,
-                        })
+                        }))
                 {
                     // Retire far object; placement can
                     // respawn when camera returns (unless
@@ -1936,13 +1988,23 @@ impl Sonic {
         self.vdp.write_register(7, 0x20);
         self.vdp.write_register(18, 0);
         self.sonic_dplc_frame = -1;
-        self.init_animated_art(zones::ZONE_GHZ);
-        let rings = self.player.rings;
+        // ROM zone6 AnimateLevelGfx dispatch
+        // $1C046[6]=$1C2A2 (FZ sets), not GHZ.
+        self.init_animated_art(zones::ZONE_FZ);
         let lives = self.flow.lives;
         self.player = Player::new(loaded.start_x, loaded.start_y);
-        self.player.rings = rings;
+        // ROM $521C/$5222: rings and time cleared;
+        // score ($FE26) and lives carry over.
+        self.player.rings = 0;
         self.player.lives = lives;
         self.player.facing_left = true;
+        // ROM $51FE: Sonic gsp $D014 = $F800; first
+        // ground Left step clamps to -$600 (capture
+        // gsp-1536, xvel-1536). Guest formerly
+        // accelerated from 0 (~34f slow).
+        self.player.gsp = -0x800;
+        self.player.xvel = 0;
+        self.player.yvel = 0;
         self.camera = Camera::new(
             (loaded.start_x - 160).clamp(0, br.max(0)),
             (loaded.start_y - 96).clamp(0, bb.max(0)),
@@ -1952,9 +2014,16 @@ impl Sonic {
             zones::zone_info(zones::ZONE_GHZ).deformation_style;
         self.bg_scroll.seed(bg_style, self.camera.x, self.camera.y);
         self.stream_objects();
+        self.init_new_animals();
         self.tilemap_cam_cell = (i32::MIN, i32::MIN);
         self.hud_cache = (u32::MAX, u64::MAX, u16::MAX, i16::MIN, false);
-        self.ending = Some(EndingState::new(emeralds));
+        let mut ending = EndingState::new(emeralds);
+        // ROM $61EC/$61FA: $F708=$F710=load cam_x
+        // (high words; fractions cleared with RAM).
+        ending.bg1_16 = self.camera.x << 16;
+        ending.bg2_16 = self.camera.x << 16;
+        ending.prev_camx = self.camera.x;
+        self.ending = Some(ending);
     }
 
     /// AnimateSprite $A718 for the $87 anim scripts at
@@ -2053,6 +2122,12 @@ impl Sonic {
             }
             self.render_level();
             return;
+        }
+        if let Some(e) = self.ending.as_mut() {
+            e.tick += 1;
+            if e.fade_phase != 1 {
+                e.pal_tick += 1;
+            }
         }
         // Script $5370.
         let stage = self.ending.as_ref().map(|e| e.stage).unwrap_or(0);
@@ -2753,6 +2828,36 @@ impl Sonic {
         }
     }
 
+    /// ROM fade-set -> gameplay (mode bit7 clear), dense
+    /// capture v177 lane F: GHZ231 LZ213 MZ225 SYZ225
+    /// SLZ216 SBZ/FZ217 SBZ3(LZ4)214. Guest card was
+    /// uniformly 198; lengthen by N=total-198 as extra
+    /// card hold (slide-in unchanged, slide-out/animal
+    /// shift by N). Play-zone keyed.
+    fn card_frames(&self) -> u16 {
+        match (self.flow.zone, self.flow.act) {
+            (0, _) => 231,
+            (3, _) => 213,
+            (1, _) | (2, _) => 225,
+            (4, _) => 216,
+            (5, 2) => 214,
+            _ => 217,
+        }
+    }
+
+    /// Act-relative phase frame for object/water phase
+    /// gates. ROM trapdoor $1582E phases on $FE04, the
+    /// act frame counter (0 at mode-clear, +1/frame in
+    /// gameplay, frozen in card; dense capture v177
+    /// lane F), not a global counter. Guest previously
+    /// used self.frame, which coincides only because
+    /// --start-level gameplay began at frame 199
+    /// (act_frames 1 + 198). Card lengthening shifts
+    /// self.frame by N; act-relative phase does not.
+    fn phase_frame(&self) -> u64 {
+        self.act_frames as u64 + 198
+    }
+
     fn tick_demo(&mut self, pressed: u8) {
         if pressed != 0 {
             self.enter_title();
@@ -2764,7 +2869,7 @@ impl Sonic {
         // 75f runs from gameplay frame 1153, Sonic moves
         // at ~1228). Consuming it during the card would
         // desync the whole demo.
-        let in_card = (self.real_level && self.title_card_timer < 198)
+        let in_card = (self.real_level && self.title_card_timer < self.card_frames())
             || self.ss_demo_delay > 0;
         let bits = if in_card {
             0
@@ -2910,13 +3015,12 @@ impl Sonic {
                 return;
             }
         }
-        // Title-card phase (real mode): capture card
-        // 739-936 on black, first gameplay 937, so gameplay
-        // is frozen for the first 198 frames after level
-        // start while the card slides in; act timer does
-        // not run. Demo mode shares the card in the
-        // original (demo card 959, gameplay 1153 = 194).
-        if self.real_level && self.title_card_timer < 198 {
+        // Title-card phase (real mode): gameplay frozen
+        // for card_frames() after level start (ROM
+        // fade-set -> mode-clear, zone PLC-dependent;
+        // GHZ title fade 702, gameplay 933 = 231); act
+        // timer does not run. Demo shares the card.
+        if self.real_level && self.title_card_timer < self.card_frames() {
             self.title_card_timer += 1;
             self.render_card_phase();
             return;
@@ -2934,7 +3038,7 @@ impl Sonic {
         // $5A0. Internal zone order GHZ0 LZ1 MZ2 SLZ3 SYZ4
         // SBZ5 (SBZ3 is internal LZ, so PLC 22). Final Zone
         // has no animal pair (ending uses PLC 28, separate).
-        if self.real_level && !self.animal_art_loaded && self.title_card_timer >= 318 {
+        if self.real_level && !self.animal_art_loaded && self.title_card_timer >= self.card_frames() + 120 {
             self.animal_art_loaded = true;
             let (rom_zone, _) = romdata::play_to_rom(self.flow.zone, self.flow.act);
             if rom_zone <= 5 && self.flow.zone != zones::ZONE_FZ {
@@ -3174,7 +3278,7 @@ impl Sonic {
                 self.water_target = tgt;
                 self.water_stage = stg;
                 if let Some(level) = self.level.as_mut() {
-                    let ph = (self.frame & 255) as u8;
+                    let ph = ((self.act_frames + 198) & 255) as u8;
                     let off = ((crate::player::sin256(ph) + 256) * 15) >> 9;
                     level.water_level = self.water_current + off;
                 }
@@ -3235,7 +3339,7 @@ impl Sonic {
         // port platforms 2 advances ahead (MZ pf757
         // platform y544 vs capture 542, osc1 port4288 =
         // capture pf759). So hold init for 2 ticks.
-        if !self.real_level || self.title_card_timer >= 198 {
+        if !self.real_level || self.title_card_timer >= self.card_frames() {
             const ACCEL: [i32; 8] = [2, 2, 2, 2, 4, 8, 8, 4];
             const HALF: [i32; 8] = [126, 156, 180, 220, 126, 44, 128, 180];
             let mut i = 0;
@@ -3339,7 +3443,7 @@ impl Sonic {
             _ => i32::MAX / 2,
         };
         ctx.atan_table = romdata::ss_atan_table(&self.rom);
-        ctx.frame = self.frame;
+        ctx.frame = self.phase_frame();
         ctx.camera_x = self.camera.x;
         ctx.camera_y = self.camera.y;
         self.stream_objects();
@@ -3636,7 +3740,7 @@ impl Sonic {
                         && o.routine != 4
                         && o.extra[0] == 0
                         && o.yvel + 0x18 >= 0
-                        && (self.frame as usize + idx) & 3 == 0
+                        && (self.phase_frame() as usize + idx) & 3 == 0
                     {
                         let px = (o.x + o.xvel) >> 8;
                         let py = (o.y + o.yvel) >> 8;
@@ -3645,6 +3749,27 @@ impl Sonic {
                     }
                 }
                 idx += 1;
+            }
+        }
+        // Ending animal FindFloor probes ($14E18 at
+        // predicted post-move x, y+12 height byte).
+        if self.ending.is_some() {
+            if let Some(level) = self.level.as_ref() {
+                let mut idx = 0;
+                while idx < 128 {
+                    if let Some(o) = self.objects.get(idx) {
+                        if o.alive
+                            && o.id == objects::ID_ANIMALS
+                            && o.subtype >= 10
+                        {
+                            let px = (o.x + o.xvel) >> 8;
+                            let py = (o.y + o.yvel) >> 8;
+                            ctx.animal_floor[idx] =
+                                level.floor_sensor(px, py + 12, false).0;
+                        }
+                    }
+                    idx += 1;
+                }
             }
         }
         self.events.clear();
@@ -5781,7 +5906,18 @@ impl Sonic {
         let af = self.act_frames + 1;
         match self.flow.zone {
             zones::ZONE_GHZ => {
-                let step = ((af / 6) % 4) as usize;
+                // ROM PalCycle $1964 is main-loop only:
+                // frozen through fade loop $52F0 and
+                // redraw stall; phase from call count
+                // (timer0 -> step0 on first call).
+                let step = if let Some(e) = self.ending.as_ref() {
+                    if e.fade_phase == 1 || e.stall > 0 {
+                        return;
+                    }
+                    (((e.pal_tick - 1).max(0) / 6) % 4) as usize
+                } else {
+                    ((af / 6) % 4) as usize
+                };
                 let mut i = 0;
                 while i < 4 {
                     self.vdp.cram[40 + i] =
@@ -5924,7 +6060,21 @@ impl Sonic {
         // exactly as hardware does.
         // GHZ bg scroll is direct; MZ bg_y direct; other
         // axes are the $F708/$F70C accumulator (BgScroll).
-        let bg1_x = if !self.real_level {
+        // Ending BG accumulators $F708/$F710 advance
+        // by 3/8 and 1/2 of camera dx ($62EC/$6844).
+        if let Some(e) = self.ending.as_mut() {
+            let dx = cam_x - e.prev_camx;
+            e.prev_camx = cam_x;
+            e.bg1_16 += 3 * dx << 13;
+            e.bg2_16 += dx << 15;
+        }
+        let ending_bg = self
+            .ending
+            .as_ref()
+            .map(|e| (e.bg1_16 >> 16, e.bg2_16 >> 16));
+        let bg1_x = if let Some((bg1, _)) = ending_bg {
+            bg1
+        } else if !self.real_level {
             cam_x / 2
         } else if style == 1 {
             level::bg_anchor_x(style, cam_x)
@@ -5939,15 +6089,21 @@ impl Sonic {
         } else {
             self.bg_scroll.y()
         };
-        level::deformation_table_bg(
-            style,
-            cam_x,
-            cam_y,
-            bg1_x,
-            bg_cam_y,
-            self.frame,
-            &mut deform,
-        );
+        if let Some((bg1, bg2)) = ending_bg {
+            level::deformation_table_ghz_accum(
+                cam_x, cam_y, bg1, bg2, &mut deform,
+            );
+        } else {
+            level::deformation_table_bg(
+                style,
+                cam_x,
+                cam_y,
+                bg1_x,
+                bg_cam_y,
+                self.frame,
+                &mut deform,
+            );
+        }
         let cell_x0 = cam_x.div_euclid(8);
         let cell_y0 = cam_y.div_euclid(8);
         let bg_cell_x0 = bg_origin_x.div_euclid(8);
@@ -6286,6 +6442,93 @@ impl Sonic {
             // Invincibility stars are real $38 objects
             // (subtypes 1-4), rendered below.
         }
+        // Ending sprites in ROM priority order
+        // (BuildSprites $D65E buckets): $89 text
+        // priority0, $88 orbit priority1, $87 pose
+        // priority2, then animals priority6 in the
+        // object loop below; 80-piece cap therefore
+        // truncates animals first.
+        if self.ending.is_some() {
+            let (pose, frame, orbit_active, orbit, text_active, text_x) =
+                match self.ending.as_ref() {
+                    Some(e) => (
+                        e.pose,
+                        e.frame as usize,
+                        e.orbit_active,
+                        e.orbit,
+                        e.text_active,
+                        e.text_x,
+                    ),
+                    None => (false, 0, false, [(0, 0, 0, 0, 0, 0, 0); 6], false, 0),
+                };
+            if text_active {
+                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x89) {
+                    if self.obj_mappings[0x89].is_none() {
+                        self.obj_mappings[0x89] =
+                            romdata::mappings_at(&self.rom, map_off);
+                    }
+                    if let Some(frames) = self.obj_mappings[0x89].take() {
+                        count = self.write_pieces(
+                            count,
+                            &frames,
+                            0,
+                            gfx_word,
+                            text_x - 128,
+                            216 - 128,
+                            false,
+                            false,
+                        );
+                        self.obj_mappings[0x89] = Some(frames);
+                    }
+                }
+            }
+            if orbit_active {
+                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x88) {
+                    if self.obj_mappings[0x88].is_none() {
+                        self.obj_mappings[0x88] =
+                            romdata::mappings_at(&self.rom, map_off);
+                    }
+                    if let Some(frames) = self.obj_mappings[0x88].take() {
+                        let mut i = 0;
+                        while i < 6 {
+                            count = self.write_pieces(
+                                count,
+                                &frames,
+                                i + 1,
+                                gfx_word,
+                                orbit[i].5 - cam_x,
+                                orbit[i].6 - cam_y,
+                                false,
+                                false,
+                            );
+                            i += 1;
+                        }
+                        self.obj_mappings[0x88] = Some(frames);
+                    }
+                }
+            }
+            if pose {
+                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x87) {
+                    if self.obj_mappings[0x87].is_none() {
+                        self.obj_mappings[0x87] =
+                            romdata::mappings_at(&self.rom, map_off);
+                    }
+                    if let Some(frames) = self.obj_mappings[0x87].take() {
+                        count = self.write_pieces(
+                            count,
+                            &frames,
+                            frame,
+                            gfx_word,
+                            self.player.x_px() - cam_x,
+                            self.player.y_px() - cam_y,
+                            false,
+                            false,
+                        );
+                        self.obj_mappings[0x87] = Some(frames);
+                    }
+                }
+            }
+        }
         // Objects via attribution mappings.
         let mut idx: usize = 0;
         while idx < objects::MAX_OBJECTS && count < 80 {
@@ -6427,91 +6670,6 @@ impl Sonic {
             }
             idx += 1;
         }
-        // Ending sprites (v176 lane E): $87 pose
-        // (map $5680 art $3E1), $88 emeralds (map
-        // $577A art $3C5), $89 text (map $57B2 art
-        // $5C5, screen origin x-128/y-128).
-        if self.ending.is_some() {
-            let (pose, frame, orbit_active, orbit, text_active, text_x) =
-                match self.ending.as_ref() {
-                    Some(e) => (
-                        e.pose,
-                        e.frame as usize,
-                        e.orbit_active,
-                        e.orbit,
-                        e.text_active,
-                        e.text_x,
-                    ),
-                    None => (false, 0, false, [(0, 0, 0, 0, 0, 0, 0); 6], false, 0),
-                };
-            if pose {
-                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x87) {
-                    if self.obj_mappings[0x87].is_none() {
-                        self.obj_mappings[0x87] =
-                            romdata::mappings_at(&self.rom, map_off);
-                    }
-                    if let Some(frames) = self.obj_mappings[0x87].take() {
-                        count = self.write_pieces(
-                            count,
-                            &frames,
-                            frame,
-                            gfx_word,
-                            self.player.x_px() - cam_x,
-                            self.player.y_px() - cam_y,
-                            false,
-                            false,
-                        );
-                        self.obj_mappings[0x87] = Some(frames);
-                    }
-                }
-            }
-            if orbit_active {
-                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x88) {
-                    if self.obj_mappings[0x88].is_none() {
-                        self.obj_mappings[0x88] =
-                            romdata::mappings_at(&self.rom, map_off);
-                    }
-                    if let Some(frames) = self.obj_mappings[0x88].take() {
-                        let mut i = 0;
-                        while i < 6 {
-                            count = self.write_pieces(
-                                count,
-                                &frames,
-                                i + 1,
-                                gfx_word,
-                                orbit[i].5 - cam_x,
-                                orbit[i].6 - cam_y,
-                                false,
-                                false,
-                            );
-                            i += 1;
-                        }
-                        self.obj_mappings[0x88] = Some(frames);
-                    }
-                }
-            }
-            if text_active {
-                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x89) {
-                    if self.obj_mappings[0x89].is_none() {
-                        self.obj_mappings[0x89] =
-                            romdata::mappings_at(&self.rom, map_off);
-                    }
-                    if let Some(frames) = self.obj_mappings[0x89].take() {
-                        count = self.write_pieces(
-                            count,
-                            &frames,
-                            0,
-                            gfx_word,
-                            text_x - 128,
-                            216 - 128,
-                            false,
-                            false,
-                        );
-                        self.obj_mappings[0x89] = Some(frames);
-                    }
-                }
-            }
-        }
         // Boss: Eggman mappings attributed to id $3D (code600,
         // lower confidence); art via boss PLC not yet bound,
         // so this may show wrong tiles. Documented.
@@ -6637,8 +6795,18 @@ impl Sonic {
     /// right-aligned. Lives digit tile $7DE (last cell of
     /// the SONIC x piece) gets the small digit glyph.
     fn render_hud_sprites(&mut self, mut count: usize) -> usize {
-        let rings_flash = self.player.rings == 0 && (self.frame / 16) % 2 == 0;
-        let time_flash = self.act_frames >= 60 * 540 && (self.frame / 16) % 2 == 0;
+        // Ending HUD $1C584: rings0, flash from
+        // $FE05 bit3 (tick bit3 clear = frame1);
+        // time frozen 0:00 ($FE1E=0, $1C6B8).
+        let ending_tick = self.ending.as_ref().map(|e| e.tick);
+        let rings_flash = self.player.rings == 0
+            && match ending_tick {
+                Some(t) => t & 8 == 0,
+                None => (self.frame / 16) % 2 == 0,
+            };
+        let time_flash = ending_tick.is_none()
+            && self.act_frames >= 60 * 540
+            && (self.frame / 16) % 2 == 0;
         let hud_frame = match (time_flash, rings_flash) {
             (true, true) => 3,
             (true, false) => 2,
@@ -6665,7 +6833,13 @@ impl Sonic {
             romdata::load_hud_glyph(&mut self.vdp, &rom, cells[i], 0x6E2 + (i as u16) * 2);
             i += 1;
         }
-        let (mins, secs) = level::format_time(self.act_frames);
+        let (mins, secs) = level::format_time(
+            if ending_tick.is_some() {
+                0
+            } else {
+                self.act_frames
+            },
+        );
         let tcells = [mins, 10, secs[0], secs[1]];
         let mut i = 0;
         while i < 4 {
@@ -6828,13 +7002,13 @@ impl Sonic {
         let mut i = 0;
         while i < 4 {
             let (start, target) = pieces[i];
-            out[i].0 = if t < 198 {
+            out[i].0 = if t < self.card_frames() as i32 {
                 // 16 px/frame toward target, exact stops
                 // (all ROM distances divisible by 16).
                 let d = target - start;
                 start + d.signum() * (16 * t).min(d.abs())
             } else {
-                let p = t - 198;
+                let p = t - self.card_frames() as i32;
                 let slide = if p <= 60 { 0 } else { 32 * (p - 60) };
                 // Zone name + ZONE leave left, oval/ACT right.
                 if i < 2 { target - slide } else { target + slide }
@@ -6846,7 +7020,7 @@ impl Sonic {
     }
 
     fn write_card_sprites(&mut self, mut count: usize) -> usize {
-        if self.title_card_timer >= 318 {
+        if self.title_card_timer >= self.card_frames() + 120 {
             return count;
         }
         let (zone_frame, _) = self.card_targets();
@@ -6908,7 +7082,7 @@ impl Sonic {
         // Force tilemap rewrite + palette restore at
         // gameplay start.
         self.tilemap_cam_cell = (i32::MIN, i32::MIN);
-        if self.title_card_timer >= 197 {
+        if self.title_card_timer + 1 >= self.card_frames() {
             self.restore_level_palette();
         }
     }
@@ -6936,7 +7110,7 @@ impl Sonic {
 
     /// Append card sprites after the gameplay sprite chain.
     fn render_title_card(&mut self) {
-        if self.title_card_timer >= 318 {
+        if self.title_card_timer >= self.card_frames() + 120 {
             return;
         }
         let mut count: usize = 0;
