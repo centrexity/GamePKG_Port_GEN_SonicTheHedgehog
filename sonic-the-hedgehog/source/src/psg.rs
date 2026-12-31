@@ -65,6 +65,16 @@ impl Psg {
         *self = Psg::new();
     }
 
+    /// Current attenuation (0-15) of a channel (3 = noise).
+    pub fn attenuation(&self, ch: usize) -> u8 {
+        self.attenuation[ch.min(3)]
+    }
+
+    /// Current tone period of a channel (0-2).
+    pub fn period(&self, ch: usize) -> u16 {
+        self.period[ch.min(2)]
+    }
+
     /// SN76489 latch/data protocol write.
     pub fn write(&mut self, byte: u8) {
         if byte & 0x80 != 0 {

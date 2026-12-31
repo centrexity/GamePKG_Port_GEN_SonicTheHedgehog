@@ -199,6 +199,23 @@ impl Ym2612 {
         0
     }
 
+    /// Channel frequency registers (fnum, block), for
+    /// sequencer pin tests (E4 no-rekey evidence).
+    pub fn fnum_block(&self, ch: usize) -> (u16, u8) {
+        let c = &self.channels[ch.min(5)];
+        (c.fnum, c.block)
+    }
+
+    /// Operator TL register value (logical op order).
+    pub fn tl(&self, ch: usize, op: usize) -> u8 {
+        self.channels[ch.min(5)].ops[op.min(3)].tl
+    }
+
+    /// Operator key-on state (logical op order).
+    pub fn key_on(&self, ch: usize, op: usize) -> bool {
+        self.channels[ch.min(5)].ops[op.min(3)].key_on
+    }
+
     /// Hardware-style register write. `port` 0 = channels 1-3 + global,
     /// `port` 1 = channels 4-6. Invalid addresses are ignored.
     pub fn write(&mut self, port: u8, reg: u8, value: u8) {

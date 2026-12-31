@@ -1349,7 +1349,10 @@ impl Autopilot {
             self.goal = (3728, 120);
             self.goal_kind = 3;
         } else if self.cur_zone == 6 {
-            self.goal = (3200, 384);
+            // Final Zone slot-22 coords: machine
+            // platform (9488,1452); act clear is the
+            // $85 defeat sequence, no capsule.
+            self.goal = (9488, 1452);
             self.goal_kind = 3;
         } else if let Some(l) = &sonic.level {
             self.goal = (l.width_px() - 64, sonic.player.y_px());
@@ -3012,7 +3015,9 @@ fn plan_goal(sonic: &Sonic, giant_ring: bool) -> ((i32, i32), u8, Vec<(i32, i32)
         // y152) launching into Final Zone.
         ((3728, 120), 3, lamps)
     } else if sonic.flow.zone == 6 {
-        ((3200, 384), 3, lamps)
+        // Final Zone slot-22 machine platform; the
+        // old (3200,384) was the pre-remap arena.
+        ((9488, 1452), 3, lamps)
     } else if let Some(l) = &sonic.level {
         ((l.width_px() - 64, sonic.player.y_px()), 3, lamps)
     } else {
@@ -9703,7 +9708,14 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
     let mut auto0 = Autopilot::new();
     auto0.giant_ring = args.giant_ring;
     let mut pre: Vec<u8> = Vec::new();
-    while sonic.act_frames == 0 && sonic.flow.mode == 4 && pre.len() < 400 {
+    // With a prefix record, apply it from frame 0
+    // exactly as replay does: idle pre-roll +
+    // skip(pre) misaligns records whose first
+    // inputs land during the title card (FZ
+    // west escape at f195, card to ~f199, was
+    // skipped and the prefix died at spawn).
+    while args.plan_prefix.is_empty()
+        && sonic.act_frames == 0 && sonic.flow.mode == 4 && pre.len() < 400 {
         apply_bits(&mut sonic, 0);
         sonic.tick();
         pre.push(0);

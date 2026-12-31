@@ -197,6 +197,14 @@ pub struct Sonic {
     /// lamppost, restored on respawn (MZ1 bottom
     /// lamppost y1356 is below the initial death line).
     pub checkpoint_dyn: Option<(u8, [i32; 4])>,
+    /// BG accumulator high words ($F708/$F70C) saved at
+    /// lamppost touch ($FE40-$FE4E), restored on respawn
+    /// (ROM $1704C, v170 lane C).
+    pub checkpoint_bg: Option<(i32, i32)>,
+    /// Transient: level entry is an attract demo, so the
+    /// $37AE level-entry fade is skipped (demo flag
+    /// $FFF0 negative).
+    level_entry_demo: bool,
     /// SBZ2 $72 tube transport in progress (ROM $16668).
     pub teleport: Option<TeleportState>,
     pub palette_cycle: PaletteCycle,
@@ -324,6 +332,7 @@ const MUSIC_LEVEL: u8 = 2;
 const MUSIC_SPECIAL: u8 = 3;
 const MUSIC_INVINCIBLE: u8 = 4;
 const MUSIC_BOSS: u8 = 5;
+const MUSIC_ENDING: u8 = 6;
 
 
 /// SBZ2 teleporter ($72, ROM code $16668) waypoint
@@ -719,6 +728,8 @@ impl Sonic {
             act_frames: 0,
             checkpoint: None,
             checkpoint_dyn: None,
+            checkpoint_bg: None,
+            level_entry_demo: false,
             teleport: None,
             palette_cycle: PaletteCycle::new(40, 4, 8), // GHZ cycle dest pal2 idx8-11 (provisional phase)
             pal_lz_counter: 0,
@@ -963,12 +974,13 @@ impl Sonic {
                     level.water_level = self.water_target;
                 }
                 self.level = Some(level);
-                // Placements from ROM (Final Zone's list is the
-                // ending animals; the boss is event-spawned, so
-                // do not spawn them in FZ).
+                // Placements from ROM (Final Zone slot 22
+                // has only two $71 invisible blocks at
+                // 9424/9552,1296; the boss subsystem is
+                // event-spawned).
                 let mut capsule_x: Option<i32> = None;
                 let mut capsule_y: i32 = 0;
-                if zone != zones::ZONE_FZ {
+                {
                     let mut i = 0;
                     while i < loaded.placements.len() {
                         let pl = &loaded.placements[i];
@@ -1015,9 +1027,10 @@ impl Sonic {
                     }
                 }
                 // Boss: event-spawned in the original (not a
-                // placement). Arena anchored at the capsule for
-                // act 3; Final Zone arena from level bounds.
-                // Boss art/behavior fidelity is UNVERIFIED.
+                // placement). Arena anchored at the capsule
+                // for act 3; Final Zone arena from slot-22
+                // bounds. Patterns are ROM sub-state
+                // machines (zones.rs, v170 lane B).
                 if act == 2 && zone != zones::ZONE_FZ {
                     if let Some(cx) = capsule_x {
                         self.boss = Some(Boss::new(zone, cx - 512, cx + 64, capsule_y + 32));
@@ -1031,7 +1044,7 @@ impl Sonic {
                         Some(l) => (l.boundary_left, l.boundary_right, l.boundary_bottom),
                         None => (0, 0, 0),
                     };
-                    self.boss = Some(Boss::new(zone, bl, br + 320, bb + 160));
+                    self.boss = Some(Boss::new(zone, bl, br, bb + 175));
                 }
                 // VRAM: clear planes/window, execute PLC art:
                 // common lists 0-3 (HUD/rings, monitor/signpost,
@@ -1056,17 +1069,16 @@ impl Sonic {
                 // finishes (PLC 2 + 21+zone, tick_level).
                 romdata::execute_plc(&mut self.vdp, &rom, 16);
                 // Palettes: Sonic full line (id 18) + zone.
-                // SBZ3 uses palette 13 over LZ data; FZ palette
-                // 19 plus GHZ continuation colors.
+                // SBZ3 uses palette 13 over LZ data; FZ is
+                // ROM SBZ3, so the SBZ header palette (9).
+                // Palette 19/GHZ art belong to the ending
+                // slot 24, not Final Zone.
                 romdata::apply_palette(&mut self.vdp, &rom, 18);
                 if zone == zones::ZONE_SBZ && act == 2 {
                     romdata::apply_palette(&mut self.vdp, &rom, 13);
                     romdata::apply_palette(&mut self.vdp, &rom, 9);
                     // Restore SBZ3 first lines over SBZ colors.
                     romdata::apply_palette(&mut self.vdp, &rom, 13);
-                } else if zone == zones::ZONE_FZ {
-                    romdata::apply_palette(&mut self.vdp, &rom, 4);
-                    romdata::apply_palette(&mut self.vdp, &rom, 19);
                 } else {
                     romdata::apply_palette(&mut self.vdp, &rom, header.palette);
                 }
@@ -1090,7 +1102,13 @@ impl Sonic {
                 // HUD digit slots are filled per frame from
                 // the real glyph art by render_hud_sprites.
                 self.sonic_dplc_frame = -1;
-                self.init_animated_art(zone);
+                self.init_animated_art(
+                    if zone == zones::ZONE_FZ {
+                        zones::ZONE_SBZ
+                    } else {
+                        zone
+                    },
+                );
                 self.level_music_id = if zone == zones::ZONE_SBZ && act == 2 {
                     0x86
                 } else if zone == zones::ZONE_FZ {
@@ -1183,28 +1201,45 @@ impl Sonic {
             }
         }
         // BG scroll accumulator seed (ROM $61EC: bg_x =
-        // load cam_x, bg_y init by engine zone). On
-        // checkpoint/restart respawn ($FE30 != 0) the
-        // bg_x seed is skipped: the accumulator keeps
-        // its pre-death value, bg_y still reseeds.
+        // load cam_x, bg_y init by engine zone, fraction
+        // words retained). On checkpoint respawn the
+        // seed is skipped and lamppost-time high words
+        // restore (ROM $1704C); y dispatch still reseeds
+        // except MZ/GHZ. v170 lane C.
         let bg_style = zones::zone_info(zones::engine_zone(zone, act))
             .deformation_style;
         if self.checkpoint.is_some() {
-            self.bg_scroll.reseed_y_keep_x(
+            let (snap_x, snap_y) = self
+                .checkpoint_bg
+                .unwrap_or((self.bg_scroll.x(), self.bg_scroll.y()));
+            self.bg_scroll.restore_checkpoint(
                 bg_style,
                 self.camera.x,
                 self.camera.y,
+                snap_x,
+                snap_y,
             );
         } else {
-            self.bg_scroll = level::BgScroll::new(
-                bg_style,
-                self.camera.x,
-                self.camera.y,
-            );
+            self.checkpoint_bg = None;
+            self.bg_scroll.seed(bg_style, self.camera.x, self.camera.y);
         }
         self.stream_objects();
         self.tilemap_cam_cell = (i32::MIN, i32::MIN);
         self.hud_cache = (u32::MAX, u64::MAX, u16::MAX, i16::MIN, false);
+        // Level-mode entry fade (ROM $37AE, one of 4 $E0
+        // sites), skipped in demo. Death respawn / act
+        // transition / continue inherit it here; there is
+        // NO fade at death or act-clear themselves. The
+        // zone song queued later in the same ROM load
+        // ($390C) cancels the fade, so it is audible only
+        // for the PLC load gap -- frame count NOT measured
+        // (needs MAME timing $37AE->$390C per zone); the
+        // guest load is instantaneous and cancels the fade
+        // same-frame rather than inventing a delay. The
+        // fade's SFX/DAC kill and speedup clear still land.
+        if !self.level_entry_demo && self.flow.mode != flow::MODE_DEMO {
+            self.smps.fade_out_music();
+        }
         self.music_mode = MUSIC_NONE;
         self.current_music_id = 0;
         self.play_music_mode(MUSIC_LEVEL);
@@ -1641,6 +1676,7 @@ impl Sonic {
                 MUSIC_SPECIAL => romdata::MUSIC_SPECIAL_STAGE,
                 MUSIC_INVINCIBLE => romdata::MUSIC_INVINCIBLE,
                 MUSIC_BOSS => romdata::MUSIC_BOSS,
+                MUSIC_ENDING => romdata::MUSIC_ENDING,
                 _ => self.level_music_id,
             };
             self.play_music_id(music_id);
@@ -1671,6 +1707,93 @@ impl Sonic {
                 let song = synthetic_song(4, 2, true);
                 let _ = self.smps.play_music(&song);
             }
+        }
+    }
+
+    /// Title init (ROM $2F18): stop-all $E4, then title
+    /// music. v170 lane C.
+    fn enter_title(&mut self) {
+        self.flow.mode = flow::MODE_TITLE;
+        self.flow.timer = 0;
+        self.demo = None;
+        self.smps.stop_all();
+        self.music_mode = MUSIC_NONE;
+        self.current_music_id = 0;
+        self.play_music_mode(MUSIC_TITLE);
+    }
+
+    /// Sega screen init (ROM $2E10): stop-all $E4. The
+    /// SEGA chant is queued by the tick timer as before.
+    fn enter_sega(&mut self) {
+        self.flow.mode = flow::MODE_SEGA;
+        self.flow.timer = 0;
+        self.demo = None;
+        self.smps.stop_all();
+        self.music_mode = MUSIC_NONE;
+        self.current_music_id = 0;
+    }
+
+    /// Ending init (ROM $50E6): stop-all $E4 first, then
+    /// ending music queued by the ending sequence.
+    fn enter_ending(&mut self) {
+        self.flow.enter_ending();
+        self.smps.stop_all();
+        self.music_mode = MUSIC_NONE;
+        self.current_music_id = 0;
+        self.play_music_mode(MUSIC_ENDING);
+    }
+
+    /// Sound-test play (ROM $32B0, v170 lane C): $94-$9F
+    /// refused unless credits flag (JP only, unreachable
+    /// overseas); credits+$9F ending, credits+$9E credits
+    /// mode queueing $91; otherwise music $81-$93 / SFX
+    /// $A0-$CF queued. $80 dispatches to nothing.
+    fn play_sound_test(&mut self) {
+        if self.flow.sound_test_refused() {
+            return;
+        }
+        let id = self.flow.sound_test_rom_id();
+        if self.flow.code.credits_unlocked && id == 0x9F {
+            self.flow.zone = zones::ZONE_FZ; // ROM zone/act $0600
+            self.flow.act = 0;
+            self.enter_ending();
+            return;
+        }
+        if self.flow.code.credits_unlocked && id == 0x9E {
+            self.flow.mode = flow::MODE_CREDITS;
+            self.flow.timer = 0;
+            self.music_mode = MUSIC_NONE;
+            self.current_music_id = 0;
+            if self.rom.is_empty() {
+                let song = synthetic_song(4, 2, true);
+                let _ = self.smps.play_music_with_id(&song, 0x91);
+                self.current_music_id = 0x91;
+            } else {
+                self.play_music_id(0x91);
+            }
+            return;
+        }
+        match id {
+            0x81..=0x93 => {
+                self.music_mode = MUSIC_NONE;
+                self.current_music_id = 0;
+                if self.rom.is_empty() {
+                    let song = synthetic_song(4, 2, true);
+                    let _ = self.smps.play_music_with_id(&song, id);
+                    self.current_music_id = id;
+                } else {
+                    self.play_music_id(id);
+                }
+            }
+            0xA0..=0xCF => {
+                if self.rom.is_empty() {
+                    self.play_sfx(SFX_RING);
+                } else if let Some(data) = romdata::sfx_data(&self.rom, id) {
+                    let data = data.to_vec();
+                    let _ = self.smps.play_sfx_with_id(&data, 0x70, id);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1864,8 +1987,16 @@ impl Sonic {
         match event {
             flow::EVENT_START_GAME => {
                 if self.flow.mode == flow::MODE_SPECIAL {
+                    // Level-select SS pick (ROM $331A):
+                    // no fade.
                     self.start_special_stage();
                 } else {
+                    // StartGame common exit fade (ROM
+                    // $3370): title / level-select level
+                    // pick. Level entry fades again in
+                    // start_level; song load cancels both
+                    // same-frame (load gap unmeasured).
+                    self.smps.fade_out_music();
                     self.checkpoint = None;
                     self.score = ScoreTracker::new();
                     let (z, a) = (self.flow.zone, self.flow.act);
@@ -1873,6 +2004,11 @@ impl Sonic {
                 }
             }
             flow::EVENT_START_DEMO => {
+                // Title idle timeout fade (ROM $33F6);
+                // level-mode entry fade is skipped in
+                // demo ($37AE demo exception).
+                self.smps.fade_out_music();
+                self.level_entry_demo = true;
                 // Demo length: 1796 gameplay frames
                 // (capture RAM $FFF614).
                 self.demo_timer = 1796;
@@ -1932,13 +2068,23 @@ impl Sonic {
                         self.flow.mode = flow::MODE_DEMO;
                     }
                 }
+                self.level_entry_demo = false;
             }
             flow::EVENT_RING_SOUND => {
                 self.play_sfx(SFX_RING);
             }
             flow::EVENT_TO_TITLE => {
-                self.demo = None;
-                self.play_music_mode(MUSIC_TITLE);
+                self.enter_title();
+            }
+            flow::EVENT_GAME_OVER_DONE | flow::EVENT_ENDING_DONE => {
+                self.enter_sega();
+            }
+            flow::EVENT_SOUND_TEST_PLAY => {
+                self.play_sound_test();
+            }
+            flow::EVENT_ENDING_SKIP => {
+                // Ending Start-skip fade (ROM $5018).
+                self.smps.fade_out_music();
             }
             flow::EVENT_CONTINUE_USED => {
                 self.checkpoint = None;
@@ -1977,10 +2123,7 @@ impl Sonic {
 
     fn tick_demo(&mut self, pressed: u8) {
         if pressed != 0 {
-            self.flow.mode = flow::MODE_TITLE;
-            self.flow.timer = 0;
-            self.demo = None;
-            self.play_music_mode(MUSIC_TITLE);
+            self.enter_title();
             self.render_screen();
             return;
         }
@@ -2071,11 +2214,9 @@ impl Sonic {
                 self.demo_timer -= 1;
             }
             if finished || (!in_card && self.demo_timer == 0) {
-                self.flow.mode = flow::MODE_TITLE;
-                self.flow.timer = 0;
-                self.demo = None;
                 self.special = None;
                 self.flow.demo_index = (self.flow.demo_index + 1) % 4;
+                self.enter_title();
             } else {
                 self.flow.mode = flow::MODE_DEMO;
             }
@@ -2087,25 +2228,23 @@ impl Sonic {
         // proven death-in-demo exits to Sega mode after
         // the death sequence, no respawn.
         if self.flow.mode != flow::MODE_LEVEL && self.flow.mode != flow::MODE_DEMO {
-            self.flow.mode = flow::MODE_SEGA;
-            self.flow.timer = 0;
-            self.demo = None;
+            self.enter_sega();
         } else {
             self.flow.mode = flow::MODE_DEMO;
         }
         if !in_card && self.demo_timer > 0 {
             self.demo_timer -= 1;
         }
-        if finished || (!in_card && self.demo_timer == 0) {
-            self.flow.mode = flow::MODE_TITLE;
-            self.flow.timer = 0;
-            self.demo = None;
+        if (finished || (!in_card && self.demo_timer == 0))
+            && self.flow.mode == flow::MODE_DEMO
+        {
             let rotation = if self.rom.is_empty() {
                 flow::DEMO_ROTATION.len() as u8
             } else {
                 4
             };
             self.flow.demo_index = (self.flow.demo_index + 1) % rotation;
+            self.enter_title();
         }
     }
 
@@ -2123,10 +2262,8 @@ impl Sonic {
                 && pressed & flow::BTN_A != 0
             {
                 self.flow.paused = false;
-                self.flow.mode = flow::MODE_TITLE;
-                self.flow.timer = 0;
                 self.checkpoint = None;
-                self.play_music_mode(MUSIC_TITLE);
+                self.enter_title();
                 self.render_screen();
                 return;
             }
@@ -2168,7 +2305,7 @@ impl Sonic {
         if self.real_level && !self.animal_art_loaded && self.title_card_timer >= 318 {
             self.animal_art_loaded = true;
             let (rom_zone, _) = romdata::play_to_rom(self.flow.zone, self.flow.act);
-            if rom_zone <= 5 {
+            if rom_zone <= 5 && self.flow.zone != zones::ZONE_FZ {
                 let rom = std::mem::take(&mut self.rom);
                 romdata::execute_plc(&mut self.vdp, &rom, 2);
                 romdata::execute_plc(&mut self.vdp, &rom, 21 + rom_zone);
@@ -3064,7 +3201,103 @@ impl Sonic {
                     }
                 }
             }
+            // SLZ arena seesaws ($5E subtype $FF) feed
+            // the $7A/$7B subsystem; player y feeds LZ
+            // vy scaling. Objects already updated.
+            boss.player_y_in = self.player.y;
+            if boss.zone == zones::ZONE_SLZ {
+                let mut found: Vec<zones::SeesawInfo> =
+                    Vec::new();
+                let mut oi = 0;
+                while oi < objects::MAX_OBJECTS {
+                    if let Some(o) = self.objects.get(oi) {
+                        if o.alive
+                            && o.id == objects::ID_SEESAW
+                            && o.subtype == 0xFF
+                        {
+                            found.push(zones::SeesawInfo {
+                                present: true,
+                                x: o.x_px(),
+                                y: o.y_px(),
+                                tilt: o.extra[0],
+                                target: o.extra[1],
+                                standing: o.standing,
+                                sonic_vy: o.extra[4] as i32,
+                            });
+                        }
+                    }
+                    oi += 1;
+                }
+                found.sort_by_key(|s| s.x);
+                let mut si = 0;
+                while si < 3 {
+                    boss.seesaws[si] = if si < found.len() {
+                        found[si]
+                    } else {
+                        zones::SeesawInfo::absent()
+                    };
+                    si += 1;
+                }
+            }
             boss.update_with_floor(self.player.x, &flame_floor);
+            // Boss subsystem outputs (v170 lane B):
+            // raw SFX, $7B Sonic launch (vx unchanged),
+            // seesaw target write, defeat score.
+            if boss.pending_sfx != 0 {
+                let id = boss.pending_sfx;
+                boss.pending_sfx = 0;
+                if let Some(data) =
+                    romdata::sfx_data(&self.rom, id)
+                {
+                    let data = data.to_vec();
+                    let _ = self
+                        .smps
+                        .play_sfx_with_id(&data, 0x70, id);
+                }
+            }
+            if let Some(vy) = boss.pending_launch_vy.take() {
+                self.player.yvel = vy;
+                self.player.airborne = true;
+                self.player.jumping = false;
+                self.player.on_object = false;
+                self.player.leave_grace = 0;
+            }
+            if let Some((idx, target)) =
+                boss.pending_seesaw_target.take()
+            {
+                let want_x = boss.seesaws[idx].x;
+                let mut oi = 0;
+                while oi < objects::MAX_OBJECTS {
+                    let hit = match self.objects.get(oi) {
+                        Some(o) => {
+                            o.alive
+                                && o.id == objects::ID_SEESAW
+                                && o.subtype == 0xFF
+                                && o.x_px() == want_x
+                        }
+                        None => false,
+                    };
+                    if hit {
+                        if let Some(o) =
+                            self.objects.get_mut(oi)
+                        {
+                            o.extra[1] = target;
+                        }
+                        break;
+                    }
+                    oi += 1;
+                }
+            }
+            if boss.score_pending {
+                boss.score_pending = false;
+                self.add_score(1000);
+            }
+            if boss.zone == zones::ZONE_FZ
+                && boss.fz.phase == 2
+            {
+                // $85 sub8 dynamic right boundary $2700.
+                self.boundary_targets[1] = 9984;
+            }
             if boss.flame_spawned {
                 boss.flame_spawned = false;
                 // $74 subtype-1 spawn sfx $AE ($186C0).
@@ -3097,6 +3330,7 @@ impl Sonic {
             // $1C value is unproven, recorded).
             if boss.state == zones::BOSS_FIGHT
                 && boss.invuln_timer == 0
+                && boss.body_hazardous()
                 && boss.touches(
                     self.player.x,
                     self.player.y,
@@ -3132,7 +3366,8 @@ impl Sonic {
                         self.player.airborne = true;
                         self.player.on_object = false;
                         self.player.leave_grace = 0;
-                        if boss.hits_left == 0 {
+                        if boss.score_pending {
+                            boss.score_pending = false;
                             self.add_score(1000);
                         }
                     }
@@ -3165,6 +3400,44 @@ impl Sonic {
                         }
                         fi += 1;
                     }
+                } else if boss.zone == zones::ZONE_SLZ {
+                    // Every live $7B spike (col $8B 8x8:
+                    // |dx|<=16, |dy|<=5+obHeight).
+                    let mut si = 0;
+                    while si < boss.spikes.len() {
+                        let sp = &boss.spikes[si];
+                        if sp.state < 3
+                            && (self.player.x - sp.x).abs()
+                                <= 16 * 256
+                            && (self.player.y - sp.y).abs()
+                                <= (5 + self.player.height
+                                    as i32)
+                                    * 256
+                        {
+                            self.hurt_player(sp.x >> 8);
+                            break;
+                        }
+                        si += 1;
+                    }
+                } else if boss.zone == zones::ZONE_FZ {
+                    // $86 electric orbs (col $9A 12x12:
+                    // |dx|<=20, |dy|<=9+obHeight).
+                    let mut ei = 0;
+                    while ei < boss.fz.elec.len() {
+                        let o = &boss.fz.elec[ei];
+                        if o.state == 1
+                            && (self.player.x - o.x).abs()
+                                <= 20 * 256
+                            && (self.player.y - o.y).abs()
+                                <= (9 + self.player.height
+                                    as i32)
+                                    * 256
+                        {
+                            self.hurt_player(o.x >> 8);
+                            break;
+                        }
+                        ei += 1;
+                    }
                 } else if let Some((hx, hy, hw, hh)) =
                     boss.hazard()
                 {
@@ -3176,6 +3449,131 @@ impl Sonic {
                                 * 256
                     {
                         self.hurt_player(hx >> 8);
+                    }
+                }
+            }
+            // Boss solids (SYZ $76 blocks; FZ piston
+            // platform / $84 pillars / $86 base /
+            // machine crush top + defeat body): stand
+            // pass first (crush hit on the machine
+            // top), then side/bottom only if not
+            // standing. NOT gated on BOSS_FIGHT: ROM
+            // $76 idle blocks are independent solid
+            // objects (routine2 $19704 checks only
+            // $29==$28), so they stay solid through
+            // boss defeat/retreat -- gating here made
+            // the SYZ3 arena floor vanish on the
+            // final hit (v170 batch4). FZ solids carry
+            // their own ROM sub-state conditions in
+            // zones::Boss::solids.
+            if !self.player.dead {
+                let solids = boss.solids();
+                let height = self.player.height as i32;
+                let mut stood = false;
+                let mut si = 0;
+                while si < solids.len() {
+                    let (sx, top, d1, _bottom) = solids[si];
+                    si += 1;
+                    let px = self.player.x >> 8;
+                    let feet = (self.player.y >> 8) + height;
+                    if (px - sx).abs() < d1
+                        && feet >= top - 4
+                        && feet <= top + 10
+                        && self.player.yvel >= 0
+                    {
+                        let is_crush = boss.zone
+                            == zones::ZONE_FZ
+                            && boss.fz.phase == 2
+                            && boss.fz.machine_sub == 2
+                            && sx == (boss.fz.main_x >> 8)
+                            && top
+                                == (boss.fz.main_y >> 8) - 20;
+                        if is_crush {
+                            let curled = self.player.rolling
+                                || self.player.height
+                                    == crate::player::HEIGHT_ROLL;
+                            if let Some(vx) = boss
+                                .fz_crush_hit(
+                                    self.player.x,
+                                    curled,
+                                )
+                            {
+                                self.player.xvel = vx;
+                            }
+                            if boss.pending_sfx != 0 {
+                                let id = boss.pending_sfx;
+                                boss.pending_sfx = 0;
+                                if let Some(data) =
+                                    romdata::sfx_data(
+                                        &self.rom,
+                                        id,
+                                    )
+                                {
+                                    let data = data.to_vec();
+                                    let _ = self.smps
+                                        .play_sfx_with_id(
+                                            &data, 0x70, id,
+                                        );
+                                }
+                            }
+                        }
+                        self.process_events(&[
+                            ObjEvent::PlatformStand {
+                                dx: 0,
+                                dy: 0,
+                                top_y: top * 256,
+                                reset_angle: false,
+                                continuation: false,
+                            },
+                        ]);
+                        stood = true;
+                        break;
+                    }
+                }
+                if !stood {
+                    let mut si = 0;
+                    while si < solids.len() {
+                        let (sx, top, d1, bottom) =
+                            solids[si];
+                        si += 1;
+                        let px = self.player.x >> 8;
+                        let feet =
+                            (self.player.y >> 8) + height;
+                        let head =
+                            (self.player.y >> 8) - height;
+                        if (px - sx).abs() < d1
+                            && feet > top + 10
+                            && head < bottom
+                        {
+                            if self.player.yvel < 0
+                                && feet > bottom
+                                && head >= bottom - 16
+                            {
+                                // Underside bonk.
+                                self.player.y = ((bottom
+                                    + height)
+                                    << 8)
+                                    + (self.player.y & 0xFF);
+                                self.player.yvel = 0;
+                            } else {
+                                let push = if px < sx {
+                                    sx - d1
+                                } else {
+                                    sx + d1
+                                };
+                                self.player.x = (push << 8)
+                                    + (self.player.x & 0xFF);
+                                if (px < sx
+                                    && self.player.xvel > 0)
+                                    || (px >= sx
+                                        && self.player.xvel < 0)
+                                {
+                                    self.player.xvel = 0;
+                                    self.player.gsp = 0;
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -3823,6 +4221,8 @@ impl Sonic {
                 }
                 ObjEvent::Checkpoint { x, y } => {
                     self.checkpoint = Some((x, y));
+                    self.checkpoint_bg =
+                        Some((self.bg_scroll.x(), self.bg_scroll.y()));
                     self.checkpoint_dyn = Some((
                         self.dyn_event_stage,
                         self.boundary_targets,
@@ -3870,12 +4270,6 @@ impl Sonic {
                 }
                 ObjEvent::CapsuleOpened => {
                     self.begin_act_clear();
-                }
-                ObjEvent::BossDefeated => {
-                    self.add_score(1000);
-                }
-                ObjEvent::BossHit { hits_left: _ } => {
-                    self.play_sfx(SFX_BOSS_HIT);
                 }
                 ObjEvent::PlayerBounce { vy } => {
                     self.player.bounce(vy);
@@ -4096,7 +4490,10 @@ impl Sonic {
         self.flow.mode = flow::MODE_ACT_CLEAR;
         self.act_clear_timer = 0;
         self.tally = Some(Tally::new(self.act_frames, self.player.rings));
-        self.play_music_mode(MUSIC_NONE);
+        // No fade/stop at act-clear (v170 lane C): $8E
+        // jingle replaces the song directly; fade happens
+        // at next act's level entry. Snapshot preserved.
+        self.music_mode = MUSIC_NONE;
         self.play_sfx(SFX_ACT_CLEAR);
     }
 
@@ -4187,7 +4584,7 @@ impl Sonic {
                     if self.score.score > self.config.best_score {
                         self.config.best_score = self.score.score;
                     }
-                    self.play_music_mode(MUSIC_TITLE);
+                    self.enter_ending();
                 } else {
                     let (z, a) = (self.flow.zone, self.flow.act);
                     self.start_level(z, a);
@@ -4690,7 +5087,7 @@ impl Sonic {
         }
         let af = self.act_frames + 1;
         match self.flow.zone {
-            zones::ZONE_GHZ | zones::ZONE_FZ => {
+            zones::ZONE_GHZ => {
                 let step = ((af / 6) % 4) as usize;
                 let mut i = 0;
                 while i < 4 {
@@ -4726,8 +5123,11 @@ impl Sonic {
             zones::ZONE_SBZ if self.flow.act == 2 => {
                 self.apply_lz_palette_cycle(af, true);
             }
-            zones::ZONE_SBZ => {
-                let table: usize = if self.flow.act == 0 {
+            zones::ZONE_SBZ | zones::ZONE_FZ => {
+                let table: usize = if self.flow.zone
+                    == zones::ZONE_SBZ
+                    && self.flow.act == 0
+                {
                     0x1CA6
                 } else {
                     0x1CDE
@@ -4747,7 +5147,10 @@ impl Sonic {
                     }
                     i += 1;
                 }
-                let src: usize = if self.flow.act == 0 {
+                let src: usize = if self.flow.zone
+                    == zones::ZONE_SBZ
+                    && self.flow.act == 0
+                {
                     0x1D3A
                 } else {
                     0x1DA0
@@ -6357,12 +6760,27 @@ impl Sonic {
                 let cursor = if self.flow.level_select_cursor == 20 { ">" } else { " " };
                 gfx::write_text(&mut self.vdp, gfx::PLANE_A_BASE, 8, 24, cursor, 0, true);
                 gfx::write_text(&mut self.vdp, gfx::PLANE_A_BASE, 10, 24, "SOUND TEST", 0, true);
-                gfx::write_number(
+                // Hex id $80-$CF (ROM display).
+                let hex: [&str; 16] = [
+                    "0", "1", "2", "3", "4", "5", "6", "7",
+                    "8", "9", "A", "B", "C", "D", "E", "F",
+                ];
+                let rom_id = self.flow.sound_test_rom_id();
+                gfx::write_text(
                     &mut self.vdp,
                     gfx::PLANE_A_BASE,
                     26,
                     24,
-                    &[(self.flow.sound_test_id / 10) % 10, self.flow.sound_test_id % 10],
+                    hex[(rom_id >> 4) as usize],
+                    0,
+                    true,
+                );
+                gfx::write_text(
+                    &mut self.vdp,
+                    gfx::PLANE_A_BASE,
+                    27,
+                    24,
+                    hex[(rom_id & 0x0F) as usize],
                     0,
                     true,
                 );
@@ -6857,6 +7275,133 @@ mod tests {
         sonic.pad.start = false;
         assert_eq!(sonic.flow.mode, flow::MODE_LEVEL);
         assert!(sonic.level.is_some());
+    }
+
+    #[test]
+    fn fade_sites_and_stop_all_inits_v170() {
+        // 4 ROM $E0 sites only (v170 lane C): StartGame,
+        // demo timeout, level entry (not demo), ending
+        // Start-skip. Death/act-clear/SS-pick: no fade.
+        // Fade is observable via its SFX kill even where
+        // the same-frame song load cancels the fade
+        // (load gap unmeasured).
+        let mut sonic = Sonic::new_synthetic();
+        sonic.start_level(0, 0);
+        assert!(sonic.smps.music_playing());
+        sonic.play_sfx(SFX_RING);
+        assert!(sonic.smps.sfx_playing());
+        // Level entry fades (kills SFX), song cancels fade.
+        sonic.start_level(0, 0);
+        assert!(!sonic.smps.sfx_playing());
+        assert!(!sonic.smps.fading());
+        assert!(sonic.smps.music_playing());
+        // Demo level entry: fade skipped, SFX survives.
+        sonic.play_sfx(SFX_RING);
+        assert!(sonic.smps.sfx_playing());
+        sonic.level_entry_demo = true;
+        sonic.start_level(0, 0);
+        sonic.level_entry_demo = false;
+        assert!(sonic.smps.sfx_playing());
+        // Act-clear: no fade, jingle replaces song.
+        sonic.begin_act_clear();
+        assert!(!sonic.smps.fading());
+        // SS pick: no fade.
+        let mut sonic = Sonic::new_synthetic();
+        sonic.start_level(0, 0);
+        sonic.play_sfx(SFX_RING);
+        sonic.flow.mode = flow::MODE_SPECIAL;
+        sonic.handle_flow_event(flow::EVENT_START_GAME);
+        assert!(sonic.smps.sfx_playing());
+        // Ending Start-skip: fade persists (no new song).
+        let mut sonic = Sonic::new_synthetic();
+        sonic.start_level(0, 0);
+        sonic.flow.enter_ending();
+        sonic.handle_flow_event(flow::EVENT_ENDING_SKIP);
+        assert!(sonic.smps.fading());
+        // Title init stop-all: SFX killed, title music on.
+        sonic.play_sfx(SFX_RING); // refused while fading
+        assert!(!sonic.smps.sfx_playing());
+        sonic.handle_flow_event(flow::EVENT_TO_TITLE);
+        assert!(!sonic.smps.fading());
+        assert!(sonic.smps.music_playing());
+        sonic.play_sfx(SFX_RING);
+        assert!(sonic.smps.sfx_playing());
+        sonic.handle_flow_event(flow::EVENT_TO_TITLE);
+        assert!(!sonic.smps.sfx_playing());
+        assert!(sonic.smps.music_playing());
+        // Sega init stop-all: everything off.
+        sonic.play_sfx(SFX_RING);
+        sonic.handle_flow_event(flow::EVENT_GAME_OVER_DONE);
+        assert!(!sonic.smps.music_playing());
+        assert!(!sonic.smps.sfx_playing());
+        assert_eq!(sonic.flow.mode, flow::MODE_SEGA);
+        // Ending init stop-all, then ending music.
+        sonic.start_level(0, 0);
+        sonic.play_sfx(SFX_RING);
+        sonic.enter_ending();
+        assert!(!sonic.smps.sfx_playing());
+        assert!(sonic.smps.music_playing());
+        assert_eq!(sonic.flow.mode, flow::MODE_ENDING);
+    }
+
+    #[test]
+    fn sound_test_play_path_v170() {
+        let mut sonic = Sonic::new_synthetic();
+        sonic.flow.mode = flow::MODE_LEVEL_SELECT;
+        sonic.flow.level_select_cursor = 20;
+        // $81 music plays.
+        sonic.flow.sound_test_id = 0x81 - 0x80;
+        sonic.handle_flow_event(flow::EVENT_SOUND_TEST_PLAY);
+        assert!(sonic.smps.music_playing());
+        assert_eq!(sonic.current_music_id, 0x81);
+        // $94 refused overseas: nothing changes.
+        sonic.smps.stop_all();
+        sonic.flow.sound_test_id = 0x94 - 0x80;
+        sonic.handle_flow_event(flow::EVENT_SOUND_TEST_PLAY);
+        assert!(!sonic.smps.music_playing());
+        assert!(!sonic.smps.sfx_playing());
+        // $9F refused overseas too (credits unreachable).
+        sonic.flow.sound_test_id = 0x9F - 0x80;
+        sonic.handle_flow_event(flow::EVENT_SOUND_TEST_PLAY);
+        assert_eq!(sonic.flow.mode, flow::MODE_LEVEL_SELECT);
+        // $A5 SFX plays.
+        sonic.flow.sound_test_id = 0xA5 - 0x80;
+        sonic.handle_flow_event(flow::EVENT_SOUND_TEST_PLAY);
+        assert!(sonic.smps.sfx_playing());
+        // JP credits gate: $9E credits + $91, $9F ending.
+        sonic.flow.code.credits_unlocked = true;
+        sonic.flow.sound_test_id = 0x9E - 0x80;
+        sonic.handle_flow_event(flow::EVENT_SOUND_TEST_PLAY);
+        assert_eq!(sonic.flow.mode, flow::MODE_CREDITS);
+        assert_eq!(sonic.current_music_id, 0x91);
+        sonic.flow.mode = flow::MODE_LEVEL_SELECT;
+        sonic.flow.sound_test_id = 0x9F - 0x80;
+        sonic.handle_flow_event(flow::EVENT_SOUND_TEST_PLAY);
+        assert_eq!(sonic.flow.mode, flow::MODE_ENDING);
+        assert!(sonic.smps.music_playing());
+    }
+
+    #[test]
+    fn bg_fraction_retained_and_checkpoint_snapshot_v170() {
+        let mut sonic = Sonic::new_synthetic();
+        sonic.start_level(0, 0);
+        sonic.bg_scroll.x16 |= 0x1234;
+        sonic.bg_scroll.y16 |= 0x5678;
+        // Fraction words retained across a load seed.
+        sonic.start_level(1, 0);
+        assert_eq!(sonic.bg_scroll.x16 & 0xFFFF, 0x1234);
+        assert_eq!(sonic.bg_scroll.y16 & 0xFFFF, 0x5678);
+        // Checkpoint respawn restores lamppost snapshot
+        // high words, not pre-death values.
+        sonic.checkpoint = Some((500, 200));
+        sonic.checkpoint_bg = Some((1500, 700));
+        sonic.bg_scroll.x16 = (9999 << 16) | 0x2222;
+        sonic.bg_scroll.y16 = (8888 << 16) | 0x3333;
+        sonic.start_level(1, 0); // MZ: y snapshot kept
+        assert_eq!(sonic.bg_scroll.x(), 1500);
+        assert_eq!(sonic.bg_scroll.y(), 700);
+        assert_eq!(sonic.bg_scroll.x16 & 0xFFFF, 0x2222);
+        assert_eq!(sonic.bg_scroll.y16 & 0xFFFF, 0x3333);
     }
 
     #[test]
@@ -7365,6 +7910,8 @@ impl Clone for Sonic {
             act_frames: self.act_frames.clone(),
             checkpoint: self.checkpoint.clone(),
             checkpoint_dyn: self.checkpoint_dyn.clone(),
+            checkpoint_bg: self.checkpoint_bg.clone(),
+            level_entry_demo: self.level_entry_demo.clone(),
             teleport: self.teleport.clone(),
             palette_cycle: self.palette_cycle.clone(),
             pal_lz_counter: self.pal_lz_counter.clone(),

@@ -58,15 +58,22 @@
 //     All 49 ROM SFX have entry byte 0 = 0x80.
 //
 // Honest caveats:
-//   * E4 restore re-loads voices/frequencies for the resumed song but
-//     does not re-key notes (ROM reloads voices/PSG volumes only);
-//     a channel the jingle keyed off stays off until its next note.
-//     With no snapshot (extra-life with nothing playing) E4 stops
-//     the music instead of restoring stale driver RAM as ROM would.
-//   * Fade-out (queued $E0: 40 steps, volume+1 every 4 frames, then
-//     stop) is exposed as fade_out_music(); no guest call site queues
-//     it yet -- game code still stops music immediately. Mapping the
-//     ROM queue sites (start-game, level load) is deferred.
+//   * E4 restore (v170 lane C) reloads FM voices only: no
+//     frequency rewrite, no key-on, FM rest bit set (blocks
+//     per-frame freq writes until the next note/rest), PSG
+//     keyed off (att $F) until fade-in brings its volume
+//     byte under 16 (~72f). A channel the jingle keyed off
+//     stays off until its next note. With no snapshot
+//     (extra-life with nothing playing) E4 stops the music
+//     instead of restoring stale driver RAM as ROM would.
+//   * Fade-out (queued $E0, ROM $724E6: kills SFX/special +
+//     DAC, clears speedup flag/priority, 39 volume+1 steps
+//     every 4 frames, 40th step stop-all; PSG att +1/step,
+//     PSG track stops at volume+fade >= 16, FM at >= 128)
+//     is fade_out_music(), wired at the 4 ROM queue sites
+//     in sonic.rs. SFX loads are refused while fading,
+//     fading in, or an extra-life snapshot is held
+//     (ROM $721C6).
 //   * ED's push-block SFX lock is modelled (set when SFX $A7 is
 //     queued via play_sfx_with_id, cleared by ED), but no guest code
 //     queues $A7 yet, so the lock is currently never set in play.
@@ -142,6 +149,10 @@ struct Track {
     env_pos: usize,
     env_offset: i32, // current envelope attenuation offset (signed)
     noise_mode: bool,
+    /// FM rest bit (ROM track byte bit1, set by E4 restore
+    /// $72B14): blocks per-frame frequency writes and
+    /// key-on until the next note/rest is processed.
+    rest_block: bool,
 }
 
 impl Track {
@@ -156,7 +167,7 @@ impl Track {
             mod_counter: 0, mod_val: 0, mod_dir: 1, mod_steps_left: 0,
             mod_active: false, loop_counters: [0; 8], stack: Vec::new(),
             current_note: -1, env_index: 0, env_pos: 0, env_offset: 0,
-            noise_mode: false,
+            noise_mode: false, rest_block: false,
         }
     }
 }
@@ -198,6 +209,7 @@ fn clone_track(t: &Track) -> Track {
         env_pos: t.env_pos,
         env_offset: t.env_offset,
         noise_mode: t.noise_mode,
+        rest_block: t.rest_block,
     }
 }
 
@@ -211,6 +223,11 @@ struct SavedMusic {
     tempo_counter: u8,
     normal_tempo: u8,
     speedup: bool,
+    /// Fade state at snapshot time, for the interrupted-
+    /// fade-in/out restore arithmetic (see restore_saved).
+    fade_level: i32,
+    fade_steps_left: u32,
+    fade_in: bool,
 }
 
 #[cfg(feature = "dev-tools")]
@@ -223,6 +240,9 @@ fn clone_saved(s: &SavedMusic) -> SavedMusic {
         tempo_counter: s.tempo_counter,
         normal_tempo: s.normal_tempo,
         speedup: s.speedup,
+        fade_level: s.fade_level,
+        fade_steps_left: s.fade_steps_left,
+        fade_in: s.fade_in,
     }
 }
 
@@ -244,6 +264,7 @@ pub struct Smps {
     push_sfx_lock: bool,       // ROM $F02C, cleared by ED
     pending_silence_music: bool,
     pending_silence_sfx: bool,
+    pending_dac_silence: bool,
     last_overridden: Vec<(u8, u8)>, // (kind, hw) overridden last frame
     music_voice_table: Vec<u8>,
     sfx_voice_bank: Vec<u8>,
@@ -255,7 +276,8 @@ pub struct Smps {
     dac_active: bool,
     fading: bool,
     fade_in: bool, // true: E4 fade-in (40 steps, -1/3f); false: $E0 fade-out (40, +1/4f)
-    fade_level: i32,
+    fade_level: i32, // volume offset added to FM TL / PSG att
+    fade_steps_left: u32,
     fade_counter: u32,
     comm: u8,
 }
@@ -295,6 +317,7 @@ impl Smps {
             push_sfx_lock: false,
             pending_silence_music: false,
             pending_silence_sfx: false,
+            pending_dac_silence: false,
             last_overridden: Vec::new(),
             music_voice_table: Vec::new(),
             sfx_voice_bank: Vec::new(),
@@ -307,6 +330,7 @@ impl Smps {
             fading: false,
             fade_in: false,
             fade_level: 0,
+            fade_steps_left: 0,
             fade_counter: 0,
             comm: 0,
         }
@@ -435,6 +459,9 @@ impl Smps {
                 tempo_counter: self.tempo_counter,
                 normal_tempo: self.normal_tempo,
                 speedup: self.speedup,
+                fade_level: self.fade_level,
+                fade_steps_left: self.fade_steps_left,
+                fade_in: self.fading && self.fade_in,
             });
         }
         if self.music_playing {
@@ -460,6 +487,7 @@ impl Smps {
         self.fading = false;
         self.fade_in = false;
         self.fade_level = 0;
+        self.fade_steps_left = 0;
         self.fade_counter = 0;
         Ok(())
     }
@@ -493,6 +521,12 @@ impl Smps {
         priority: u8,
         sfx_id: u8,
     ) -> Result<(), &'static str> {
+        // ROM $721C6: SFX loads refused while fade-out
+        // ($4 != 0), fade-in ($24 != 0), or an extra-life
+        // snapshot is held ($27 != 0).
+        if self.fading || self.saved.is_some() {
+            return Ok(());
+        }
         if data.len() < 4 {
             return Err("sfx header truncated");
         }
@@ -559,26 +593,62 @@ impl Smps {
         self.fading = false;
         self.fade_in = false;
         self.fade_level = 0;
+        self.fade_steps_left = 0;
         self.song_id = 0;
         self.saved = None;
     }
 
-    /// Queued fade-out command $E0 (ROM $724E6): 40 steps of
-    /// volume+1 every 4 frames, then stop-all music. Not a stream
-    /// flag -- F4 is modulation off. No guest call site queues
-    /// this yet (see header caveats).
+    /// Queued fade-out command $E0 (ROM $724E6, v170 lane
+    /// C): first kills SFX + special tracks (restoring
+    /// overridden music channels via the release path) and
+    /// the DAC track, clears the speedup flag (tempo value
+    /// kept) and SFX priority, then 39 volume+1 steps
+    /// every 4 frames (first step frame 4); the 40th step
+    /// (frame 160) is stop-all. Not a stream flag -- F4 is
+    /// modulation off. Loading a new song cancels the fade
+    /// (ROM song-load clear), so at level load the fade is
+    /// audible only for the ROM load gap (unmeasured; the
+    /// guest load is instantaneous and cancels same-frame).
     pub fn fade_out_music(&mut self) {
-        if self.music_playing {
-            self.fading = true;
-            self.fade_in = false;
-            self.fade_counter = 0;
+        if self.sfx_playing {
+            self.pending_silence_sfx = true;
         }
+        self.sfx_playing = false;
+        self.sfx_priority = 0;
+        self.dac_active = false;
+        self.pending_dac_silence = true;
+        self.speedup = false;
+        self.fading = true;
+        self.fade_in = false;
+        self.fade_counter = 0;
+        self.fade_steps_left = 40;
+        // fade_level keeps the current volume offset (0 in
+        // the normal case; nonzero if interrupting a
+        // fade-in, as ROM volume bytes already carry it).
     }
 
+    /// Queued stop-all command $E4 (ROM $7259E): clears
+    /// all driver state, silences PSG, key-offs FM. Chip
+    /// writes land on the next update_frame.
     pub fn stop_all(&mut self) {
         self.stop_music();
         self.sfx_playing = false;
         self.pending_silence_sfx = true;
+        self.sfx_priority = 0;
+        self.dac_active = false;
+        self.pending_dac_silence = true;
+        self.speedup = false;
+        self.push_sfx_lock = false;
+        self.comm = 0;
+        self.last_overridden.clear();
+    }
+
+    pub fn fading(&self) -> bool {
+        self.fading
+    }
+
+    pub fn sfx_playing(&self) -> bool {
+        self.sfx_playing
     }
 
     /// Set the stall tempo directly (counter and reload, as EA):
@@ -670,28 +740,37 @@ impl Smps {
                 self.sfx_tracks.clear();
             }
         }
+        if self.pending_dac_silence {
+            self.pending_dac_silence = false;
+            ym.write(0, 0x2A, 128);
+        }
 
-        // Fade progression: fade-out ($E0) 40 steps +1/4f then
-        // stop; fade-in (E4 restore) 40 steps -1/3f to full volume.
-        if self.fading && self.music_playing {
+        // Fade progression: fade-out ($E0) 39 steps +1/4f,
+        // 40th step stop-all; fade-in (E4 restore) 40 steps
+        // -1/3f, first step next frame (counter preset).
+        // Both counters run even if every track already
+        // stopped (PSG >= $10 / FM >= $80 / song end), as
+        // ROM $4/$24 count down regardless and SFX stay
+        // refused until they end.
+        if self.fading {
             self.fade_counter += 1;
             let step_frames = if self.fade_in { 3 } else { 4 };
             if self.fade_counter >= step_frames {
                 self.fade_counter = 0;
                 if self.fade_in {
                     self.fade_level -= 1;
-                    if self.fade_level <= 0 {
-                        self.fade_level = 0;
+                    self.fade_steps_left = self.fade_steps_left.saturating_sub(1);
+                    self.apply_fade(ym, psg);
+                    if self.fade_steps_left == 0 {
                         self.fading = false;
                         self.fade_in = false;
                     }
-                    self.apply_fade(ym, psg);
+                } else if self.fade_steps_left <= 1 {
+                    self.stop_music();
+                    return;
                 } else {
+                    self.fade_steps_left -= 1;
                     self.fade_level += 1;
-                    if self.fade_level >= 40 {
-                        self.stop_music();
-                        return;
-                    }
                     self.apply_fade(ym, psg);
                 }
             }
@@ -760,7 +839,7 @@ impl Smps {
                 let mut t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
                 if released.contains(&(t.kind, t.hw)) && t.playing {
                     self.silence_channel(t.kind, t.hw, ym, psg);
-                    if t.current_note >= 0x81 {
+                    if t.current_note >= 0x81 && !t.rest_block {
                         let note = t.current_note as u8;
                         self.start_note(&mut t, ym, psg, note, false);
                     }
@@ -774,11 +853,30 @@ impl Smps {
     fn apply_fade(&mut self, ym: &mut Ym2612, psg: &mut Psg) {
         let overridden = self.overridden_set();
         for i in 0..self.music_tracks.len() {
-            let t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+            let mut t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
             if t.playing && !overridden.contains(&(t.kind, t.hw)) {
                 match t.kind {
-                    KIND_FM => self.load_voice(&t, ym),
-                    KIND_PSG => self.write_psg_volume(&t, psg),
+                    // Fade-out track stops (ROM $72524):
+                    // FM volume byte negative (>= $80),
+                    // PSG volume byte >= $10.
+                    KIND_FM => {
+                        if !self.fade_in && t.volume + self.fade_level >= 128 {
+                            t.playing = false;
+                            t.current_note = -1;
+                            self.silence_channel(t.kind, t.hw, ym, psg);
+                        } else {
+                            self.load_voice(&t, ym);
+                        }
+                    }
+                    KIND_PSG => {
+                        if !self.fade_in && t.volume + self.fade_level >= 16 {
+                            t.playing = false;
+                            t.current_note = -1;
+                            self.silence_channel(t.kind, t.hw, ym, psg);
+                        } else {
+                            self.write_psg_volume(&t, psg);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -786,9 +884,16 @@ impl Smps {
         }
     }
 
-    /// E4: restore the snapshot taken when $88 started and fade
-    /// in (40 steps, volume-1 every 3 frames; ROM $72B14/$7267C).
-    /// No snapshot: stop the music rather than restore stale RAM.
+    /// E4: restore the snapshot taken when $88 started and
+    /// fade in (40 steps, volume-1 every 3 frames, first
+    /// step next frame; ROM $72B14/$7267C, v170 lane C).
+    /// FM: rest bit set, voice reloaded, NO frequency
+    /// rewrite and NO key-on (the jingle's last pitch /
+    /// envelope continues until the next note). PSG:
+    /// keyed off (att $F), no frequency rewrite; audible
+    /// again when fade-in brings volume+fade under 16.
+    /// No snapshot: stop the music rather than restore
+    /// stale RAM.
     fn restore_saved(&mut self, ym: &mut Ym2612, psg: &mut Psg) {
         let saved = match self.saved.take() {
             Some(s) => s,
@@ -796,6 +901,21 @@ impl Smps {
                 self.stop_music();
                 return;
             }
+        };
+        // Restore volume arithmetic: ROM snapshot volume
+        // bytes already carry any fade offset in effect at
+        // snapshot time, and E4 adds 40 - $26 (steps
+        // remaining). Guest track volumes are base values
+        // with the offset in fade_level, so the initial
+        // offset is 40 plus the fade floor already baked
+        // into the snapshot (fade_level - steps_left when
+        // interrupting a fade-in, the whole offset when
+        // interrupting a fade-out / settled quieter state).
+        // Normal case: initial offset 40, ends at 0.
+        let floor = if saved.fade_in {
+            saved.fade_level - saved.fade_steps_left as i32
+        } else {
+            saved.fade_level
         };
         self.music_tracks = saved.tracks;
         self.music_voice_table = saved.voice_table;
@@ -807,27 +927,22 @@ impl Smps {
         self.music_playing = true;
         self.fading = true;
         self.fade_in = true;
-        self.fade_level = 40;
-        self.fade_counter = 0;
-        // Reload voices/volumes at the faded level and rewrite
-        // current-note frequencies; no re-key (ROM reloads only).
+        self.fade_level = 40 + floor.max(0);
+        self.fade_steps_left = 40;
+        // Timer restored (usually 0): first step next frame.
+        self.fade_counter = 2;
+        self.dac_active = false;
+        ym.write(0, 0x2A, 128);
         let overridden = self.overridden_set();
         for i in 0..self.music_tracks.len() {
-            let t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+            let mut t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+            if t.kind == KIND_FM && t.playing {
+                t.rest_block = true;
+            }
             if t.playing && !overridden.contains(&(t.kind, t.hw)) {
                 match t.kind {
-                    KIND_FM => {
-                        self.load_voice(&t, ym);
-                        if t.current_note >= 0x81 {
-                            self.write_fm_freq(&t, ym, t.current_note as u8);
-                        }
-                    }
-                    KIND_PSG => {
-                        if t.current_note >= 0x81 {
-                            self.write_psg_freq(&t, psg, t.current_note as u8);
-                        }
-                        self.write_psg_volume(&t, psg);
-                    }
+                    KIND_FM => self.load_voice(&t, ym),
+                    KIND_PSG => self.silence_channel(t.kind, t.hw, ym, psg),
                     _ => {}
                 }
             }
@@ -947,7 +1062,9 @@ impl Smps {
     }
 
     fn write_psg_volume(&self, t: &Track, psg: &mut Psg) {
-        let fade = if t.is_sfx { 0 } else { self.fade_level / 4 };
+        // PSG fade att is +1 per fade step (ROM $72524),
+        // not the old fade_level/4.
+        let fade = if t.is_sfx { 0 } else { self.fade_level };
         let att = (t.volume + t.env_offset + fade).clamp(0, 15) as u8;
         if t.noise_mode {
             psg.write(0xF0 | att);
@@ -1093,7 +1210,7 @@ impl Smps {
                             t.mod_steps_left = t.mod_steps;
                         }
                     }
-                    if !suppressed {
+                    if !suppressed && !t.rest_block {
                         let note = t.current_note as u8;
                         match t.kind {
                             KIND_FM => self.write_fm_freq(t, ym, note),
@@ -1152,6 +1269,9 @@ impl Smps {
                     return;
                 }
                 0x80..=0xDF => {
+                    // Note/rest processing clears the E4
+                    // rest bit (ROM bit1).
+                    t.rest_block = false;
                     // Note or rest, optionally followed by a duration byte.
                     let mut dur = t.saved_duration;
                     if t.pos < t.data.len() {
@@ -1892,6 +2012,215 @@ mod tests {
         assert!(!smps.fading);
         assert_eq!(smps.fade_level, 0);
     }
+
+    // One-channel FM SFX (real header format), A5 60 ticks.
+    fn fm_sfx() -> Vec<u8> {
+        let stream_start = 4 + 6;
+        let voice_start = stream_start + 5;
+        let mut sfx: Vec<u8> = Vec::new();
+        sfx.extend_from_slice(&(voice_start as u16).to_be_bytes());
+        sfx.push(1); // divider
+        sfx.push(1); // channel count
+        sfx.push(0x80);
+        sfx.push(0); // channel id FM1
+        sfx.extend_from_slice(&(stream_start as u16).to_be_bytes());
+        sfx.extend_from_slice(&[0, 0, 0xEF, 0x00, 0xC6, 60, 0xF2]);
+        sfx.extend_from_slice(&DEFAULT_VOICE);
+        sfx
+    }
+
+    #[test]
+    fn fade_out_steps_psg_att_and_kills_sfx_v170() {
+        // ROM $724E6/$72524 (v170 lane C): fade kills SFX +
+        // DAC, clears speedup, PSG att +1 per 4f step (not
+        // /4), PSG track stops at volume+fade >= 16, FM TL
+        // +39 by f156, stop-all at f160, SFX refused while
+        // fading.
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&synthetic_song()).unwrap(); // FM vol 0, PSG vol 2
+        for _ in 0..5 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(psg.attenuation(0), 2);
+        smps.play_sfx(&fm_sfx(), 10).unwrap();
+        assert!(smps.sfx_playing());
+        smps.set_speedup(true);
+        smps.dac_active = true;
+        smps.fade_out_music();
+        assert!(!smps.sfx_playing(), "fade must kill SFX at start");
+        assert!(!smps.dac_active, "fade must kill DAC");
+        assert!(!smps.speedup(), "fade clears speedup flag");
+        assert!(smps.fading());
+        // SFX loads refused while fading.
+        smps.play_sfx(&fm_sfx(), 10).unwrap();
+        assert!(!smps.sfx_playing());
+        // First step frame 4: PSG att 2+1, FM carrier TL 1.
+        for _ in 0..4 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps.fade_level, 1);
+        assert_eq!(psg.attenuation(0), 3);
+        assert_eq!(ym.tl(0, 3), 1);
+        assert!(smps.sfx_tracks.is_empty());
+        for _ in 0..4 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(psg.attenuation(0), 4);
+        // PSG vol 2 stops at fade level 14 (frame 56).
+        for _ in 0..48 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps.fade_level, 14);
+        assert!(!smps.music_tracks[1].playing, "PSG track stops >= $10");
+        assert_eq!(psg.attenuation(0), 15);
+        assert!(smps.music_tracks[0].playing, "FM still fading");
+        // Frame 156: level 39, FM TL +39; frame 160 stop.
+        for _ in 0..100 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps.fade_level, 39);
+        assert_eq!(ym.tl(0, 3), 39);
+        assert!(smps.music_playing());
+        for _ in 0..4 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert!(!smps.music_playing(), "40th step is stop-all");
+        assert!(!smps.fading());
+    }
+
+    #[test]
+    fn e4_no_freq_rewrite_psg_keyed_off_first_step_next_frame_v170() {
+        // ROM $72B14 (v170 lane C): voice-only FM reload,
+        // rest bit set, no freq rewrite / key-on, PSG
+        // keyed off silent until volume+fade < 16, first
+        // fade-in step next frame then every 3f.
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music_with_id(&synthetic_song(), 0x81).unwrap();
+        for _ in 0..5 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        let psg_period = psg.period(0);
+        assert_eq!(psg.attenuation(0), 2);
+        // Jingle: FM A5 (different pitch) 2 ticks, then E4.
+        let jingle = fm_song(255, &[0xC6, 2, 0xE4]);
+        smps.play_music_with_id(&jingle, 0x88).unwrap();
+        // SFX refused while snapshot held.
+        smps.play_sfx(&fm_sfx(), 10).unwrap();
+        assert!(!smps.sfx_playing());
+        smps.update_frame(&mut ym, &mut psg); // jingle note starts
+        let jingle_freq = ym.fnum_block(0);
+        let jingle_key = ym.key_on(0, 3);
+        assert!(jingle_key);
+        let mut guard = 0;
+        while smps.song_id() != 0x81 && guard < 10 {
+            smps.update_frame(&mut ym, &mut psg);
+            guard += 1;
+        }
+        assert_eq!(smps.song_id(), 0x81);
+        assert!(smps.fading() && smps.fade_in);
+        assert_eq!(smps.fade_level, 40);
+        // No freq rewrite, no key change, rest bit set.
+        assert_eq!(ym.fnum_block(0), jingle_freq);
+        assert_eq!(ym.key_on(0, 3), jingle_key);
+        assert!(smps.music_tracks[0].rest_block);
+        // PSG keyed off, period untouched.
+        assert_eq!(psg.attenuation(0), 15);
+        assert_eq!(psg.period(0), psg_period);
+        // SFX refused during fade-in.
+        smps.play_sfx(&fm_sfx(), 10).unwrap();
+        assert!(!smps.sfx_playing());
+        // First fade step next frame, then every 3f.
+        smps.update_frame(&mut ym, &mut psg);
+        assert_eq!(smps.fade_level, 39);
+        smps.update_frame(&mut ym, &mut psg);
+        smps.update_frame(&mut ym, &mut psg);
+        assert_eq!(smps.fade_level, 39);
+        smps.update_frame(&mut ym, &mut psg);
+        assert_eq!(smps.fade_level, 38);
+        // PSG vol 2: att 15 while level >= 13, att 14 at
+        // level 12 (step 28, frame 82 after restore; we
+        // are at frame 4, level 38).
+        for _ in 0..75 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(psg.attenuation(0), 15);
+        for _ in 0..3 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps.fade_level, 12);
+        assert_eq!(psg.attenuation(0), 14);
+        // Fade-in ends at full volume (step 40, frame 118).
+        for _ in 0..40 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert!(!smps.fading());
+        assert_eq!(smps.fade_level, 0);
+        assert_eq!(psg.attenuation(0), 2);
+    }
+
+    #[test]
+    fn e4_interrupted_fade_in_ends_at_full_volume_v170() {
+        // Second extra life during fade-in: snapshot ROM
+        // volumes already carry the remaining offset and
+        // E4 adds 40 - steps-remaining, so the resumed
+        // song ends at base volume (guest offset 40 -> 0).
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        let level = fm_song(255, &[0xBA, 127, 0xF2]);
+        smps.play_music_with_id(&level, 0x81).unwrap();
+        for _ in 0..5 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        let jingle = fm_song(255, &[0xC6, 2, 0xE4]);
+        smps.play_music_with_id(&jingle, 0x88).unwrap();
+        let mut guard = 0;
+        while smps.song_id() != 0x81 && guard < 10 {
+            smps.update_frame(&mut ym, &mut psg);
+            guard += 1;
+        }
+        assert!(smps.fading());
+        for _ in 0..10 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert!(smps.fade_level < 40 && smps.fade_level > 0);
+        smps.play_music_with_id(&jingle, 0x88).unwrap();
+        guard = 0;
+        while smps.song_id() != 0x81 && guard < 10 {
+            smps.update_frame(&mut ym, &mut psg);
+            guard += 1;
+        }
+        assert_eq!(smps.fade_level, 40);
+        for _ in 0..130 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert!(!smps.fading());
+        assert_eq!(smps.fade_level, 0);
+    }
+
+    #[test]
+    fn stop_all_kills_music_and_sfx_v170() {
+        // ROM $E4 $7259E (Sega/title/ending init).
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&synthetic_song()).unwrap();
+        for _ in 0..5 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        smps.play_sfx(&fm_sfx(), 10).unwrap();
+        assert!(smps.music_playing() && smps.sfx_playing());
+        smps.stop_all();
+        assert!(!smps.music_playing() && !smps.sfx_playing());
+        smps.update_frame(&mut ym, &mut psg);
+        assert!(smps.music_tracks.is_empty());
+        assert!(smps.sfx_tracks.is_empty());
+        assert_eq!(psg.attenuation(0), 15);
+    }
 }
 
 // --- dev-tools Clone impls (Task B planner) ---
@@ -1924,6 +2253,7 @@ impl Clone for Smps {
             push_sfx_lock: self.push_sfx_lock.clone(),
             pending_silence_music: self.pending_silence_music.clone(),
             pending_silence_sfx: self.pending_silence_sfx.clone(),
+            pending_dac_silence: self.pending_dac_silence.clone(),
             last_overridden: self.last_overridden.clone(),
             music_voice_table: self.music_voice_table.clone(),
             sfx_voice_bank: self.sfx_voice_bank.clone(),
@@ -1936,6 +2266,7 @@ impl Clone for Smps {
             fading: self.fading.clone(),
             fade_in: self.fade_in.clone(),
             fade_level: self.fade_level.clone(),
+            fade_steps_left: self.fade_steps_left.clone(),
             fade_counter: self.fade_counter.clone(),
             comm: self.comm.clone(),
         }

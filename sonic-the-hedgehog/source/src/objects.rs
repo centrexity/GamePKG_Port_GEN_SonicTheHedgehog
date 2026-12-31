@@ -97,7 +97,6 @@ pub const ID_SHIELD: u8 = 0x38;
 pub const ID_INVINCIBILITY_STARS: u8 = 0x39;
 pub const ID_ROCK: u8 = 0x3B;
 pub const ID_BREAKABLE_WALL: u8 = 0x3C;
-pub const ID_BOSS_GHZ: u8 = 0x3D;
 pub const ID_PRISON_CAPSULE: u8 = 0x3E;
 pub const ID_MOTOBUG: u8 = 0x40;
 pub const ID_SPRING: u8 = 0x41;
@@ -248,12 +247,10 @@ pub const ID_WAYPOINT_PLATFORM: u8 = 0x6F;
 pub const ID_CATERKILLER: u8 = 0x78;
 pub const ID_LAMPPOST: u8 = 0x79;
 pub const ID_HIDDEN_BONUS: u8 = 0x7D;
-// UNVERIFIED: remaining zone-boss ids (MZ/LZ/SLZ/SYZ Eggman variants) could
-// not be confirmed from the pages consulted; the generic boss behaviour is
-// keyed to these plus ID_BOSS_GHZ so integration can remap in one place.
-pub const ID_BOSS_LZ: u8 = 0x4A;
-pub const ID_BOSS_SLZ: u8 = 0x45;
-pub const ID_BOSS_SYZ: u8 = 0x4F;
+// Boss ids $3D/$73/$75/$77/$7A/$82-$86 are DynScr-spawned
+// (0 placements in all 28 ObjPos lists, v170 lane B s5);
+// the live boss machines are zones::Boss, not objects.
+// $45/$4A/$4F are not bosses. No generic boss object path.
 // Extension ids (not Sonic 1): Slicer/Asteron/Basaran are later-game
 // badniks; generic patterns are provided under clearly-marked ids so the
 // behaviour exists without claiming Sonic 1 placement ids for them.
@@ -269,8 +266,6 @@ pub const SPRING_RED: i32 = 0x1000;
 /// Points for a badnik / a boss (manual: enemies 100, Eggman 1000).
 pub const POINTS_BADNIK: u32 = 100;
 pub const POINTS_BOSS: u32 = 1000;
-/// Every zone boss takes 8 hits.
-pub const BOSS_HITS: i16 = 8;
 /// $FFFEC6 scattered-ring countdown start ($FF).
 pub const RING_LOSS_LIFE: i16 = 255;
 
@@ -967,11 +962,6 @@ fn init_defaults(obj: &mut Object) {
         ID_COLLAPSING_LEDGE => {
             obj.width = 32;
             obj.height = 8;
-        }
-        ID_BOSS_GHZ | ID_BOSS_LZ | ID_BOSS_SLZ | ID_BOSS_SYZ => {
-            obj.width = 24;
-            obj.height = 24;
-            obj.extra[4] = BOSS_HITS;
         }
         ID_CATERKILLER => {
             obj.width = 8;
@@ -1768,7 +1758,6 @@ pub enum ObjEvent {
     SignpostPassed,
     GiantRingEntered,
     CapsuleOpened,
-    BossDefeated,
     PlayerBounce { vy: i32 },
     PlayerLaunch { vx: i32, vy: i32 },
     ExtraLife,
@@ -1815,7 +1804,6 @@ pub enum ObjEvent {
     Teleport { subtype: u8, x: i32, y: i32 },
     /// Wind/fan/stream push velocity for this frame (fixed point).
     Push { vx: i32, vy: i32 },
-    BossHit { hits_left: i16 },
     /// Player hit the side of a solid object: push to
     /// push_x (px), zero xvel/gsp (capture GHZ rock
     /// pf1003, MZ platform pillar pf707).
@@ -2568,13 +2556,6 @@ fn is_enemy(id: u8) -> bool {
         | ID_CATERKILLER | ID_JAWS | ID_BURROBOT | ID_ORBINAUT | ID_YADRIN
         | ID_ROLLER | ID_BALL_HOG | ID_BOMB | ID_BATBRAIN | ID_SLICER_EXT
         | ID_ASTERON_EXT | ID_BASARAN_EXT => true,
-        _ => false,
-    }
-}
-
-fn is_boss(id: u8) -> bool {
-    match id {
-        ID_BOSS_GHZ | ID_BOSS_LZ | ID_BOSS_SLZ | ID_BOSS_SYZ => true,
         _ => false,
     }
 }
@@ -4075,10 +4056,6 @@ const BUBBLE_WOBBLE: [i32; 128] = [
 ];
 
 fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>, slot: usize) {
-    if is_boss(obj.id) {
-        update_boss(obj, ctx, events, spawns);
-        return;
-    }
     if is_enemy(obj.id) {
         update_enemy(obj, ctx, events, spawns, slot);
         return;
@@ -6689,7 +6666,15 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
                 }
                 obj.frame = obj.extra[0] as u8;
                 obj.render_flip_x = obj.extra[0] == 2;
-                if obj.extra[5] == 0 {
+                if obj.subtype != 0 {
+                    // Arena seesaw (subtype $FF, SLZ3):
+                    // $5E init $116A6 spawns NO ball child
+                    // when subtype != 0 (v170 lane B s2);
+                    // the $7B spike is the boss's, in
+                    // zones::Boss. Plank tilt/target above
+                    // still run (spike land/launch read
+                    // them).
+                } else if obj.extra[5] == 0 {
                     // Ball resting: follow rest offset.
                     let side = obj.extra[3];
                     obj.extra[6] = if side == 2 {
@@ -8731,70 +8716,6 @@ fn update_enemy(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spaw
     }
 }
 
-fn update_boss(obj: &mut Object, ctx: &ObjCtx, events: &mut Vec<ObjEvent>, spawns: &mut Vec<SpawnReq>) {
-    // Generic Eggman boss: hover side to side (extra[2..3]=origin,
-    // extra[4]=hits left, extra[0]=flash/invulnerability timer,
-    // routine 4 = defeated retreat). Zone attachments (wrecking ball,
-    // etc.) are separate objects the caller spawns/moves.
-    if obj.routine == 4 {
-        obj.xvel = 0x200;
-        obj.yvel = -0x100;
-        move_obj(obj);
-        obj.timer -= 1;
-        if obj.timer % 12 == 0 {
-            spawns.push(spawn_req(ID_EXPLOSION, obj.x_px(), obj.y_px(), 0, 0, 0));
-        }
-        if obj.timer <= 0 {
-            obj.alive = false;
-        }
-        return;
-    }
-    if obj.extra[4] <= 0 {
-        obj.extra[4] = BOSS_HITS;
-    }
-    let origin_x = obj.extra[2] as i32;
-    let origin_y = obj.extra[3] as i32;
-    obj.extra[1] = obj.extra[1].wrapping_add(1);
-    let old_x = obj.x;
-    obj.x = (origin_x + tri(obj.extra[1] as u64, 0) * 96 / 256) << 8;
-    obj.y = (origin_y + tri(obj.extra[1] as u64, 64) * 16 / 256) << 8;
-    obj.dx = obj.x - old_x;
-    obj.render_flip_x = obj.dx > 0;
-    if obj.extra[0] > 0 {
-        obj.extra[0] -= 1;
-        obj.frame = ((ctx.frame / 2) % 2) as u8; // hit flash
-    } else {
-        obj.frame = 0;
-    }
-    if ctx.player_dead || !overlaps(obj, ctx) {
-        return;
-    }
-    if ctx.player_rolling || ctx.player_jumping || ctx.player_invincible {
-        if obj.extra[0] == 0 {
-            obj.extra[4] -= 1;
-            obj.extra[0] = 60; // invulnerability between hits
-            let vy = if ctx.player_yvel > 0 { -0x400 } else { ctx.player_yvel };
-            events.push(ObjEvent::PlayerBounce { vy });
-            if obj.extra[4] <= 0 {
-                events.push(ObjEvent::EnemyDestroyed {
-                    points: POINTS_BOSS,
-                    x: obj.x_px(),
-                    y: obj.y_px(),
-                });
-                events.push(ObjEvent::BossDefeated);
-                obj.routine = 4;
-                obj.timer = 180;
-            } else {
-                events.push(ObjEvent::BossHit {
-                    hits_left: obj.extra[4],
-                });
-            }
-        }
-    } else {
-        events.push(ObjEvent::Hurt { source_x: obj.x_px(), spikes: false });
-    }
-}
-
 pub fn object_name(id: u8) -> &'static str {
     match id {
         ID_SONIC => "Sonic",
@@ -8832,7 +8753,6 @@ pub fn object_name(id: u8) -> &'static str {
         ID_INVINCIBILITY_STARS => "InvincibilityStars",
         ID_ROCK => "Rock",
         ID_BREAKABLE_WALL => "BreakableWall",
-        ID_BOSS_GHZ => "BossGHZ",
         ID_PRISON_CAPSULE => "PrisonCapsule",
         ID_MOTOBUG => "Motobug",
         ID_SPRING => "Spring",
@@ -8876,9 +8796,6 @@ pub fn object_name(id: u8) -> &'static str {
         ID_FLAME_JET => "FlameJet",
         ID_ELECTRIC_SPARK => "ElectricSpark",
         ID_WAYPOINT_PLATFORM => "WaypointPlatform",
-        ID_BOSS_LZ => "BossLZ",
-        ID_BOSS_SLZ => "BossSLZ",
-        ID_BOSS_SYZ => "BossSYZ",
         ID_SLICER_EXT => "SlicerExt",
         ID_ASTERON_EXT => "AsteronExt",
         ID_BASARAN_EXT => "BasaranExt",
@@ -9357,39 +9274,6 @@ mod tests {
     }
 
     #[test]
-    fn boss_takes_eight_hits() {
-        let mut mgr = ObjectManager::new();
-        let idx = mgr.spawn(ID_BOSS_GHZ, 100, 100, 0).unwrap();
-        let mut defeated = 0;
-        let mut hits = 0;
-        for _ in 0..700 {
-            // Keep the player on the boss, jumping (60-frame hit
-            // invulnerability between the 8 hits).
-            let (bx, by) = {
-                let o = mgr.get(idx).unwrap();
-                (o.x_px(), o.y_px())
-            };
-            let mut ctx = ctx_at(bx, by);
-            ctx.player_jumping = true;
-            ctx.player_yvel = 0x200;
-            let mut events: Vec<ObjEvent> = Vec::new();
-            update_objects(&mut mgr, &ctx, &mut events);
-            for e in events.iter() {
-                match e {
-                    ObjEvent::BossHit { .. } => hits += 1,
-                    ObjEvent::BossDefeated => defeated += 1,
-                    _ => {}
-                }
-            }
-            if defeated > 0 {
-                break;
-            }
-        }
-        assert_eq!(hits, 7);
-        assert_eq!(defeated, 1);
-    }
-
-    #[test]
     fn signpost_giant_ring_capsule_events() {
         let mut mgr = ObjectManager::new();
         mgr.spawn(ID_SIGNPOST, 100, 100, 0);
@@ -9644,6 +9528,31 @@ mod tests {
         }
         assert_eq!(mgr2.get(idx2).unwrap().extra[5], 0);
         assert_eq!(mgr2.get(idx2).unwrap().extra[3], 0);
+    }
+
+    #[test]
+    fn arena_seesaw_spawns_no_ball_v170() {
+        // $5E init $116A6: subtype != 0 (SLZ3 arena
+        // $FF) spawns NO ball child; plank tilt still
+        // steps toward target for the $7B spike.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_SEESAW, 8252, 724, 0xFF).unwrap();
+        for f in 0..30u64 {
+            let mut ctx = ctx_at(8276, 700);
+            ctx.camera_x = 8200;
+            ctx.camera_y = 600;
+            ctx.player_yvel = 0x100;
+            ctx.frame = f;
+            let mut events: Vec<ObjEvent> = Vec::new();
+            update_objects(&mut mgr, &ctx, &mut events);
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                ObjEvent::PlayerLaunch { .. }
+            )));
+        }
+        let o = mgr.get(idx).unwrap();
+        assert_eq!(o.extra[5], 0);
+        assert_eq!(o.extra[1], 2);
     }
 
     #[test]
@@ -12747,7 +12656,6 @@ impl Clone for ObjEvent {
             ObjEvent::SignpostPassed => ObjEvent::SignpostPassed,
             ObjEvent::GiantRingEntered => ObjEvent::GiantRingEntered,
             ObjEvent::CapsuleOpened => ObjEvent::CapsuleOpened,
-            ObjEvent::BossDefeated => ObjEvent::BossDefeated,
             ObjEvent::PlayerBounce { vy } => ObjEvent::PlayerBounce { vy: *vy },
             ObjEvent::PlayerLaunch { vx, vy } => ObjEvent::PlayerLaunch { vx: *vx, vy: *vy },
             ObjEvent::ExtraLife => ObjEvent::ExtraLife,
@@ -12776,7 +12684,6 @@ impl Clone for ObjEvent {
             ObjEvent::BlockSlid { idx, slid } => ObjEvent::BlockSlid { idx: *idx, slid: *slid },
             ObjEvent::Teleport { subtype, x, y } => ObjEvent::Teleport { subtype: *subtype, x: *x, y: *y },
             ObjEvent::Push { vx, vy } => ObjEvent::Push { vx: *vx, vy: *vy },
-            ObjEvent::BossHit { hits_left } => ObjEvent::BossHit { hits_left: *hits_left },
             ObjEvent::SideHit { push_x } => ObjEvent::SideHit { push_x: *push_x },
             ObjEvent::SidePush { push_x } => ObjEvent::SidePush { push_x: *push_x },
             ObjEvent::BottomHit { push_y } => ObjEvent::BottomHit { push_y: *push_y },

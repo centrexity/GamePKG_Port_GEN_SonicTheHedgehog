@@ -161,7 +161,11 @@ fn u32be(rom: &[u8], off: usize) -> Option<u32> {
 
 /// Map play-order (zone, act) to ROM internal (zone, act).
 /// Play: GHZ0 MZ1 SYZ2 LZ3 SLZ4 SBZ5 FZ6. ROM: GHZ0 LZ1 MZ2
-/// SLZ3 SYZ4 SBZ5 FZ6. SBZ act 3 is ROM LZ act 4 (index 3).
+/// SLZ3 SYZ4 SBZ5, ending6. SBZ act 3 is ROM LZ act 4
+/// (index 3); Final Zone is ROM SBZ act 3 (index 2, slot
+/// 22: bounds L8320 R9312 T/B1296, start 8512,1452 --
+/// matching the $82/$83/$85 absolutes 8208..9952, v170
+/// lane B s3 reconciliation; slot 24 is the ending).
 pub fn play_to_rom(play_zone: u8, play_act: u8) -> (u8, u8) {
     match play_zone {
         0 => (0, play_act.min(2)),
@@ -176,7 +180,7 @@ pub fn play_to_rom(play_zone: u8, play_act: u8) -> (u8, u8) {
                 (5, play_act)
             }
         }
-        _ => (6, 0),
+        _ => (5, 2), // FZ = ROM SBZ3 slot 22
     }
 }
 
@@ -1747,8 +1751,9 @@ mod tests {
         assert_eq!(play_to_rom(4, 0), (3, 0)); // SLZ1
         assert_eq!(play_to_rom(5, 0), (5, 0)); // SBZ1
         assert_eq!(play_to_rom(5, 2), (1, 3)); // SBZ3 = LZ4
-        assert_eq!(play_to_rom(6, 0), (6, 0)); // FZ
+        assert_eq!(play_to_rom(6, 0), (5, 2)); // FZ = SBZ3
         assert_eq!(rom_slot(5, 2), 7);
+        assert_eq!(rom_slot(6, 0), 22);
     }
 
     #[test]

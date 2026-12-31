@@ -1374,6 +1374,18 @@ impl BgScroll {
         }
     }
 
+    /// Level-load seed (ROM $61EC, v170 lane C): word
+    /// writes replace the high words only; the fraction
+    /// words are never written at seed, so prior RAM
+    /// fractions are retained across loads.
+    pub fn seed(&mut self, style: u8, cam_x: i32, cam_y: i32) {
+        self.style = style;
+        self.x16 = (cam_x << 16) | (self.x16 & 0xFFFF);
+        self.y16 = (bg_scroll_y(style, cam_y) << 16) | (self.y16 & 0xFFFF);
+        self.prev_x = cam_x;
+        self.prev_y = cam_y;
+    }
+
     pub fn update(&mut self, cam_x: i32, cam_y: i32) {
         let dx = cam_x - self.prev_x;
         let mut dy = cam_y - self.prev_y;
@@ -1393,6 +1405,14 @@ impl BgScroll {
         } else {
             false
         };
+        // ROM masks bg_y high word &$3FF BEFORE adding the
+        // fraction-of-dy ($6724, v170 lane C): a carry
+        // across the $400 boundary on a wrap frame is
+        // kept, not masked away.
+        if wrapped {
+            self.y16 =
+                (((self.y16 >> 16) & 0x3FF) << 16) | (self.y16 & 0xFFFF);
+        }
         self.x16 += match self.style {
             2 => 3 * dx << 14,
             3 | 6 => dx << 14,
@@ -1405,18 +1425,30 @@ impl BgScroll {
             6 => dy << 13,
             _ => 0,
         };
-        if wrapped {
-            self.y16 =
-                (((self.y16 >> 16) & 0x3FF) << 16) | (self.y16 & 0xFFFF);
-        }
     }
 
-    /// Checkpoint/restart respawn (ROM $FE30 != 0): the
-    /// bg_x seed is skipped, the accumulator keeps its
-    /// pre-death value; bg_y dispatch still reseeds.
-    pub fn reseed_y_keep_x(&mut self, style: u8, cam_x: i32, cam_y: i32) {
+    /// Checkpoint respawn (ROM $1704C, v170 lane C):
+    /// high words restore from the lamppost-time snapshot
+    /// ($FE40-$FE4E), fractions are the pre-death ones,
+    /// seed is skipped ($FE30 != 0), and the y dispatch
+    /// still overwrites bg_y from respawn cam_y except
+    /// MZ (rts, snapshot kept) and GHZ (direct).
+    pub fn restore_checkpoint(
+        &mut self,
+        style: u8,
+        cam_x: i32,
+        cam_y: i32,
+        snap_x: i32,
+        snap_y: i32,
+    ) {
         self.style = style;
-        self.y16 = bg_scroll_y(style, cam_y) << 16;
+        self.x16 = (snap_x << 16) | (self.x16 & 0xFFFF);
+        let y_high = if style == 1 || style == 2 {
+            snap_y
+        } else {
+            bg_scroll_y(style, cam_y)
+        };
+        self.y16 = (y_high << 16) | (self.y16 & 0xFFFF);
         self.prev_x = cam_x;
         self.prev_y = cam_y;
     }
@@ -1930,24 +1962,53 @@ mod tests {
         assert_eq!((bg.x(), bg.y()), (8452, 172));
         let bg = BgScroll::new(4, 2784, 0);
         assert_eq!((bg.x(), bg.y()), (2784, 0));
-        // V-wrap (v169): cam_y 2000 -> 100 is a +148
-        // step through the $800 wrap, not dy=-1900;
-        // bg_y high word masks &$3FF, fraction kept.
+        // V-wrap (v169, mask order v170): cam_y 2000 ->
+        // 100 is a +148 step through the $800 wrap, not
+        // dy=-1900; bg_y high word masks &$3FF BEFORE the
+        // fraction-of-dy is added, so 1000+74 stays 1074.
         let mut bg = BgScroll::new(4, 0, 2000);
         assert_eq!(bg.y(), 1000);
         bg.update(0, 100);
-        assert_eq!(bg.y(), (1000 + 74) & 0x3FF);
-        // Upward wrap: cam_y 100 -> 2000 is dy=-148.
+        assert_eq!(bg.y(), 1074);
+        // Upward wrap: cam_y 100 -> 2000 is dy=-148,
+        // masked 50 then -74 = -24 (not masked after).
         let mut bg = BgScroll::new(4, 0, 100);
         bg.update(0, 2000);
-        assert_eq!(bg.y(), (50 - 74) & 0x3FF);
-        // Checkpoint respawn keeps bg_x, reseeds bg_y.
+        assert_eq!(bg.y(), -24);
+        // Wrap-frame carry across $400 is kept: y high
+        // 1023 fraction $F000, dy +2 through the wrap
+        // adds 1.0 -> y 1024 fraction $F000.
+        let mut bg = BgScroll::new(4, 0, 2046);
+        bg.y16 = (1023 << 16) | 0xF000;
+        bg.update(0, 0);
+        assert_eq!(bg.y(), 1024);
+        assert_eq!(bg.y16 & 0xFFFF, 0xF000);
+        // Seed retains fraction words across loads.
+        let mut bg = BgScroll::new(4, 100, 200);
+        bg.x16 |= 0x1234;
+        bg.y16 |= 0x5678;
+        bg.seed(3, 500, 861);
+        assert_eq!(bg.x(), 500);
+        assert_eq!(bg.y(), 161);
+        assert_eq!(bg.x16 & 0xFFFF, 0x1234);
+        assert_eq!(bg.y16 & 0xFFFF, 0x5678);
+        // Checkpoint respawn restores lamppost snapshot
+        // high words (not pre-death), pre-death fractions,
+        // y dispatch reseeds (LZ style 4).
         let mut bg = BgScroll::new(4, 2784, 0);
-        bg.update(3000, 100);
-        let x16 = bg.x16;
-        bg.reseed_y_keep_x(4, 500, 652);
-        assert_eq!(bg.x16, x16);
-        assert_eq!(bg.y(), 326);
+        bg.update(3000, 100); // pre-death travel past lamppost
+        let frac_x = bg.x16 & 0xFFFF;
+        let frac_y = bg.y16 & 0xFFFF;
+        assert_ne!(bg.x(), 1500);
+        bg.restore_checkpoint(4, 500, 652, 1500, 700);
+        assert_eq!(bg.x(), 1500);
+        assert_eq!(bg.x16 & 0xFFFF, frac_x);
+        assert_eq!(bg.y(), 326); // dispatch cam_y/2, not snapshot 700
+        assert_eq!(bg.y16 & 0xFFFF, frac_y);
+        // MZ dispatch is rts: snapshot bg_y kept.
+        let mut bg = BgScroll::new(2, 100, 100);
+        bg.restore_checkpoint(2, 500, 652, 1500, 700);
+        assert_eq!((bg.x(), bg.y()), (1500, 700));
         // Uniform deformation lines use accumulator bg_x.
         let mut t2 = [(0, 0); 224];
         deformation_table_bg(6, 8752, 1376, 8452, 172, 0, &mut t2);

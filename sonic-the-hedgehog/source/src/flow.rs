@@ -122,18 +122,26 @@ pub const DEMO_ROTATION: [(u8, u8); 7] = [
 // direction press resets progress to 0 and is NOT
 // re-evaluated as a fresh Up; direction combos fail exact
 // equality; non-direction presses do not disturb progress.
-// C presses are counted separately all title long ($FFE6);
-// at completion tier = (C_count>>1)&3 selects the unlock:
-// 0 level select ($FFE0, A held + Start enters), 1
-// slow-motion/frame-advance in pause ($FFE1), 2 debug
-// ($FFE2, active when A held at level/SS start), 3
-// credits/sound-test specials ($FFE3). The documented
-// U C D C L C R C is tier 2 by C count alone (interleaving
-// not required) and does not unlock level select. The
-// US/EU region next-flag write is not modelled.
+// C presses are counted separately all title long ($FFE6),
+// counted AFTER the completion check ($3222), so C on the
+// terminator frame does not count toward that tier. At
+// completion tier = (C_count>>1)&3 and progress becomes 5
+// (terminator consumed; stays 5 through no-press frames,
+// the next direction press is consumed as reset-to-0).
+// Region (v170 lane C): the port's reference is overseas
+// NTSC (version bit7 set). US/EU tier write ($31E4): tier
+// 0 -> level select ($FFE0) only; ANY nonzero tier ->
+// slow-motion ($FFE1) AND debug ($FFE2) both; credits
+// flag ($FFE3) is unreachable. (JP sets the single flag
+// $FFE0+tier, tier 3 = credits/sound-test specials; not
+// this port's region.)
+
+/// Overseas (US/EU) NTSC region behaviour for cheat
+/// tiers / sound-test specials (ROM version bit7).
+pub const REGION_OVERSEAS_NTSC: bool = true;
 
 pub struct CodeEntry {
-    pub progress: u8, // 0..4 into UDLR, 4 = awaiting release frame
+    pub progress: u8, // 0..4 into UDLR, 4 = awaiting terminator, 5 = consumed
     pub c_count: u8,
     pub level_select_unlocked: bool,
     pub slowmo_unlocked: bool,
@@ -160,35 +168,55 @@ impl CodeEntry {
     // (completion needs the first no-direction frame).
     // Returns 1 when the code completes (play ring sound).
     pub fn feed(&mut self, pressed: u8) -> u8 {
-        if pressed & BTN_C != 0 {
-            self.c_count = self.c_count.wrapping_add(1);
-        }
         let dir = pressed & 0x0F;
-        if self.progress >= 4 {
+        let mut result = 0;
+        if self.progress >= 5 {
+            // Terminator consumed: stays 5 through
+            // no-press frames; the next direction press
+            // is consumed as reset-to-0, not re-evaluated.
+            if dir != 0 {
+                self.progress = 0;
+            }
+        } else if self.progress == 4 {
             if dir == 0 {
                 let tier = (self.c_count >> 1) & 3;
-                match tier {
-                    0 => self.level_select_unlocked = true,
-                    1 => self.slowmo_unlocked = true,
-                    2 => self.debug_unlocked = true,
-                    _ => self.credits_unlocked = true,
+                if REGION_OVERSEAS_NTSC {
+                    if tier == 0 {
+                        self.level_select_unlocked = true;
+                    } else {
+                        // Any nonzero tier: slow-mo AND
+                        // debug; credits unreachable.
+                        self.slowmo_unlocked = true;
+                        self.debug_unlocked = true;
+                    }
+                } else {
+                    match tier {
+                        0 => self.level_select_unlocked = true,
+                        1 => self.slowmo_unlocked = true,
+                        2 => self.debug_unlocked = true,
+                        _ => self.credits_unlocked = true,
+                    }
                 }
+                self.progress = 5;
+                result = 1;
+            } else {
+                // Direction press instead of the
+                // terminator: reset, not re-evaluated.
                 self.progress = 0;
-                return 1;
             }
-            // Direction press instead of the terminator:
-            // reset, not re-evaluated as a fresh Up.
-            self.progress = 0;
-            return 0;
-        }
-        if dir != 0 {
+        } else if dir != 0 {
             if dir == DIRECTION_CODE[self.progress as usize] {
                 self.progress = self.progress + 1;
             } else {
                 self.progress = 0;
             }
         }
-        0
+        // C counted after the completion check: C on the
+        // terminator frame counts toward the NEXT entry.
+        if pressed & BTN_C != 0 {
+            self.c_count = self.c_count.wrapping_add(1);
+        }
+        result
     }
 }
 
@@ -304,7 +332,12 @@ pub struct Flow {
     pub paused: bool,
     pub code: CodeEntry,
     pub level_select_cursor: u8, // 0..19 levels + sound test
+    /// Sound-test offset 0..=$4F; ROM id = $80 + offset
+    /// (display $80-$CF, wraps, ROM $32B0/$34BC).
     pub sound_test_id: u8,
+    /// Ending Start-skip fade already queued (ending
+    /// object routine advances past the skip check).
+    pub ending_skip_done: bool,
     pub debug_mode: bool,
     /// Next special stage to enter (0..5); advances every
     /// entry regardless of emerald, skipping won stages.
@@ -320,6 +353,8 @@ pub const EVENT_LEVEL_SELECT: u8 = 5;
 pub const EVENT_CONTINUE_USED: u8 = 6;
 pub const EVENT_GAME_OVER_DONE: u8 = 7;
 pub const EVENT_ENDING_DONE: u8 = 8;
+pub const EVENT_SOUND_TEST_PLAY: u8 = 9;
+pub const EVENT_ENDING_SKIP: u8 = 10;
 
 impl Flow {
     pub fn new() -> Flow {
@@ -336,6 +371,7 @@ impl Flow {
             code: CodeEntry::new(),
             level_select_cursor: 0,
             sound_test_id: 0,
+            ending_skip_done: false,
             debug_mode: false,
             ss_next: 0,
         }
@@ -351,6 +387,25 @@ impl Flow {
             i = i + 1;
         }
         n
+    }
+
+    /// ROM sound-test id ($80-$CF).
+    pub fn sound_test_rom_id(&self) -> u8 {
+        0x80 + self.sound_test_id.min(0x4F)
+    }
+
+    /// $94-$9F are refused (silent) unless the credits
+    /// flag is set (JP tier 3; unreachable overseas).
+    pub fn sound_test_refused(&self) -> bool {
+        let id = self.sound_test_rom_id();
+        (0x94..=0x9F).contains(&id) && !self.code.credits_unlocked
+    }
+
+    /// Enter the ending sequence (fresh Start-skip check).
+    pub fn enter_ending(&mut self) {
+        self.mode = MODE_ENDING;
+        self.timer = 0;
+        self.ending_skip_done = false;
     }
 
     /// Stage index for the next giant-ring entry: stages
@@ -466,13 +521,26 @@ impl Flow {
                         (self.level_select_cursor + 1) % 21;
                 }
                 if self.level_select_cursor == 20 {
-                    // Sound test row: left/right choose id,
-                    // A/B/C play (caller reads sound_test_id).
+                    // Sound test row (ROM $32B0): left/right
+                    // choose id offset 0..=$4F wrapping
+                    // ($80-$CF), A/B/C play. Held+11f
+                    // repeat ($3460) not modelled.
                     if pressed & BTN_LEFT != 0 {
-                        self.sound_test_id = self.sound_test_id.wrapping_sub(1);
+                        self.sound_test_id = if self.sound_test_id == 0 {
+                            0x4F
+                        } else {
+                            self.sound_test_id - 1
+                        };
                     }
                     if pressed & BTN_RIGHT != 0 {
-                        self.sound_test_id = self.sound_test_id.wrapping_add(1);
+                        self.sound_test_id = if self.sound_test_id >= 0x4F {
+                            0
+                        } else {
+                            self.sound_test_id + 1
+                        };
+                    }
+                    if pressed & (BTN_A | BTN_B | BTN_C) != 0 {
+                        return EVENT_SOUND_TEST_PLAY;
                     }
                 }
                 if pressed & BTN_START != 0 && self.level_select_cursor < 19 {
@@ -521,7 +589,13 @@ impl Flow {
             MODE_ENDING => {
                 // Ending sequence (Green Hill return, emeralds
                 // shown / Eggman juggling) then credits.
-                // UNVERIFIED duration.
+                // UNVERIFIED duration. Start-skip (ending
+                // object $81 routine $4FE6): fade ending
+                // music ($5018, one of 4 $E0 sites), once.
+                if pressed & BTN_START != 0 && !self.ending_skip_done {
+                    self.ending_skip_done = true;
+                    return EVENT_ENDING_SKIP;
+                }
                 if self.timer >= 60 * 20 {
                     self.mode = MODE_CREDITS;
                     self.timer = 0;
@@ -578,8 +652,7 @@ impl Flow {
                 false
             }
             None => {
-                self.mode = MODE_ENDING;
-                self.timer = 0;
+                self.enter_ending();
                 true
             }
         }
@@ -633,32 +706,93 @@ mod tests {
     }
 
     #[test]
-    fn cheat_tiers_by_c_count_v169() {
-        // Tier 0 (0-1 C): level select only.
+    fn cheat_tiers_us_eu_ntsc_v170() {
+        // Overseas NTSC (v170 lane C): tier 0 level select
+        // only; any nonzero tier slow-mo AND debug both;
+        // credits unreachable.
         let mut code = CodeEntry::new();
         assert_eq!(feed_code(&mut code, 0), 1);
         assert!(code.level_select_unlocked);
         assert!(!code.slowmo_unlocked && !code.debug_unlocked);
-        // Tier 1 (2-3 C): slow-motion.
-        let mut code = CodeEntry::new();
-        assert_eq!(feed_code(&mut code, 3), 1);
-        assert!(code.slowmo_unlocked && !code.level_select_unlocked);
-        // Tier 2 (4-5 C): debug; the documented
-        // U C D C L C R C interleaving also lands here
-        // and does not unlock level select.
+        assert!(!code.credits_unlocked);
+        for c in [2u8, 4, 6, 7] {
+            let mut code = CodeEntry::new();
+            assert_eq!(feed_code(&mut code, c), 1);
+            assert!(code.slowmo_unlocked && code.debug_unlocked, "c={}", c);
+            assert!(!code.level_select_unlocked, "c={}", c);
+            assert!(!code.credits_unlocked, "c={}", c);
+        }
+        // Documented U C D C L C R C: the final C is on
+        // the terminator frame and does NOT count toward
+        // this tier (c_count 3 -> tier 1), but overseas
+        // tier 1 still gives debug (with slow-mo).
         let mut code = CodeEntry::new();
         for b in [BTN_UP, BTN_C, BTN_DOWN, BTN_C, BTN_LEFT, BTN_C, BTN_RIGHT] {
             assert_eq!(code.feed(b), 0);
         }
-        // Final C frame has no direction pressed, so
-        // the terminator matches and it completes there
-        // (and that C counts toward the tier).
         assert_eq!(code.feed(BTN_C), 1);
-        assert!(code.debug_unlocked && !code.level_select_unlocked);
-        // Tier 3 (6-7 C): credits.
+        assert!(code.debug_unlocked && code.slowmo_unlocked);
+        assert!(!code.level_select_unlocked && !code.credits_unlocked);
+        assert_eq!(code.c_count, 4); // terminator C counted after
+    }
+
+    #[test]
+    fn cheat_c_on_terminator_not_counted_progress_stays_5_v170() {
         let mut code = CodeEntry::new();
-        assert_eq!(feed_code(&mut code, 6), 1);
-        assert!(code.credits_unlocked && !code.debug_unlocked);
+        assert_eq!(code.feed(BTN_C), 0); // c_count 1
+        for b in [BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT] {
+            assert_eq!(code.feed(b), 0);
+        }
+        // C on terminator frame: tier from c_count 1 = 0.
+        assert_eq!(code.feed(BTN_C), 1);
+        assert!(code.level_select_unlocked);
+        assert!(!code.slowmo_unlocked && !code.debug_unlocked);
+        assert_eq!(code.c_count, 2);
+        // Progress stays 5 through no-press frames; next
+        // direction is consumed as reset, not re-evaluated
+        // as a fresh Up.
+        assert_eq!(code.progress, 5);
+        assert_eq!(code.feed(0), 0);
+        assert_eq!(code.progress, 5);
+        assert_eq!(code.feed(BTN_UP), 0);
+        assert_eq!(code.progress, 0);
+        // Re-entry now works; c_count 2 -> tier 1.
+        for b in [BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT] {
+            assert_eq!(code.feed(b), 0);
+        }
+        assert_eq!(code.feed(0), 1);
+        assert!(code.slowmo_unlocked && code.debug_unlocked);
+    }
+
+    #[test]
+    fn sound_test_wrap_refusal_and_ending_skip_v170() {
+        let mut flow = Flow::new();
+        flow.mode = MODE_LEVEL_SELECT;
+        flow.level_select_cursor = 20;
+        flow.sound_test_id = 0;
+        assert_eq!(flow.sound_test_rom_id(), 0x80);
+        flow.update(BTN_LEFT, BTN_LEFT);
+        assert_eq!(flow.sound_test_id, 0x4F);
+        assert_eq!(flow.sound_test_rom_id(), 0xCF);
+        flow.update(BTN_RIGHT, BTN_RIGHT);
+        assert_eq!(flow.sound_test_rom_id(), 0x80);
+        // $94-$9F refused overseas (credits unreachable).
+        for id in 0x94u8..=0x9F {
+            flow.sound_test_id = id - 0x80;
+            assert!(flow.sound_test_refused(), "id {:#x}", id);
+        }
+        flow.sound_test_id = 0x93 - 0x80;
+        assert!(!flow.sound_test_refused());
+        flow.sound_test_id = 0xA0 - 0x80;
+        assert!(!flow.sound_test_refused());
+        // A/B/C play event.
+        assert_eq!(flow.update(BTN_A, BTN_A), EVENT_SOUND_TEST_PLAY);
+        assert_eq!(flow.update(BTN_B, BTN_B), EVENT_SOUND_TEST_PLAY);
+        assert_eq!(flow.update(BTN_C, BTN_C), EVENT_SOUND_TEST_PLAY);
+        // Ending Start-skip fires once.
+        flow.enter_ending();
+        assert_eq!(flow.update(BTN_START, BTN_START), EVENT_ENDING_SKIP);
+        assert_eq!(flow.update(BTN_START, BTN_START), EVENT_NONE);
     }
 
     #[test]
@@ -832,6 +966,7 @@ impl Clone for Flow {
             code: self.code.clone(),
             level_select_cursor: self.level_select_cursor.clone(),
             sound_test_id: self.sound_test_id.clone(),
+            ending_skip_done: self.ending_skip_done.clone(),
             debug_mode: self.debug_mode.clone(),
             ss_next: self.ss_next.clone(),
         }
