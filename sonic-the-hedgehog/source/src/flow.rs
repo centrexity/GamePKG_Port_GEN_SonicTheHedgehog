@@ -335,9 +335,6 @@ pub struct Flow {
     /// Sound-test offset 0..=$4F; ROM id = $80 + offset
     /// (display $80-$CF, wraps, ROM $32B0/$34BC).
     pub sound_test_id: u8,
-    /// Ending Start-skip fade already queued (ending
-    /// object routine advances past the skip check).
-    pub ending_skip_done: bool,
     pub debug_mode: bool,
     /// Next special stage to enter (0..5); advances every
     /// entry regardless of emerald, skipping won stages.
@@ -354,7 +351,6 @@ pub const EVENT_CONTINUE_USED: u8 = 6;
 pub const EVENT_GAME_OVER_DONE: u8 = 7;
 pub const EVENT_ENDING_DONE: u8 = 8;
 pub const EVENT_SOUND_TEST_PLAY: u8 = 9;
-pub const EVENT_ENDING_SKIP: u8 = 10;
 
 impl Flow {
     pub fn new() -> Flow {
@@ -371,7 +367,6 @@ impl Flow {
             code: CodeEntry::new(),
             level_select_cursor: 0,
             sound_test_id: 0,
-            ending_skip_done: false,
             debug_mode: false,
             ss_next: 0,
         }
@@ -401,11 +396,11 @@ impl Flow {
         (0x94..=0x9F).contains(&id) && !self.code.credits_unlocked
     }
 
-    /// Enter the ending sequence (fresh Start-skip check).
+    /// Enter the ending sequence (no Start-skip in ROM
+    /// mode $18, v176 lane E capture).
     pub fn enter_ending(&mut self) {
         self.mode = MODE_ENDING;
         self.timer = 0;
-        self.ending_skip_done = false;
     }
 
     /// Stage index for the next giant-ring entry: stages
@@ -587,19 +582,13 @@ impl Flow {
                 }
             }
             MODE_ENDING => {
-                // Ending sequence (Green Hill return, emeralds
-                // shown / Eggman juggling) then credits.
-                // UNVERIFIED duration. Start-skip (ending
-                // object $81 routine $4FE6): fade ending
-                // music ($5018, one of 4 $E0 sites), once.
-                if pressed & BTN_START != 0 && !self.ending_skip_done {
-                    self.ending_skip_done = true;
-                    return EVENT_ENDING_SKIP;
-                }
-                if self.timer >= 60 * 20 {
-                    self.mode = MODE_CREDITS;
-                    self.timer = 0;
-                }
+                // ROM ending mode $18 (v176 lane E): the
+                // scene state machine in sonic.rs drives
+                // the sequence and the credits transition
+                // ($89 timer expiry). No Start-skip in ROM
+                // ending ($81 Start run-off is SS-results
+                // only); pad input is ignored here.
+                let _ = pressed;
             }
             MODE_CREDITS => {
                 if self.timer >= 60 * 30 || pressed & BTN_START != 0 {
@@ -765,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn sound_test_wrap_refusal_and_ending_skip_v170() {
+    fn sound_test_wrap_refusal_and_ending_no_skip_v176() {
         let mut flow = Flow::new();
         flow.mode = MODE_LEVEL_SELECT;
         flow.level_select_cursor = 20;
@@ -789,10 +778,11 @@ mod tests {
         assert_eq!(flow.update(BTN_A, BTN_A), EVENT_SOUND_TEST_PLAY);
         assert_eq!(flow.update(BTN_B, BTN_B), EVENT_SOUND_TEST_PLAY);
         assert_eq!(flow.update(BTN_C, BTN_C), EVENT_SOUND_TEST_PLAY);
-        // Ending Start-skip fires once.
+        // Ending: no Start-skip in ROM mode $18
+        // (v176 lane E capture); scene drives credits.
         flow.enter_ending();
-        assert_eq!(flow.update(BTN_START, BTN_START), EVENT_ENDING_SKIP);
         assert_eq!(flow.update(BTN_START, BTN_START), EVENT_NONE);
+        assert_eq!(flow.mode, MODE_ENDING);
     }
 
     #[test]
@@ -966,7 +956,6 @@ impl Clone for Flow {
             code: self.code.clone(),
             level_select_cursor: self.level_select_cursor.clone(),
             sound_test_id: self.sound_test_id.clone(),
-            ending_skip_done: self.ending_skip_done.clone(),
             debug_mode: self.debug_mode.clone(),
             ss_next: self.ss_next.clone(),
         }

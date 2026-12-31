@@ -363,6 +363,11 @@ pub struct FzState {
     pub piston_active: bool,
     pub machine_sub: u8,
     pub machine_hits: u8,
+    // $82 intro hits $21=16, separate object from
+    // $85 machine hits $21=8 (v176 concurrency:
+    // both live at once; hits_left mirrors intro
+    // until crush sub2 starts, then machine).
+    pub intro_hits: u8,
     pub crush_invuln: i16,
     pub active_orb: i8,
     pub orb_off: [i32; 4],
@@ -384,6 +389,7 @@ impl FzState {
             piston_active: false,
             machine_sub: 0,
             machine_hits: 8,
+            intro_hits: 16,
             crush_invuln: 0,
             active_orb: -1,
             orb_off: [0; 4],
@@ -476,6 +482,10 @@ pub struct Boss {
     pub pending_launch_vy: Option<i32>,
     pub pending_seesaw_target: Option<(usize, i16)>,
     pub pending_sfx: u8,
+    // Second same-frame SFX (v176: $83 piston $CB
+    // and $85 crush/electric $B7/$AC/$B1 can fire
+    // the same frame once concurrent).
+    pub pending_sfx2: u8,
     pub score_pending: bool,
     // Player y fed by the caller (LZ vy scaling, FZ).
     pub player_y_in: i32,
@@ -605,6 +615,7 @@ impl Boss {
             pending_launch_vy: None,
             pending_seesaw_target: None,
             pending_sfx: 0,
+            pending_sfx2: 0,
             score_pending: false,
             player_y_in: 0,
             defeated_flag: false,
@@ -661,9 +672,12 @@ impl Boss {
     }
 
     /// Body React collision exists this frame: FZ
-    /// machine phase has none on the boss body (crush
-    /// is solid-top + curl) until the emerged Eggman
-    /// (machine sub >= 12).
+    /// $85 machine has none on its body (crush is
+    /// solid-top + curl) until the emerged Eggman
+    /// (machine sub >= 12, col $0F $1A1C6); the $82
+    /// intro Eggman (col $0F $1985C) is hazardous
+    /// at boss x/y while phase < 2 and sub < 12
+    /// (v176 concurrency: both objects live).
     pub fn body_hazardous(&self) -> bool {
         !(self.zone == ZONE_FZ
             && self.fz.phase == 2
@@ -675,6 +689,25 @@ impl Boss {
     pub fn hit(&mut self) -> bool {
         if self.state != BOSS_FIGHT || self.invuln_timer > 0 {
             return false;
+        }
+        // FZ $82 intro hit (v176): separate hits
+        // counter; never defeats, never clobbers
+        // machine hits. hits_left mirror follows
+        // crush start (sub >= 2), not piston end.
+        if self.zone == ZONE_FZ
+            && self.fz.phase < 2
+            && self.fz.machine_sub < 12
+        {
+            if self.fz.intro_hits > 0 {
+                self.fz.intro_hits -= 1;
+            }
+            self.hits_left = if self.fz.machine_sub >= 2 {
+                self.fz.machine_hits
+            } else {
+                self.fz.intro_hits
+            };
+            self.invuln_timer = 32;
+            return true;
         }
         if self.hits_left > 0 {
             self.hits_left = self.hits_left - 1;
@@ -703,9 +736,7 @@ impl Boss {
                 // FZ: intro hits never defeat; emerged
                 // Eggman final hit just flees (sub14).
                 ZONE_FZ => {
-                    if self.fz.phase == 2
-                        && self.fz.machine_sub >= 12
-                    {
+                    if self.fz.machine_sub >= 12 {
                         self.fz.machine_sub = 14;
                         self.xvel = 384;
                         self.yvel = -24;
@@ -1818,7 +1849,7 @@ impl Boss {
     }
 
     /// FZ subsystem (ROM $82/$83/$85/$84/$86).
-    fn update_fz(&mut self, player_x: i32) {
+    fn update_fz(&mut self, player_x: i32, cam_x: i32) {
         if self.fz.phase == 0 {
             // $82 intro: wait Sonic within 128px west,
             // 180f, y-=4 for 15f (rise; the report's
@@ -1877,7 +1908,6 @@ impl Boss {
             }
             self.anchor_x = self.x;
             self.anchor_y = self.y;
-            return;
         }
         if self.fz.phase == 1 {
             // $83 piston floor: $1E -= $E/f, borrow
@@ -1894,34 +1924,59 @@ impl Boss {
                     if self.fz.piston_frame >= 8 {
                         self.fz.piston_active = false;
                         self.fz.phase = 2;
-                        self.fz.machine_sub = 0;
-                        self.fz.machine_hits = 8;
-                        self.hits_left = 8;
+                        // v176 full concurrency: $85
+                        // sub/hits have run since spawn
+                        // (camx8960) alongside $82/$83;
+                        // piston end resets nothing.
+                        // hits_left already mirrors
+                        // machine once crush started.
+                        self.hits_left =
+                            self.fz.machine_hits;
                     }
                 }
             }
-            return;
         }
-        // $85 does not exist before camx>=8960
-        // (v174): no orb/electric update. Piston
-        // end may precede spawn; phase 2 waits.
+        // $85 machine (v176): independent object,
+        // executes every frame from spawn
+        // (camx>=8960 latch) regardless of intro/
+        // piston phase: sub0 stir/wait, sub2 crush
+        // orbs+hits, sub4 electric, subs6-14 defeat
+        // can all run before piston end (ROM
+        // $19E6C dispatch, no $82/$83 gate).
+        // Piston SFX $CB this frame moves to the
+        // second slot so a same-frame machine SFX
+        // does not clobber it.
         if !self.machine_active {
             return;
         }
-        // Machine phase $85.
+        if self.fz.phase < 2 && self.pending_sfx != 0 {
+            self.pending_sfx2 = self.pending_sfx;
+            self.pending_sfx = 0;
+        }
         if self.fz.crush_invuln > 0 {
             self.fz.crush_invuln -= 1;
         }
         match self.fz.machine_sub {
             0 => {
-                // ROM $19EA2: addq.l #1,$F636 every
-                // frame in sub0 (seed stir).
+                // ROM $19E90 sub0 (v176: runs here
+                // in every phase from spawn): stir +1
+                // ($19EA2) every sub0 frame
+                // including the transition frame,
+                // then sub2 pair selection runs
+                // next frame ($19EA8). Wait is on
+                // camera $F700 >= $2450=9296
+                // ($19E96), not a player proxy.
+                // ROM also gates the transition on
+                // the PLC queue $F680 being empty
+                // ($19E90); the guest PLC is
+                // instant, so no queue is modelled.
                 self.rng = self.rng.wrapping_add(1);
-                // Wait camera x >= $2450=9296 (player
-                // proxy: camera = player_x - 160).
-                if player_x - 160 * 256 >= 9296 * 256 {
+                if cam_x >= 9296 {
                     self.fz.machine_sub = 2;
                     self.fz.active_orb = -1;
+                    // Crush starts: hits_left mirror
+                    // switches intro -> machine.
+                    self.hits_left = self.fz.machine_hits;
                 }
             }
             2 => {
@@ -2089,10 +2144,18 @@ impl Boss {
                 }
             }
         }
-        self.x = self.fz.main_x;
-        self.y = self.fz.main_y;
-        self.anchor_x = self.x;
-        self.anchor_y = self.y;
+        // Boss x/y is the $82 intro body while
+        // phase < 2 (touch/render), the machine
+        // main once phase 2, and the emerged
+        // Eggman (sub >= 12) even if defeat beat
+        // the piston. Machine geometry always
+        // lives in fz.main_x/main_y.
+        if self.fz.phase == 2 || self.fz.machine_sub >= 12 {
+            self.x = self.fz.main_x;
+            self.y = self.fz.main_y;
+            self.anchor_x = self.x;
+            self.anchor_y = self.y;
+        }
     }
 
     fn update_orbs(&mut self) {
@@ -2209,7 +2272,7 @@ impl Boss {
         curled: bool,
     ) -> Option<i32> {
         if self.zone != ZONE_FZ
-            || self.fz.phase != 2
+            || !self.machine_active
             || self.fz.machine_sub != 2
         {
             return None;
@@ -2280,10 +2343,7 @@ impl Boss {
                 i += 1;
             }
         }
-        if self.zone == ZONE_FZ
-            && self.activated
-            && (self.fz.phase != 2 || self.machine_active)
-        {
+        if self.zone == ZONE_FZ && self.activated {
             if self.fz.phase == 1 && self.fz.piston_active {
                 // Platform x=8448-(8-frame)*16,
                 // d1=11+(8-frame)*16, top 1471.
@@ -2295,7 +2355,12 @@ impl Boss {
                     1504,
                 ));
             }
-            if self.fz.phase == 2 {
+            // $84/$86/crush/tall solids exist from
+            // $85 spawn in every phase (v176): $84
+            // routine2/4 and $86 routine2 solid
+            // always ($1A524/$1A86C), crush top
+            // sub2 only, tall box subs6/8/10 only.
+            if self.machine_active {
                 let mut i = 0;
                 while i < 4 {
                     let (ox, oy) = self.fz.orb_pos(i);
@@ -2393,17 +2458,15 @@ impl Boss {
             }
         }
         // FZ $85 machine spawn latch (camx>=8960).
-        // Residual: ROM $85 sub0 stirs RNG +1/f
-        // from spawn until camx>=9296 ($19EA2),
-        // concurrent with $82/$83, and crush can
-        // start before piston end; guest phases
-        // are sequential, stir starts at phase 2
-        // sub0 (update_fz). Stir-from-spawn was
-        // tried v174: breaks complete-fz record
-        // (deaths 4), needs FZ replan, deferred.
         if self.zone == ZONE_FZ && cam_x >= 8960 {
             self.machine_active = true;
         }
+        // ROM $85 sub0 RNG stir + crush advance
+        // run in update_fz (v176 full concurrency:
+        // machine executes from spawn in every
+        // phase, stir frame = latch frame as the
+        // pre-move cam_x lag matches ROM objects-
+        // before-Deform; see fz-crush-spec.md).
         if self.invuln_timer > 0 {
             self.invuln_timer = self.invuln_timer - 1;
         }
@@ -2438,11 +2501,11 @@ impl Boss {
                 } else {
                     self.state = BOSS_FIGHT;
                     self.timer = 0;
-                    self.update_fight(player_x, floor);
+                    self.update_fight(player_x, cam_x, floor);
                 }
             }
             BOSS_FIGHT => {
-                self.update_fight(player_x, floor);
+                self.update_fight(player_x, cam_x, floor);
             }
             BOSS_DEFEATED => {
                 // Defeat-wait, then explode-fall
@@ -2491,14 +2554,19 @@ impl Boss {
         }
     }
 
-    fn update_fight(&mut self, player_x: i32, floor: &[i32]) {
+    fn update_fight(
+        &mut self,
+        player_x: i32,
+        cam_x: i32,
+        floor: &[i32],
+    ) {
         self.timer = self.timer.wrapping_add(1);
         match self.zone {
             ZONE_GHZ => self.update_ghz(),
             ZONE_SYZ => self.update_syz(player_x),
             ZONE_SLZ => self.update_slz(),
             ZONE_LZ | ZONE_SBZ => self.update_lz(player_x),
-            ZONE_FZ => self.update_fz(player_x),
+            ZONE_FZ => self.update_fz(player_x, cam_x),
             ZONE_MZ => {
                 self.update_flames(floor);
                 self.swing_angle =
@@ -3354,9 +3422,12 @@ mod tests {
         }
         assert!((boss.x >> 8) >= 8497 && (boss.x >> 8) <= 8498);
         assert_eq!(boss.y, 1435 * 256);
-        // Piston platform solid shrinks from west.
+        // Piston platform solid shrinks from west;
+        // v176 machine solids (4 orbs + $86 base +
+        // crush top) already live during piston
+        // (update() camera past 9296).
         let s0 = boss.solids();
-        assert_eq!(s0.len(), 1);
+        assert_eq!(s0.len(), 7);
         assert_eq!(s0[0].1, 1471);
         guard = 0;
         while boss.fz.phase != 2 && guard < 400 {
@@ -3364,12 +3435,18 @@ mod tests {
             guard += 1;
         }
         assert_eq!(boss.hits_left, 8);
-        assert_eq!(boss.fz.machine_sub, 0);
-        // Camera trigger, orb pair select, active orb
-        // moves 2px/f, main follows it.
-        boss.update(9600 * 256);
+        // v176: machine ran concurrently through
+        // intro/piston (crush/electric cycles
+        // already turned); drive to a crush pair.
+        guard = 0;
+        while !(boss.fz.machine_sub == 2
+            && boss.fz.active_orb >= 0)
+            && guard < 900
+        {
+            boss.update(9600 * 256);
+            guard += 1;
+        }
         assert_eq!(boss.fz.machine_sub, 2);
-        boss.update(9600 * 256);
         assert!(boss.fz.active_orb >= 0);
         let act = boss.fz.active_orb as usize;
         let off0 = boss.fz.orb_off[act];
@@ -3537,6 +3614,139 @@ mod tests {
     }
 
     #[test]
+    fn boss_fz_stir_from_spawn_v175() {
+        // ROM $85 sub0 ($19E90): stir +1/f from
+        // spawn (camx8960) through the camx9296
+        // transition frame inclusive, concurrent
+        // with intro/piston; no stir before spawn
+        // or after sub0 ends.
+        let mut boss =
+            Boss::new(ZONE_FZ, 8320, 9312, 1471);
+        boss.update_with_floor(9000 * 256, 8959, 0, &[]);
+        assert_eq!(boss.rng, 0);
+        boss.update_with_floor(9000 * 256, 8960, 0, &[]);
+        assert_eq!(boss.rng, 1);
+        assert_eq!(boss.fz.machine_sub, 0);
+        boss.update_with_floor(9400 * 256, 9295, 0, &[]);
+        assert_eq!(boss.rng, 2);
+        assert_eq!(boss.fz.machine_sub, 0);
+        boss.update_with_floor(9400 * 256, 9296, 0, &[]);
+        assert_eq!(boss.rng, 3);
+        assert_eq!(boss.fz.machine_sub, 2);
+        assert_eq!(boss.fz.active_orb, -1);
+        // v176: crush pair selection runs the
+        // next frame even while intro/piston runs.
+        boss.update_with_floor(9400 * 256, 9400, 0, &[]);
+        assert!(boss.fz.active_orb >= 0);
+        // Piston end resets no machine state.
+        boss.fz.phase = 1;
+        boss.fz.piston_active = true;
+        boss.fz.piston_frame = 7;
+        boss.fz.piston_acc = 0;
+        let act = boss.fz.active_orb;
+        boss.update_with_floor(9400 * 256, 9400, 0, &[]);
+        assert_eq!(boss.fz.phase, 2);
+        assert_eq!(boss.fz.machine_sub, 2);
+        assert_eq!(boss.fz.active_orb, act);
+        // Piston-first path: phase 2 sub0 stirs
+        // and advances on camx, pair next frame.
+        let mut boss2 =
+            Boss::new(ZONE_FZ, 8320, 9312, 1471);
+        boss2.activated = true;
+        boss2.state = BOSS_FIGHT;
+        boss2.fz.phase = 2;
+        boss2.update_with_floor(9000 * 256, 9000, 0, &[]);
+        assert_eq!(boss2.rng, 1);
+        assert_eq!(boss2.fz.machine_sub, 0);
+        boss2.update_with_floor(9400 * 256, 9296, 0, &[]);
+        assert_eq!(boss2.rng, 2);
+        assert_eq!(boss2.fz.machine_sub, 2);
+        assert_eq!(boss2.fz.active_orb, -1);
+        boss2.update_with_floor(9400 * 256, 9296, 0, &[]);
+        assert!(boss2.fz.active_orb >= 0);
+    }
+
+
+    #[test]
+    fn boss_fz_crush_concurrent_v176() {
+        // ROM $85 executes from spawn alongside
+        // $82/$83: crush orbs/solids/hits and
+        // electric run during piston phase 1,
+        // intro/machine hits stay separate, and
+        // defeat subs can precede piston end.
+        let mut boss =
+            Boss::new(ZONE_FZ, 8320, 9312, 1471);
+        boss.activated = true;
+        boss.state = BOSS_FIGHT;
+        boss.fz.phase = 1;
+        boss.fz.piston_active = true;
+        boss.fz.piston_acc = 30000;
+        boss.update_with_floor(9400 * 256, 9296, 0, &[]);
+        assert_eq!(boss.fz.machine_sub, 2);
+        assert_eq!(boss.hits_left, 8);
+        boss.update_with_floor(9400 * 256, 9400, 0, &[]);
+        assert!(boss.fz.active_orb >= 0);
+        assert_eq!(boss.fz.phase, 1);
+        // Solids: piston + 4 orbs + $86 base +
+        // crush top, all during phase 1.
+        assert_eq!(boss.solids().len(), 7);
+        // Crush hit: machine 8->7, intro stays 16.
+        let vx = boss.fz_crush_hit(boss.fz.main_x, true);
+        assert!(vx.is_some());
+        assert_eq!(boss.fz.machine_hits, 7);
+        assert_eq!(boss.fz.intro_hits, 16);
+        assert_eq!(boss.hits_left, 7);
+        // Intro body hit: intro 16->15, machine
+        // and hits_left mirror unchanged.
+        assert!(boss.body_hazardous());
+        assert!(boss.hit());
+        assert_eq!(boss.fz.intro_hits, 15);
+        assert_eq!(boss.fz.machine_hits, 7);
+        assert_eq!(boss.hits_left, 7);
+        // Run through crush cycle into electric
+        // while piston still phase 1.
+        let mut guard = 0;
+        while boss.fz.machine_sub != 4 && guard < 600 {
+            boss.update_with_floor(
+                9400 * 256, 9400, 0, &[]);
+            guard += 1;
+        }
+        assert_eq!(boss.fz.machine_sub, 4);
+        assert_eq!(boss.fz.phase, 1);
+        boss.update_with_floor(9400 * 256, 9400, 0, &[]);
+        assert_eq!(boss.fz.elec.len(), 4);
+        #[cfg(feature = "dev-tools")]
+        {
+            let c = boss.clone();
+            assert_eq!(c.fz.intro_hits, 15);
+            assert_eq!(c.fz.machine_hits, 7);
+        }
+        // Early defeat: last crush hit, cycle
+        // ends into sub6 before piston end.
+        let mut b2 =
+            Boss::new(ZONE_FZ, 8320, 9312, 1471);
+        b2.activated = true;
+        b2.state = BOSS_FIGHT;
+        b2.fz.phase = 1;
+        b2.fz.piston_active = true;
+        b2.fz.piston_acc = 30000;
+        b2.fz.machine_hits = 1;
+        b2.update_with_floor(9400 * 256, 9296, 0, &[]);
+        b2.update_with_floor(9400 * 256, 9400, 0, &[]);
+        assert!(b2.fz_crush_hit(b2.fz.main_x, true)
+            .is_some());
+        assert_eq!(b2.fz.machine_hits, 0);
+        let mut guard = 0;
+        while b2.fz.machine_sub != 6 && guard < 900 {
+            b2.update_with_floor(
+                9400 * 256, 9400, 0, &[]);
+            guard += 1;
+        }
+        assert_eq!(b2.fz.machine_sub, 6);
+        assert_eq!(b2.fz.phase, 1);
+    }
+
+    #[test]
     fn boss_mz_flame_expire_seven_frames_v170() {
         // ROM $74 expire anim: 7f display incl. $FC
         // frame (v170 lane B s6).
@@ -3645,6 +3855,7 @@ impl Clone for Boss {
             pending_launch_vy: self.pending_launch_vy,
             pending_seesaw_target: self.pending_seesaw_target,
             pending_sfx: self.pending_sfx,
+            pending_sfx2: self.pending_sfx2,
             score_pending: self.score_pending,
             player_y_in: self.player_y_in,
             defeated_flag: self.defeated_flag,
@@ -3658,6 +3869,7 @@ impl Clone for Boss {
                 piston_active: self.fz.piston_active,
                 machine_sub: self.fz.machine_sub,
                 machine_hits: self.fz.machine_hits,
+            intro_hits: self.fz.intro_hits,
                 crush_invuln: self.fz.crush_invuln,
                 active_orb: self.fz.active_orb,
                 orb_off: self.fz.orb_off,

@@ -96,9 +96,12 @@ pub const MUSIC_FINAL_ZONE: u8 = 0x8D;
 pub const MUSIC_ACT_CLEAR: u8 = 0x8E;
 pub const MUSIC_GAME_OVER: u8 = 0x8F;
 pub const MUSIC_CONTINUE: u8 = 0x90;
-pub const MUSIC_DROWNING: u8 = 0x91;
-pub const MUSIC_EMERALD: u8 = 0x92;
-pub const MUSIC_CREDITS: u8 = 0x93;
+// v176 audit: ROM queues $91 at ending exit / credits
+// gate (ending-init $52CA move.b #$91) and special stage
+// queues $93 emerald jingle, so $92 is drowning.
+pub const MUSIC_CREDITS: u8 = 0x91;
+pub const MUSIC_DROWNING: u8 = 0x92;
+pub const MUSIC_EMERALD: u8 = 0x93;
 
 // SFX ids. Evidence: immediate loads before QueueSound calls
 // (routines at $1396/$139C) mapped to the calling object code,
@@ -307,6 +310,13 @@ fn load_layout_grid(rom: &[u8], off: usize) -> Option<(usize, usize, Vec<u8>)> {
 /// the caller can fall back to the synthetic level.
 pub fn load_level(rom: &[u8], play_zone: u8, play_act: u8) -> Option<LoadedLevel> {
     let (rom_zone, rom_act) = play_to_rom(play_zone, play_act);
+    load_level_rom(rom, rom_zone, rom_act)
+}
+
+/// Load by ROM internal (zone, act). Ending is zone 6:
+/// act 0 = slot 24 (all emeralds), act 1 = slot 25
+/// (v176 lane E capture: $FE10=$600/$601).
+pub fn load_level_rom(rom: &[u8], rom_zone: u8, rom_act: u8) -> Option<LoadedLevel> {
     let slot = rom_zone as usize * 4 + rom_act as usize;
     // SBZ3 loads LZ art/blocks/chunks (header of ROM zone LZ);
     // palette/music are overridden by the caller.
@@ -468,6 +478,42 @@ pub fn apply_palette(vdp: &mut Vdp, rom: &[u8], palette_id: u8) -> bool {
             }
             j += 1;
         }
+    }
+    true
+}
+
+/// ROM palette load $20FC semantics mapped to CRAM:
+/// the PalPointers count field is (longs - 1), so the
+/// color count is (field + 1) * 2, starting at
+/// (ram_addr - $FB00) / 2. Palette 3 = 16 colors
+/// (Sonic line), palette 19 = 64 colors (full GHZ,
+/// ending header palette). apply_palette above keeps
+/// its capture-verified zone-palette behaviour; this
+/// is for the ending loads (v176 lane E).
+pub fn apply_palette_full(vdp: &mut Vdp, rom: &[u8], palette_id: u8) -> bool {
+    let base = OFF_PAL_POINTERS + (palette_id as usize % 20) * 8;
+    let addr = match u32be(rom, base) {
+        Some(v) => v as usize,
+        None => return false,
+    };
+    let ram_addr = match u16be(rom, base + 4) {
+        Some(v) => v as usize,
+        None => return false,
+    };
+    let count = match u16be(rom, base + 6) {
+        Some(v) => (v as usize + 1) * 2,
+        None => return false,
+    };
+    if ram_addr < 0xFB00 {
+        return false;
+    }
+    let cram_start = (ram_addr - 0xFB00) / 2;
+    let mut i = 0;
+    while i < count && cram_start + i < 64 {
+        if let Some(color) = u16be(rom, addr + i * 2) {
+            vdp.cram[cram_start + i] = color & 0x0EEE;
+        }
+        i += 1;
     }
     true
 }
@@ -1698,7 +1744,7 @@ pub const OBJECT_ATTRIBUTION: &[(u8, usize, u16, usize)] = &[
     (0x85, 0x17d0c, 0x0400, 0x19a02), // code600 frames=13 anims=lea -> AnimateSprite (closeout s.6)
     (0x86, 0x1aa56, 0x0300, 0x1aa40), // code200 frames=4 anims=lea -> AnimateSprite (closeout s.6)
     (0x87, 0x05680, 0x03e1, 0x05516), // code200 frames=8 anims=3
-    (0x88, 0x057b2, 0x05c5, 0x00000), // code200 frames=1 anims=None
+    (0x88, 0x0577a, 0x03c5, 0x00000), // code200 frames=1 anims=None
     (0x89, 0x057b2, 0x05c5, 0x00000), // code200 frames=1 anims=None
     (0x8a, 0x172e2, 0x00a6, 0x00000), // code200 RAMDIFF scan=(0x172e2,0x5a0) ram frames=11 anims=None
     (0x8b, 0x05bbc, 0x03e1, 0x05aa2), // code200 frames=8 anims=3

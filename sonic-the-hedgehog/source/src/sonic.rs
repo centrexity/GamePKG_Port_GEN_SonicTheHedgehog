@@ -156,6 +156,92 @@ pub struct Placement {
     pub suppress: bool,
 }
 
+/// Ending scene state (ROM mode $18, v176 lane E
+/// capture-pinned): script stage $F7D7, $87 controller
+/// sub $25 / timer $30 / anim fields $1A-$1E, $88
+/// emerald orbit children, $89 text slide, palette
+/// fade-to-white phase ($FE02) and redraw stall.
+pub struct EndingState {
+    pub stage: u8,
+    pub sub: u8,
+    pub timer: i32,
+    pub frame: u8,
+    pub anim: u8,
+    pub anim_prev: u8,
+    pub anim_idx: u8,
+    pub anim_timer: i8,
+    pub emeralds: bool,
+    pub pose: bool,
+    // $88 children: angle word $26, radius word $3C,
+    // step word $3E, centre $38/$3A, pos $8/$C.
+    pub orbit: [(i32, i32, i32, i32, i32, i32, i32); 6],
+    pub orbit_active: bool,
+    pub orbit_spawned: bool,
+    // $89 text slide.
+    pub text_active: bool,
+    pub text_x: i32,
+    pub text_sub: u8,
+    pub text_timer: i32,
+    // 0 = none, 1 = fade to white, 2 = redraw stall.
+    pub fade_phase: u8,
+    pub fade_counter: i32,
+    pub stall: i32,
+}
+
+impl Clone for EndingState {
+    fn clone(&self) -> EndingState {
+        EndingState {
+            stage: self.stage,
+            sub: self.sub,
+            timer: self.timer,
+            frame: self.frame,
+            anim: self.anim,
+            anim_prev: self.anim_prev,
+            anim_idx: self.anim_idx,
+            anim_timer: self.anim_timer,
+            emeralds: self.emeralds,
+            pose: self.pose,
+            orbit: self.orbit,
+            orbit_active: self.orbit_active,
+            orbit_spawned: self.orbit_spawned,
+            text_active: self.text_active,
+            text_x: self.text_x,
+            text_sub: self.text_sub,
+            text_timer: self.text_timer,
+            fade_phase: self.fade_phase,
+            fade_counter: self.fade_counter,
+            stall: self.stall,
+        }
+    }
+}
+
+impl EndingState {
+    fn new(emeralds: bool) -> EndingState {
+        EndingState {
+            stage: 0,
+            sub: 0,
+            timer: 0,
+            frame: 3,
+            anim: 5,
+            anim_prev: 5,
+            anim_idx: 0,
+            anim_timer: 0,
+            emeralds: emeralds,
+            pose: false,
+            orbit: [(0, 0, 0, 0, 0, 0, 0); 6],
+            orbit_active: false,
+            orbit_spawned: false,
+            text_active: false,
+            text_x: -32,
+            text_sub: 0,
+            text_timer: 0,
+            fade_phase: 0,
+            fade_counter: 0,
+            stall: 0,
+        }
+    }
+}
+
 pub struct Sonic {
     pub rom: Vec<u8>,
     pub header: RomHeader,
@@ -327,6 +413,7 @@ pub struct Sonic {
     /// level fields per search node). Default false; the
     /// guest never sets it.
     pub dev_strip_level: bool,
+    pub ending: Option<EndingState>,
 }
 
 const MUSIC_NONE: u8 = 0;
@@ -793,6 +880,7 @@ impl Sonic {
             fz_ram_art: Vec::new(),
             dev_fast: false,
             dev_strip_level: false,
+            ending: None,
         };
         // DAC drum samples: with a ROM, decode the real
         // $81/$82/$83 DPCM samples from the Z80 driver
@@ -1764,13 +1852,510 @@ impl Sonic {
     }
 
     /// Ending init (ROM $50E6): stop-all $E4 first, then
-    /// ending music queued by the ending sequence.
-    fn enter_ending(&mut self) {
+    /// ending music $8B, level slot (6,0)/(6,1) by
+    /// emerald count, PLC $1C, palette 19 (header) +
+    /// palette 3 line 0, Sonic auto-run script $5370.
+    /// Capture-pinned v176 lane E (both branches).
+    pub fn enter_ending(&mut self) {
         self.flow.enter_ending();
         self.smps.stop_all();
         self.music_mode = MUSIC_NONE;
         self.current_music_id = 0;
         self.play_music_mode(MUSIC_ENDING);
+        self.ending = None;
+        if self.rom.is_empty() {
+            return;
+        }
+        let emeralds = self.flow.emerald_count() >= 6;
+        let rom_act = if emeralds { 0 } else { 1 };
+        let loaded = romdata::load_level_rom(&self.rom, 6, rom_act);
+        let loaded = match loaded {
+            Some(v) => v,
+            None => return,
+        };
+        // GHZ presentation systems (palette cycle, BG
+        // deformation, animated art) key off play zone.
+        self.flow.zone = zones::ZONE_GHZ;
+        self.flow.act = 0;
+        self.real_level = true;
+        self.boss = None;
+        self.tally = None;
+        self.exit_pending = -1;
+        self.title_card_timer = 400;
+        self.animal_art_loaded = true;
+        self.act_frames = 0;
+        self.death_timer = 0;
+        self.debug_placement = false;
+        self.objects.clear();
+        self.placements.clear();
+        self.respawn.clear();
+        self.level_events.clear();
+        self.dyn_event_stage = 0;
+        let (bl, br, bt, bb) = (
+            loaded.level.boundary_left,
+            loaded.level.boundary_right,
+            loaded.level.boundary_top,
+            loaded.level.boundary_bottom,
+        );
+        self.level = Some(loaded.level);
+        let mut i = 0;
+        while i < loaded.placements.len() {
+            let pl = &loaded.placements[i];
+            self.placements.push(Placement {
+                id: pl.id,
+                x: pl.x as i32,
+                y: pl.y as i32,
+                subtype: pl.subtype,
+                remember: pl.remember,
+                flip_x: pl.flip_x,
+                flip_y: pl.flip_y,
+                slot: -1,
+                done: false,
+                suppress: false,
+            });
+            i += 1;
+        }
+        gfx::setup_vdp(&mut self.vdp);
+        gfx::clear_plane(&mut self.vdp, gfx::PLANE_A_BASE);
+        gfx::clear_plane(&mut self.vdp, gfx::PLANE_B_BASE);
+        gfx::clear_plane(&mut self.vdp, gfx::WINDOW_BASE);
+        gfx::clear_sprites(&mut self.vdp);
+        let rom = std::mem::take(&mut self.rom);
+        // PLC 0-3 replicate the HUD/animal/signpost art
+        // residual the ROM carries from Final Zone;
+        // PLC $1C is the ending list proper.
+        romdata::execute_plc(&mut self.vdp, &rom, 0);
+        romdata::execute_plc(&mut self.vdp, &rom, 1);
+        romdata::execute_plc(&mut self.vdp, &rom, 2);
+        romdata::execute_plc(&mut self.vdp, &rom, 3);
+        romdata::execute_plc(&mut self.vdp, &rom, 0x1C);
+        romdata::apply_palette_full(&mut self.vdp, &rom, 19);
+        romdata::apply_palette_full(&mut self.vdp, &rom, 3);
+        self.rom = rom;
+        self.vdp.cram_under = self.vdp.cram;
+        self.vdp.write_register(7, 0x20);
+        self.vdp.write_register(18, 0);
+        self.sonic_dplc_frame = -1;
+        self.init_animated_art(zones::ZONE_GHZ);
+        let rings = self.player.rings;
+        let lives = self.flow.lives;
+        self.player = Player::new(loaded.start_x, loaded.start_y);
+        self.player.rings = rings;
+        self.player.lives = lives;
+        self.player.facing_left = true;
+        self.camera = Camera::new(
+            (loaded.start_x - 160).clamp(0, br.max(0)),
+            (loaded.start_y - 96).clamp(0, bb.max(0)),
+        );
+        self.boundary_targets = [bl, br, bt, bb];
+        let bg_style =
+            zones::zone_info(zones::ZONE_GHZ).deformation_style;
+        self.bg_scroll.seed(bg_style, self.camera.x, self.camera.y);
+        self.stream_objects();
+        self.tilemap_cam_cell = (i32::MIN, i32::MIN);
+        self.hud_cache = (u32::MAX, u64::MAX, u16::MAX, i16::MIN, false);
+        self.ending = Some(EndingState::new(emeralds));
+    }
+
+    /// AnimateSprite $A718 for the $87 anim scripts at
+    /// $5516, read from ROM. Period = speed + 1; $FA
+    /// advances sub $25, $FE n jumps back n entries.
+    fn ending_animate(&mut self) {
+        let (anim, prev) = match self.ending.as_ref() {
+            Some(e) => (e.anim, e.anim_prev),
+            None => return,
+        };
+        if anim != prev {
+            if let Some(e) = self.ending.as_mut() {
+                e.anim_prev = anim;
+                e.anim_idx = 0;
+                e.anim_timer = 0;
+            }
+        }
+        if let Some(e) = self.ending.as_mut() {
+            e.anim_timer -= 1;
+            if e.anim_timer >= 0 {
+                return;
+            }
+        }
+        let off = self.rom_word(0x5516 + anim as usize * 2) as usize;
+        let script = 0x5516 + off;
+        let speed = self.rom.get(script).copied().unwrap_or(0);
+        let idx = match self.ending.as_ref() {
+            Some(e) => e.anim_idx as usize,
+            None => return,
+        };
+        let byte = self.rom.get(script + 1 + idx).copied().unwrap_or(0xFF);
+        if let Some(e) = self.ending.as_mut() {
+            e.anim_timer = speed as i8;
+            if byte < 0xF0 {
+                e.frame = byte & 0x1F;
+                e.anim_idx += 1;
+            } else if byte == 0xFF {
+                e.anim_idx = 0;
+                e.frame = self.rom.get(script + 1).copied().unwrap_or(0) & 0x1F;
+                e.anim_idx = 1;
+            } else if byte == 0xFE {
+                let n = self.rom.get(script + 2 + idx).copied().unwrap_or(0);
+                e.anim_idx = e.anim_idx.wrapping_sub(n);
+                let back = e.anim_idx as usize;
+                e.frame =
+                    self.rom.get(script + 1 + back).copied().unwrap_or(0) & 0x1F;
+                e.anim_idx += 1;
+            } else if byte == 0xFD {
+                e.anim = self.rom.get(script + 2 + idx).copied().unwrap_or(0);
+            } else if byte == 0xFB {
+                e.anim_idx = 0;
+                e.sub = 0;
+            } else if byte == 0xFA {
+                e.sub += 2;
+            }
+        }
+    }
+
+    fn ending_spawn_text(&mut self) {
+        if let Some(e) = self.ending.as_mut() {
+            e.text_active = true;
+            e.text_x = -32;
+            e.text_sub = 2;
+            e.text_timer = 0;
+        }
+    }
+
+    /// Ending scene tick (ROM main loop $5284): script
+    /// $5370, $87/$88/$89 objects, then the level
+    /// machinery (camera, player physics, animals,
+    /// scroll, HUD, render) with forced pad.
+    fn tick_ending(&mut self) {
+        if self.ending.is_none() {
+            // Synthetic fallback (no ROM): ROM durations
+            // from $87 init, emerald 731f / other 350f
+            // offsets capture-pinned v176 lane E.
+            let frames = if self.flow.emerald_count() >= 6 {
+                731
+            } else {
+                350
+            };
+            if self.flow.timer >= frames {
+                self.flow.mode = flow::MODE_CREDITS;
+                self.flow.timer = 0;
+                self.play_music_id(romdata::MUSIC_CREDITS);
+            }
+            self.render_screen();
+            return;
+        }
+        // Redraw stall after the fade (capture: 24f
+        // between $87 sub8 clear and anim1 first frame).
+        let stall = self.ending.as_ref().map(|e| e.stall).unwrap_or(0);
+        if stall > 0 {
+            if let Some(e) = self.ending.as_mut() {
+                e.stall -= 1;
+            }
+            self.render_level();
+            return;
+        }
+        // Script $5370.
+        let stage = self.ending.as_ref().map(|e| e.stage).unwrap_or(0);
+        if stage == 0 && self.player.x_px() < 144 {
+            if let Some(e) = self.ending.as_mut() {
+                e.stage = 2;
+            }
+        } else if stage == 2 && self.player.x_px() >= 160 {
+            if let Some(e) = self.ending.as_mut() {
+                e.stage = 4;
+                e.frame = 3;
+            }
+            self.player.gsp = 0;
+            self.player.xvel = 0;
+            self.player.yvel = 0;
+        } else if stage == 4 {
+            if let Some(e) = self.ending.as_mut() {
+                e.stage = 6;
+                e.sub = 0;
+            }
+            self.player.x = 160 << 8;
+            self.player.gsp = 0;
+            self.player.xvel = 0;
+        }
+        // $87 controller $53E2 (subs are ROM $25 values).
+        let stage = self.ending.as_ref().map(|e| e.stage).unwrap_or(0);
+        if stage == 6 {
+            let sub = self.ending.as_ref().map(|e| e.sub).unwrap_or(0);
+            match sub {
+                0 => {
+                    let emeralds =
+                        self.ending.as_ref().map(|e| e.emeralds).unwrap_or(false);
+                    if emeralds {
+                        if let Some(e) = self.ending.as_mut() {
+                            e.sub = 2;
+                            e.pose = true;
+                            e.frame = 0;
+                            e.timer = 80;
+                        }
+                        self.ending_sub2();
+                    } else if let Some(e) = self.ending.as_mut() {
+                        e.sub = 16;
+                        e.timer = 216;
+                        e.frame = 3;
+                    }
+                }
+                2 => self.ending_sub2(),
+                4 | 10 | 14 | 18 => self.ending_animate(),
+                6 => {
+                    let radius = self
+                        .ending
+                        .as_ref()
+                        .map(|e| e.orbit[0].1)
+                        .unwrap_or(0);
+                    if radius >= 0x2000 {
+                        if let Some(e) = self.ending.as_mut() {
+                            e.fade_phase = 1;
+                            e.fade_counter = 0;
+                            e.timer = 90;
+                            e.sub = 8;
+                        }
+                    }
+                }
+                8 => {
+                    let done = match self.ending.as_mut() {
+                        Some(e) => {
+                            e.timer -= 1;
+                            e.timer == 0
+                        }
+                        None => false,
+                    };
+                    if done {
+                        if let Some(e) = self.ending.as_mut() {
+                            e.orbit_active = false;
+                            e.orbit_spawned = false;
+                            e.fade_phase = 2;
+                            e.stall = 24;
+                            e.sub = 10;
+                            e.anim = 1;
+                            e.timer = 60;
+                        }
+                        let rom = std::mem::take(&mut self.rom);
+                        romdata::apply_palette_full(&mut self.vdp, &rom, 19);
+                        self.rom = rom;
+                    }
+                }
+                12 => {
+                    let done = match self.ending.as_mut() {
+                        Some(e) => {
+                            e.timer -= 1;
+                            e.timer == 0
+                        }
+                        None => false,
+                    };
+                    if done {
+                        if let Some(e) = self.ending.as_mut() {
+                            e.sub = 14;
+                            e.timer = 180;
+                            e.anim = 2;
+                        }
+                        self.ending_spawn_text();
+                    }
+                }
+                16 => {
+                    let done = match self.ending.as_mut() {
+                        Some(e) => {
+                            e.timer -= 1;
+                            e.timer == 0
+                        }
+                        None => false,
+                    };
+                    if done {
+                        if let Some(e) = self.ending.as_mut() {
+                            e.sub = 18;
+                            e.pose = true;
+                            e.frame = 5;
+                            e.anim = 2;
+                        }
+                        self.ending_spawn_text();
+                        self.ending_animate();
+                    }
+                }
+                _ => {}
+            }
+            self.ending_orbit_update();
+            if self.ending_text_update() {
+                return;
+            }
+        }
+        // Palette fade to white ($1F9C every 3f).
+        let fade = self.ending.as_ref().map(|e| e.fade_phase).unwrap_or(0);
+        if fade == 1 {
+            let step = match self.ending.as_mut() {
+                Some(e) => {
+                    e.fade_counter += 1;
+                    e.fade_counter % 3 == 0
+                }
+                None => false,
+            };
+            if step {
+                let mut i = 0;
+                while i < 64 {
+                    let c = self.vdp.cram[i];
+                    self.vdp.cram[i] = if c & 0x00E != 0x00E {
+                        c + 0x002
+                    } else if c & 0x0E0 != 0x0E0 {
+                        c + 0x020
+                    } else if c & 0xE00 != 0xE00 {
+                        c + 0x200
+                    } else {
+                        c
+                    };
+                    i += 1;
+                }
+            }
+        }
+        // Forced pad: stage0 run left (speed $400),
+        // stage2 turn and run right (speed $800),
+        // then stand. Pad input is ignored (ROM has
+        // no pad read in ending mode).
+        let stage = self.ending.as_ref().map(|e| e.stage).unwrap_or(0);
+        let saved = crate::input::PadState {
+            up: self.pad.up,
+            down: self.pad.down,
+            left: self.pad.left,
+            right: self.pad.right,
+            a: self.pad.a,
+            b: self.pad.b,
+            c: self.pad.c,
+            start: self.pad.start,
+        };
+        self.pad.up = false;
+        self.pad.down = false;
+        self.pad.left = stage == 0;
+        self.pad.right = stage == 2;
+        self.pad.a = false;
+        self.pad.b = false;
+        self.pad.c = false;
+        self.pad.start = false;
+        self.tick_level(0, 0);
+        self.pad = saved;
+    }
+
+    fn ending_sub2(&mut self) {
+        let done = match self.ending.as_mut() {
+            Some(e) => {
+                e.timer -= 1;
+                e.timer == 0
+            }
+            None => false,
+        };
+        if done {
+            if let Some(e) = self.ending.as_mut() {
+                e.sub = 4;
+                e.anim = 0;
+                e.anim_prev = 1;
+                e.orbit_spawned = true;
+                e.orbit_active = false;
+            }
+        }
+    }
+
+    /// $88 emerald orbit $553C: spawn when $87 frame
+    /// reaches 2, then orbit-move $55BC per child.
+    fn ending_orbit_update(&mut self) {
+        let (spawned, active, frame) = match self.ending.as_ref() {
+            Some(e) => (e.orbit_spawned, e.orbit_active, e.frame),
+            None => return,
+        };
+        if !spawned {
+            return;
+        }
+        if !active {
+            if frame != 2 {
+                return;
+            }
+            let cx = self.player.x_px();
+            let cy = self.player.y_px();
+            if let Some(e) = self.ending.as_mut() {
+                let mut i = 0;
+                while i < 6 {
+                    e.orbit[i] = (i as i32 * 0x2A00, 0, 0, cx, cy, cx, cy);
+                    i += 1;
+                }
+                e.orbit_active = true;
+            }
+        }
+        let mut i = 0;
+        while i < 6 {
+            let (angle, radius, step, cx, cy) = match self.ending.as_ref() {
+                Some(e) => {
+                    let o = e.orbit[i];
+                    (o.0, o.1, o.2, o.3, o.4)
+                }
+                None => return,
+            };
+            let angle = angle + step;
+            let a = ((angle >> 8) & 0xFF) as usize;
+            let sin = self.rom_word(0x29F2 + a * 2) as i16 as i32;
+            let cos =
+                self.rom_word(0x29F2 + ((a + 64) & 0xFF) * 2) as i16 as i32;
+            let r = radius >> 8;
+            let x = cx + ((cos * r) >> 8);
+            let y = cy + ((sin * r) >> 8);
+            let radius = if radius == 0x2000 {
+                radius
+            } else {
+                radius + 0x20
+            };
+            let step = if step == 0x2000 { step } else { step + 0x20 };
+            let cy = if cy == 320 { cy } else { cy - 1 };
+            if let Some(e) = self.ending.as_mut() {
+                e.orbit[i] = (angle, radius, step, cx, cy, x, y);
+            }
+            i += 1;
+        }
+    }
+
+    /// $89 text slide $5616. Returns true on the
+    /// credits transition (mode $1C, music $91).
+    fn ending_text_update(&mut self) -> bool {
+        let (active, sub, x) = match self.ending.as_ref() {
+            Some(e) => (e.text_active, e.text_sub, e.text_x),
+            None => return false,
+        };
+        if !active {
+            return false;
+        }
+        if sub == 2 {
+            if x == 192 {
+                if let Some(e) = self.ending.as_mut() {
+                    e.text_sub = 4;
+                    e.text_timer = 120;
+                }
+                return self.ending_text_timer();
+            }
+            if let Some(e) = self.ending.as_mut() {
+                e.text_x += 16;
+            }
+            return false;
+        }
+        self.ending_text_timer()
+    }
+
+    fn ending_text_timer(&mut self) -> bool {
+        let done = match self.ending.as_mut() {
+            Some(e) => {
+                e.text_timer -= 1;
+                e.text_timer < 0
+            }
+            None => false,
+        };
+        if done {
+            self.ending = None;
+            self.flow.mode = flow::MODE_CREDITS;
+            self.flow.timer = 0;
+            self.music_mode = MUSIC_NONE;
+            self.current_music_id = 0;
+            self.play_music_id(romdata::MUSIC_CREDITS);
+            self.render_screen();
+            return true;
+        }
+        false
     }
 
     /// Sound-test play (ROM $32B0, v170 lane C): $94-$9F
@@ -1799,7 +2384,7 @@ impl Sonic {
                 let _ = self.smps.play_music_with_id(&song, 0x91);
                 self.current_music_id = 0x91;
             } else {
-                self.play_music_id(0x91);
+                self.play_music_id(romdata::MUSIC_CREDITS);
             }
             return;
         }
@@ -1922,6 +2507,7 @@ impl Sonic {
             flow::MODE_SPECIAL => self.tick_special(bits, pressed),
             flow::MODE_ACT_CLEAR => self.tick_act_clear(bits),
             flow::MODE_DEMO => self.tick_demo(pressed),
+            flow::MODE_ENDING => self.tick_ending(),
             _ => {
                 let event = self.flow.update(bits, pressed);
                 if self.flow.mode == flow::MODE_SEGA && self.flow.timer == 74 {
@@ -2131,10 +2717,6 @@ impl Sonic {
             }
             flow::EVENT_SOUND_TEST_PLAY => {
                 self.play_sound_test();
-            }
-            flow::EVENT_ENDING_SKIP => {
-                // Ending Start-skip fade (ROM $5018).
-                self.smps.fade_out_music();
             }
             flow::EVENT_CONTINUE_USED => {
                 self.checkpoint = None;
@@ -3314,6 +3896,18 @@ impl Sonic {
                         .play_sfx_with_id(&data, 0x70, id);
                 }
             }
+            if boss.pending_sfx2 != 0 {
+                let id = boss.pending_sfx2;
+                boss.pending_sfx2 = 0;
+                if let Some(data) =
+                    romdata::sfx_data(&self.rom, id)
+                {
+                    let data = data.to_vec();
+                    let _ = self
+                        .smps
+                        .play_sfx_with_id(&data, 0x70, id);
+                }
+            }
             if let Some(vy) = boss.pending_launch_vy.take() {
                 self.player.yvel = vy;
                 self.player.airborne = true;
@@ -3352,8 +3946,9 @@ impl Sonic {
                 self.add_score(1000);
             }
             if boss.zone == zones::ZONE_FZ
-                && boss.fz.phase == 2
                 && boss.machine_active
+                && (boss.fz.phase == 2
+                    || boss.fz.machine_sub >= 6)
             {
                 // $85 sub8 dynamic right boundary $2700.
                 self.boundary_targets[1] = 9984;
@@ -3556,7 +4151,7 @@ impl Sonic {
                     {
                         let is_crush = boss.zone
                             == zones::ZONE_FZ
-                            && boss.fz.phase == 2
+                            && boss.machine_active
                             && boss.fz.machine_sub == 2
                             && sx == (boss.fz.main_x >> 8)
                             && top
@@ -5474,6 +6069,13 @@ impl Sonic {
     /// scripts' frame lists where loaded (walk 0, run 1,
     /// roll 2, idle 5, look-up 6, duck 7).
     fn sonic_anim_frame(&self) -> usize {
+        // Ending script stage4 / $87 non-emerald wait:
+        // Sonic mappings frame 3 (capture v176 lane E).
+        if let Some(e) = self.ending.as_ref() {
+            if e.stage == 4 || (e.stage == 6 && e.sub == 16) {
+                return 3;
+            }
+        }
         let script_frames = |script: usize, fallback: &[u8]| -> usize {
             match self.sonic_anim.as_ref() {
                 Some(scripts) if script < scripts.len() => {
@@ -5609,6 +6211,29 @@ impl Sonic {
                 let by = (boss.y >> 8) - cam_y - 24;
                 let word = gfx::tile_word(0x2C0, 2, true, false, false);
                 gfx::write_sprite(&mut self.vdp, count, bx, by, 4, 4, word, 0);
+                // v176: $85 machine parts render from
+                // spawn, concurrent with $82 intro
+                // sprite (placeholder at main_x/y).
+                if boss.zone == zones::ZONE_FZ
+                    && boss.machine_active
+                    && boss.fz.phase < 2
+                    && count + 1 < 80
+                {
+                    let mx = (boss.fz.main_x >> 8) - cam_x - 24;
+                    let my = (boss.fz.main_y >> 8) - cam_y - 24;
+                    gfx::write_sprite(
+                        &mut self.vdp, count + 1, mx, my, 4, 4,
+                        word, 0,
+                    );
+                    let base = gfx::SPRITE_BASE + count * 8;
+                    let size = self.vdp.vram[base + 2];
+                    gfx::write_vram_word(
+                        &mut self.vdp,
+                        base + 2,
+                        ((size as u16) << 8)
+                            | ((count + 1) as u16),
+                    );
+                }
                 if count > 0 {
                     let base = gfx::SPRITE_BASE + (count - 1) * 8;
                     let size = self.vdp.vram[base + 2];
@@ -5626,8 +6251,15 @@ impl Sonic {
         let mut count: usize = 0;
         // HUD first, as in the original sprite buffer.
         count = self.render_hud_sprites(count);
-        // Player via DPLC + mappings.
-        let blink = self.player.hurt_timer > 0 && (self.frame / 4) % 2 == 0;
+        // Player via DPLC + mappings. Ending $87 pose
+        // replaces the player sprite (mappings $5680).
+        let ending_pose = self
+            .ending
+            .as_ref()
+            .map(|e| e.pose)
+            .unwrap_or(false);
+        let blink = ending_pose
+            || (self.player.hurt_timer > 0 && (self.frame / 4) % 2 == 0);
         if !blink {
             let frame = self.sonic_anim_frame();
             if self.sonic_dplc_frame != frame as i32 {
@@ -5795,6 +6427,91 @@ impl Sonic {
             }
             idx += 1;
         }
+        // Ending sprites (v176 lane E): $87 pose
+        // (map $5680 art $3E1), $88 emeralds (map
+        // $577A art $3C5), $89 text (map $57B2 art
+        // $5C5, screen origin x-128/y-128).
+        if self.ending.is_some() {
+            let (pose, frame, orbit_active, orbit, text_active, text_x) =
+                match self.ending.as_ref() {
+                    Some(e) => (
+                        e.pose,
+                        e.frame as usize,
+                        e.orbit_active,
+                        e.orbit,
+                        e.text_active,
+                        e.text_x,
+                    ),
+                    None => (false, 0, false, [(0, 0, 0, 0, 0, 0, 0); 6], false, 0),
+                };
+            if pose {
+                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x87) {
+                    if self.obj_mappings[0x87].is_none() {
+                        self.obj_mappings[0x87] =
+                            romdata::mappings_at(&self.rom, map_off);
+                    }
+                    if let Some(frames) = self.obj_mappings[0x87].take() {
+                        count = self.write_pieces(
+                            count,
+                            &frames,
+                            frame,
+                            gfx_word,
+                            self.player.x_px() - cam_x,
+                            self.player.y_px() - cam_y,
+                            false,
+                            false,
+                        );
+                        self.obj_mappings[0x87] = Some(frames);
+                    }
+                }
+            }
+            if orbit_active {
+                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x88) {
+                    if self.obj_mappings[0x88].is_none() {
+                        self.obj_mappings[0x88] =
+                            romdata::mappings_at(&self.rom, map_off);
+                    }
+                    if let Some(frames) = self.obj_mappings[0x88].take() {
+                        let mut i = 0;
+                        while i < 6 {
+                            count = self.write_pieces(
+                                count,
+                                &frames,
+                                i + 1,
+                                gfx_word,
+                                orbit[i].5 - cam_x,
+                                orbit[i].6 - cam_y,
+                                false,
+                                false,
+                            );
+                            i += 1;
+                        }
+                        self.obj_mappings[0x88] = Some(frames);
+                    }
+                }
+            }
+            if text_active {
+                if let Some((map_off, gfx_word, _)) = romdata::attribution(0x89) {
+                    if self.obj_mappings[0x89].is_none() {
+                        self.obj_mappings[0x89] =
+                            romdata::mappings_at(&self.rom, map_off);
+                    }
+                    if let Some(frames) = self.obj_mappings[0x89].take() {
+                        count = self.write_pieces(
+                            count,
+                            &frames,
+                            0,
+                            gfx_word,
+                            text_x - 128,
+                            216 - 128,
+                            false,
+                            false,
+                        );
+                        self.obj_mappings[0x89] = Some(frames);
+                    }
+                }
+            }
+        }
         // Boss: Eggman mappings attributed to id $3D (code600,
         // lower confidence); art via boss PLC not yet bound,
         // so this may show wrong tiles. Documented.
@@ -5806,6 +6523,19 @@ impl Sonic {
         }) {
             let bx = (boss.x >> 8) - cam_x;
             let by = (boss.y >> 8) - cam_y;
+            // v176 machine sprite coords (extracted
+            // before mutable write_pieces borrow).
+            let machine_xy = if boss.zone == zones::ZONE_FZ
+                && boss.machine_active
+                && boss.fz.phase < 2
+            {
+                Some((
+                    (boss.fz.main_x >> 8) - cam_x,
+                    (boss.fz.main_y >> 8) - cam_y,
+                ))
+            } else {
+                None
+            };
             if bx > -96 && bx < 416 && by > -96 && by < 320 {
                 if let Some((map_off, gfx_word, _)) = romdata::attribution(0x3D) {
                     if map_off != 0 {
@@ -5817,6 +6547,22 @@ impl Sonic {
                             count = self.write_pieces(
                                 count, &frames, 0, gfx_word, bx, by, false, false,
                             );
+                            // v176: $85 machine renders
+                            // from spawn alongside the
+                            // $82 intro sprite.
+                            if let Some((mx, my)) =
+                                machine_xy
+                            {
+                                if mx > -96 && mx < 416
+                                    && my > -96 && my < 320
+                                {
+                                    count = self.write_pieces(
+                                        count, &frames, 0,
+                                        gfx_word, mx, my,
+                                        false, false,
+                                    );
+                                }
+                            }
                             self.obj_mappings[0x3D] = Some(frames);
                         }
                     }
@@ -7436,19 +8182,11 @@ mod tests {
         sonic.flow.mode = flow::MODE_SPECIAL;
         sonic.handle_flow_event(flow::EVENT_START_GAME);
         assert!(sonic.smps.sfx_playing());
-        // Ending Start-skip: fade persists (no new song).
+        // Ending has no Start-skip (v176 lane E); scene drives credits.
         let mut sonic = Sonic::new_synthetic();
         sonic.start_level(0, 0);
-        let mut i = 0;
-        while i < 29 {
-            sonic.tick();
-            i += 1;
-        }
-        sonic.flow.enter_ending();
-        sonic.handle_flow_event(flow::EVENT_ENDING_SKIP);
-        assert!(sonic.smps.fading());
         // Title init stop-all: SFX killed, title music on.
-        sonic.play_sfx(SFX_RING); // refused while fading
+        sonic.play_sfx(SFX_RING);
         assert!(!sonic.smps.sfx_playing());
         sonic.handle_flow_event(flow::EVENT_TO_TITLE);
         assert!(!sonic.smps.fading());
@@ -7476,6 +8214,58 @@ mod tests {
         assert!(!sonic.smps.sfx_playing());
         assert!(sonic.smps.music_playing());
         assert_eq!(sonic.flow.mode, flow::MODE_ENDING);
+    }
+
+    #[test]
+    fn ending_animate_orbit_text_v176() {
+        // AnimateSprite $A718: period speed+1, $FA
+        // advances sub, $FE jumps back (synthetic
+        // script at the $5516 layout, not ROM data).
+        let mut sonic = Sonic::new_synthetic();
+        sonic.rom = vec![0u8; 512 * 1024];
+        sonic.rom[0x5516] = 0;
+        sonic.rom[0x5517] = 6;
+        sonic.rom[0x551C] = 3;
+        sonic.rom[0x551D] = 1;
+        sonic.rom[0x551E] = 0;
+        sonic.rom[0x551F] = 2;
+        sonic.rom[0x5520] = 0xFA;
+        let mut e = EndingState::new(true);
+        e.stage = 6;
+        e.sub = 4;
+        e.anim = 0;
+        e.anim_prev = 1;
+        sonic.ending = Some(e);
+        sonic.ending_animate();
+        assert_eq!(sonic.ending.as_ref().unwrap().frame, 1);
+        let mut i = 0;
+        while i < 3 {
+            sonic.ending_animate();
+            i += 1;
+        }
+        assert_eq!(sonic.ending.as_ref().unwrap().frame, 1);
+        sonic.ending_animate();
+        assert_eq!(sonic.ending.as_ref().unwrap().frame, 0);
+        let mut i = 0;
+        while i < 8 {
+            sonic.ending_animate();
+            i += 1;
+        }
+        assert_eq!(sonic.ending.as_ref().unwrap().frame, 2);
+        assert_eq!(sonic.ending.as_ref().unwrap().sub, 6);
+        // $89 slide: -32 -> 192 at 16/f, timer 120
+        // (121 decrements) -> credits + music $91.
+        sonic.ending_spawn_text();
+        let mut frames = 0;
+        while sonic.flow.mode != flow::MODE_CREDITS && frames < 300 {
+            if sonic.ending_text_update() {
+                break;
+            }
+            frames += 1;
+        }
+        assert_eq!(frames, 134);
+        assert_eq!(sonic.flow.mode, flow::MODE_CREDITS);
+        assert_eq!(sonic.current_music_id, 0x91);
     }
 
     #[test]
@@ -8162,6 +8952,7 @@ impl Clone for Sonic {
             fz_ram_art: if self.dev_fast { Vec::new() } else { self.fz_ram_art.clone() },
             dev_fast: self.dev_fast.clone(),
             dev_strip_level: self.dev_strip_level.clone(),
+            ending: self.ending.clone(),
         }
     }
 }
