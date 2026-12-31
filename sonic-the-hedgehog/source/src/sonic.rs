@@ -828,7 +828,7 @@ impl Sonic {
             let envelopes = romdata::psg_envelopes(&sonic.rom);
             let mut i = 0;
             while i < envelopes.len() {
-                sonic.smps.set_psg_envelope(i as u8, envelopes[i].clone());
+                sonic.smps.set_psg_envelope((i + 1) as u8, envelopes[i].clone());
                 i += 1;
             }
             let mut cache: Vec<Option<Vec<SpriteFrame>>> = Vec::new();
@@ -1146,10 +1146,12 @@ impl Sonic {
                 self.player.angle = ang;
             }
         }
-        // Camera: original starts clamped to level bounds
-        // (GHZ1 cam y = bottom bound $300, Sonic at screen
-        // y 176). update_camera clamps on first tick; seed
-        // inside bounds here too.
+        // Camera load seed (ROM $60A2, v169 lane C):
+        // cam_x = clamp(start_x-$A0, 0, right_bound),
+        // cam_y = clamp(start_y-$60, 0, bottom_bound);
+        // the floor is 0, not the left/top bound
+        // (differs at LZ3/SBZ2 top -256, SBZ3 left
+        // $2080).
         let (bl, br, bt, bb) = match self.level.as_ref() {
             Some(l) => (
                 l.boundary_left,
@@ -1160,8 +1162,8 @@ impl Sonic {
             None => (0, 0, 0, 0),
         };
         self.camera = Camera::new(
-            (sx - 160).clamp(bl, br.max(bl)),
-            (sy - 96).clamp(bt, bb.max(bt)),
+            (sx - 160).clamp(0, br.max(0)),
+            (sy - 96).clamp(0, bb.max(0)),
         );
         self.boundary_targets = [bl, br, bt, bb];
         if self.checkpoint.is_some() {
@@ -1175,17 +1177,31 @@ impl Sonic {
                     level.boundary_bottom = targets[3];
                 }
                 self.camera = Camera::new(
-                    (sx - 160).clamp(targets[0], targets[1].max(targets[0])),
-                    (sy - 96).clamp(targets[2], targets[3].max(targets[2])),
+                    (sx - 160).clamp(0, targets[1].max(0)),
+                    (sy - 96).clamp(0, targets[3].max(0)),
                 );
             }
         }
         // BG scroll accumulator seed (ROM $61EC: bg_x =
-        // load cam_x, bg_y init by engine zone).
+        // load cam_x, bg_y init by engine zone). On
+        // checkpoint/restart respawn ($FE30 != 0) the
+        // bg_x seed is skipped: the accumulator keeps
+        // its pre-death value, bg_y still reseeds.
         let bg_style = zones::zone_info(zones::engine_zone(zone, act))
             .deformation_style;
-        self.bg_scroll =
-            level::BgScroll::new(bg_style, self.camera.x, self.camera.y);
+        if self.checkpoint.is_some() {
+            self.bg_scroll.reseed_y_keep_x(
+                bg_style,
+                self.camera.x,
+                self.camera.y,
+            );
+        } else {
+            self.bg_scroll = level::BgScroll::new(
+                bg_style,
+                self.camera.x,
+                self.camera.y,
+            );
+        }
         self.stream_objects();
         self.tilemap_cam_cell = (i32::MIN, i32::MIN);
         self.hud_cache = (u32::MAX, u64::MAX, u16::MAX, i16::MIN, false);
@@ -1645,7 +1661,7 @@ impl Sonic {
             MUSIC_INVINCIBLE => {
                 let song = synthetic_song(4, 2, true);
                 let _ = self.smps.play_music(&song);
-                self.smps.set_tempo(1);
+                self.smps.set_tempo(255);
             }
             MUSIC_BOSS => {
                 let song = synthetic_song(5, 2, true);
@@ -1671,7 +1687,7 @@ impl Sonic {
         }
         if let Some(data) = romdata::music_data(&self.rom, music_id) {
             let data = data.to_vec();
-            if self.smps.play_music(&data).is_ok() {
+            if self.smps.play_music_with_id(&data, music_id).is_ok() {
                 self.current_music_id = music_id;
             }
         }
@@ -1684,8 +1700,9 @@ impl Sonic {
             // music jingles in the original.
             match kind {
                 SFX_EXTRA_LIFE => {
+                    // E4 in the jingle restores the saved song
+                    // with fade-in; no timed restart (ROM $72B14).
                     self.play_music_id(romdata::MUSIC_EXTRA_LIFE);
-                    self.music_restore_timer = 240;
                     return;
                 }
                 SFX_ACT_CLEAR => {
@@ -1731,7 +1748,7 @@ impl Sonic {
             if sfx_id != 0 {
                 if let Some(data) = romdata::sfx_data(&self.rom, sfx_id) {
                     let data = data.to_vec();
-                    let _ = self.smps.play_sfx(&data, 0x70);
+                    let _ = self.smps.play_sfx_with_id(&data, 0x70, sfx_id);
                 }
             }
             return;
@@ -1779,6 +1796,11 @@ impl Sonic {
         // 48 kHz (one 60 Hz frame), volume-scaled, queued
         // for the host submit in lib.rs / harness capture.
         self.smps.update_frame(&mut self.ym, &mut self.psg);
+        // E4 extra-life restore resumes the saved song inside
+        // the driver; keep the game-side id in sync with it.
+        if self.smps.song_id() != 0 {
+            self.current_music_id = self.smps.song_id();
+        }
         if self.dev_fast {
             // Planner clones: sequencer state above still
             // advances; synthesis/render are output-only.
@@ -2094,11 +2116,30 @@ impl Sonic {
             self.play_sfx(SFX_PAUSE);
         }
         if self.flow.paused {
-            self.render_level();
-            if !self.real_level {
-                gfx::write_text(&mut self.vdp, gfx::WINDOW_BASE, 17, 14, "PAUSED", 0, true);
+            // Slow-motion tier ($FFE1, ROM $13D4): in
+            // pause, B held / C pressed advances one
+            // frame; A resets to the title screen.
+            if self.flow.code.slowmo_unlocked
+                && pressed & flow::BTN_A != 0
+            {
+                self.flow.paused = false;
+                self.flow.mode = flow::MODE_TITLE;
+                self.flow.timer = 0;
+                self.checkpoint = None;
+                self.play_music_mode(MUSIC_TITLE);
+                self.render_screen();
+                return;
             }
-            return;
+            let advance = self.flow.code.slowmo_unlocked
+                && (bits & flow::BTN_B != 0
+                    || pressed & flow::BTN_C != 0);
+            if !advance {
+                self.render_level();
+                if !self.real_level {
+                    gfx::write_text(&mut self.vdp, gfx::WINDOW_BASE, 17, 14, "PAUSED", 0, true);
+                }
+                return;
+            }
         }
         // Title-card phase (real mode): capture card
         // 739-936 on black, first gameplay 937, so gameplay
@@ -2199,6 +2240,7 @@ impl Sonic {
             while idx < 128 {
                 if let Some(o) = self.objects.get(idx) {
                     if o.alive
+                        && o.id != objects::ID_GRAB_POLE
                         && objects::standing_dx_ok(
                             o,
                             self.player.x_px(),
@@ -2405,6 +2447,10 @@ impl Sonic {
         ctx.standing_fresh = self.objects.standing_fresh();
         ctx.stand_snap_lag = self.objects.stand_snap_lag();
         ctx.player_teleporting = self.teleport.is_some();
+        ctx.pad_held = bits;
+        ctx.pad_pressed = pressed;
+        ctx.player_routine_ge4 =
+            self.player.dead || self.player.hurt_state;
         let rom_za =
             romdata::play_to_rom(self.flow.zone, self.flow.act);
         ctx.zone = rom_za.0;
@@ -2997,27 +3043,95 @@ impl Sonic {
 
         // Boss.
         if let Some(mut boss) = self.boss.take() {
-            boss.update(self.player.x);
+            // $74 flame floor probes (FindFloor at flame
+            // x, y+8; negative = contact, lane B s3.2).
+            let mut flame_floor: Vec<i32> = Vec::new();
+            if boss.zone == zones::ZONE_MZ {
+                if let Some(level) = self.level.as_ref() {
+                    let mut fi = 0;
+                    while fi < boss.flames.len() {
+                        let f = &boss.flames[fi];
+                        flame_floor.push(
+                            level
+                                .floor_sensor(
+                                    f.x >> 8,
+                                    (f.y >> 8) + 8,
+                                    false,
+                                )
+                                .0,
+                        );
+                        fi += 1;
+                    }
+                }
+            }
+            boss.update_with_floor(self.player.x, &flame_floor);
+            if boss.flame_spawned {
+                boss.flame_spawned = false;
+                // $74 subtype-1 spawn sfx $AE ($186C0).
+                if let Some(data) =
+                    romdata::sfx_data(&self.rom, 0xAE)
+                {
+                    let data = data.to_vec();
+                    let _ = self
+                        .smps
+                        .play_sfx_with_id(&data, 0x70, 0xAE);
+                }
+            }
             if boss.state == zones::BOSS_FIGHT && self.music_mode != MUSIC_BOSS {
                 self.play_music_mode(MUSIC_BOSS);
             }
-            // Touch: rolling/jumping into body = hit,
-            // otherwise hazard hurts. Body box is the
-            // ROM ReactToItem overlap (zones::Boss::
-            // touches), not a generic 28x28 radius.
+            // Touch (ROM ReactToItem $1ADE6, v169 lane
+            // A): body box is the React overlap
+            // (zones::Boss::touches). During post-hit
+            // invulnerability ROM clears the boss
+            // collision byte, so there is no body
+            // touch at all -- a standing Sonic passes
+            // through unhurt. A counted hit needs
+            // invincibility or the curl animation
+            // ($1C=2): guest rolling / jump-curl both
+            // carry height HEIGHT_ROLL, while uncurled
+            // launches (spring/seesaw/hurt, and bounce
+            // while uncurled) keep HEIGHT_STAND and
+            // must hurt instead. No spindash state
+            // exists in Sonic 1 / this guest (its
+            // $1C value is unproven, recorded).
             if boss.state == zones::BOSS_FIGHT
+                && boss.invuln_timer == 0
                 && boss.touches(
                     self.player.x,
                     self.player.y,
                     self.player.height as i32,
                 )
             {
-                if self.player.rolling || self.player.jumping
-                    || self.player.invincible_timer > 0
-                {
+                let curled = self.player.rolling
+                    || self.player.height
+                        == crate::player::HEIGHT_ROLL;
+                if zones::boss_hit_counts(
+                    self.player.invincible_timer > 0,
+                    curled,
+                ) {
                     if boss.hit() {
                         self.play_sfx(SFX_BOSS_HIT);
-                        self.player.bounce(-0x400);
+                        // ROM $1AF40: vx,vy = (-v)>>1
+                        // on the pre-hit velocities
+                        // (player physics already ran
+                        // this frame, as in React after
+                        // Sonic's move). gsp is left
+                        // alone, as ROM leaves $14; the
+                        // gsp/air-control interaction is
+                        // not capture-proven (recorded).
+                        let (bvx, bvy) = zones::boss_bounce(
+                            self.player.xvel,
+                            self.player.yvel,
+                        );
+                        self.player.xvel = bvx;
+                        // Set vy/airborne directly: ROM
+                        // React does not force a jumping
+                        // state beyond the current anim.
+                        self.player.yvel = bvy;
+                        self.player.airborne = true;
+                        self.player.on_object = false;
+                        self.player.leave_grace = 0;
                         if boss.hits_left == 0 {
                             self.add_score(1000);
                         }
@@ -3026,11 +3140,44 @@ impl Sonic {
                     self.hurt_player(boss.x >> 8);
                 }
             }
-            let (hx, hy) = boss.hazard_pos();
-            let hdx = (self.player.x - hx).abs();
-            let hdy = (self.player.y - hy).abs();
-            if boss.state == zones::BOSS_FIGHT && hdx < 16 * 256 && hdy < 16 * 256 {
-                self.hurt_player(hx >> 8);
+            // Attachment hazard: per-attachment React
+            // box, inclusive |dx| <= halfw+8,
+            // |dy| <= halfh+obHeight-3. Hurts
+            // regardless of rolling (hurt_player
+            // applies invincible/hurt-timer rules).
+            if boss.state == zones::BOSS_FIGHT {
+                if boss.zone == zones::ZONE_MZ {
+                    // Every live $74 flame is a hazard
+                    // (col $8B 8x8: |dx|<=16, |dy|<=
+                    // 5+obHeight; 24 standing).
+                    let mut fi = 0;
+                    while fi < boss.flames.len() {
+                        let f = &boss.flames[fi];
+                        if f.hazardous()
+                            && (self.player.x - f.x).abs()
+                                <= 16 * 256
+                            && (self.player.y - f.y).abs()
+                                <= (5 + self.player.height as i32)
+                                    * 256
+                        {
+                            self.hurt_player(f.x >> 8);
+                            break;
+                        }
+                        fi += 1;
+                    }
+                } else if let Some((hx, hy, hw, hh)) =
+                    boss.hazard()
+                {
+                    let hdx = (self.player.x - hx).abs();
+                    let hdy = (self.player.y - hy).abs();
+                    if hdx <= (hw + 8) * 256
+                        && hdy
+                            <= (hh + self.player.height as i32 - 3)
+                                * 256
+                    {
+                        self.hurt_player(hx >> 8);
+                    }
+                }
             }
             if boss.state == zones::BOSS_DONE {
                 if self.flow.zone == zones::ZONE_FZ {
@@ -3671,6 +3818,9 @@ impl Sonic {
                     self.add_score(points);
                     self.play_sfx(SFX_EXPLOSION);
                 }
+                ObjEvent::ScoreBonus(points) => {
+                    self.add_score(points);
+                }
                 ObjEvent::Checkpoint { x, y } => {
                     self.checkpoint = Some((x, y));
                     self.checkpoint_dyn = Some((
@@ -3738,7 +3888,13 @@ impl Sonic {
                         romdata::sfx_data(&self.rom, id)
                     {
                         let data = data.to_vec();
-                        let _ = self.smps.play_sfx(&data, 0x70);
+                        // With-id so the push-block $A7
+                        // lock modelled in smps.rs (ED
+                        // clears it) is set when $33
+                        // queues it (ROM $C2A8).
+                        let _ = self
+                            .smps
+                            .play_sfx_with_id(&data, 0x70, id);
                     }
                 }
                 ObjEvent::ExtraLife => {
@@ -3898,6 +4054,28 @@ impl Sonic {
                     // (objects.rs, v128); no player
                     // effect.
                 }
+                ObjEvent::PoleGrab { x } => {
+                    // $0B grab (ROM $112EC): snap x word
+                    // (fraction kept), zero velocities,
+                    // facing right, lock. Anim $11 via
+                    // sonic_anim_frame pole branch.
+                    self.player.x =
+                        (x << 8) + (self.player.x & 0xFF);
+                    self.player.xvel = 0;
+                    self.player.yvel = 0;
+                    self.player.gsp = 0;
+                    self.player.facing_left = false;
+                    self.player.on_object = false;
+                    self.player.pole_grabbed = true;
+                }
+                ObjEvent::PoleSetY { y } => {
+                    self.player.y =
+                        (y << 8) + (self.player.y & 0xFF);
+                }
+                ObjEvent::PoleRelease => {
+                    // No velocity imparted (ROM $112B2).
+                    self.player.pole_grabbed = false;
+                }
                 ObjEvent::GroundSpeedClamp { min, max } => {
                     // $67 orbiting disc (ROM $155E2).
                     self.player.gsp =
@@ -4041,7 +4219,7 @@ impl Sonic {
                 }
             } else {
                 self.play_music_id(id);
-                if self.demo.is_none() {
+                if self.demo.is_none() && id != romdata::MUSIC_EXTRA_LIFE {
                     self.music_restore_timer = 240;
                 }
             }
@@ -4053,7 +4231,13 @@ impl Sonic {
         if self.flow.toggle_pause(pressed) {
             self.play_sfx(SFX_PAUSE);
         }
-        if !self.flow.paused {
+        // Slow-motion tier: B held / C pressed in pause
+        // advances one frame (ROM $13D4).
+        let advance = self.flow.paused
+            && self.flow.code.slowmo_unlocked
+            && (bits & flow::BTN_B != 0
+                || pressed & flow::BTN_C != 0);
+        if !self.flow.paused || advance {
             // Original loop order: VInt BG step (gated by
             // the pause flag), object update, draw, BG
             // deformation. The exit spin + wait run inside
@@ -4808,6 +4992,15 @@ impl Sonic {
                 _ => fallback[(self.frame as usize / 6) % fallback.len()] as usize,
             }
         };
+        if self.player.pole_grabbed {
+            // Anim $11 (script $13B48 entry 17:
+            // duration 4, frames $41,$42 loop).
+            return if (self.frame / 4) % 2 == 0 {
+                0x41
+            } else {
+                0x42
+            };
+        }
         if self.player.dead {
             return 65;
         }
@@ -5115,6 +5308,56 @@ impl Sonic {
                             );
                             self.obj_mappings[0x3D] = Some(frames);
                         }
+                    }
+                }
+            }
+        }
+        // MZ $74 flames (map $B36E gfx $0345, anim
+        // $E4C4 script0 dur5 frames 0,$20,1,$21;
+        // expire anim1 frame2).
+        let mut flame_draw: Vec<(i32, i32, usize, bool)> = Vec::new();
+        if let Some(boss) = self.boss.as_ref() {
+            if boss.zone == zones::ZONE_MZ {
+                let mut fi = 0;
+                while fi < boss.flames.len() {
+                    let f = &boss.flames[fi];
+                    let fx = (f.x >> 8) - cam_x;
+                    let fy = (f.y >> 8) - cam_y;
+                    if fx > -64 && fx < 384 && fy > -64 && fy < 288 {
+                        let (frame, flip) =
+                            if f.state == zones::FLAME_EXPIRE {
+                                (2usize, false)
+                            } else {
+                                let step =
+                                    ((self.frame / 5) % 4) as usize;
+                                ([0usize, 0, 1, 1][step], step % 2 == 1)
+                            };
+                        flame_draw.push((fx, fy, frame, flip));
+                    }
+                    fi += 1;
+                }
+            }
+        }
+        if !flame_draw.is_empty() {
+            if let Some((map_off, gfx_word, _)) =
+                romdata::attribution(0x74)
+            {
+                if map_off != 0 {
+                    if self.obj_mappings[0x74].is_none() {
+                        self.obj_mappings[0x74] =
+                            romdata::mappings_at(&self.rom, map_off);
+                    }
+                    if let Some(frames) = self.obj_mappings[0x74].take() {
+                        let mut fi = 0;
+                        while fi < flame_draw.len() && count < 80 {
+                            let (fx, fy, frame, flip) = flame_draw[fi];
+                            count = self.write_pieces(
+                                count, &frames, frame, gfx_word, fx,
+                                fy, flip, false,
+                            );
+                            fi += 1;
+                        }
+                        self.obj_mappings[0x74] = Some(frames);
                     }
                 }
             }
@@ -6261,10 +6504,10 @@ fn fm_voice(algorithm: u8, feedback: u8, multiple: u8, total_level: u8) -> [u8; 
 }
 
 fn push_jump(stream: &mut Vec<u8>, stream_start: usize) {
-    // F6 jump back to stream start (offset relative to
-    // after the flag + offset bytes).
+    // F6 jump back to stream start (target = after the
+    // flag + offset bytes, minus 1, plus offset).
     let after = stream_start + stream.len() + 3;
-    let off = (stream_start as i32 - after as i32) as i16;
+    let off = (stream_start as i32 - after as i32 + 1) as i16;
     stream.push(0xF6);
     stream.push((off >> 8) as u8);
     stream.push((off & 0xFF) as u8);
@@ -6376,31 +6619,31 @@ pub fn synthetic_song(fm_count: usize, psg_count: usize, with_dac: bool) -> Vec<
 // channel entries, stream.
 pub fn synthetic_sfx(kind: u8) -> Vec<u8> {
     let (chan_id, notes): (u8, &[u8]) = match kind {
-        SFX_RING => (0x80, &[note(96), 4, note(101), 12, 0xF9]),
-        SFX_JUMP => (0x80, &[note(72), 3, note(79), 3, note(84), 6, 0xF9]),
-        SFX_SPRING => (0x80, &[note(60), 3, note(72), 3, note(84), 8, 0xF9]),
-        SFX_HURT => (0xA0, &[note(72), 4, note(65), 4, note(60), 10, 0xF9]),
-        SFX_EXPLOSION => (0xE0, &[note(48), 20, 0xF9]),
-        SFX_MONITOR => (0x80, &[note(84), 4, note(88), 4, note(91), 10, 0xF9]),
-        SFX_CHECKPOINT => (0x80, &[note(79), 4, note(84), 12, 0xF9]),
+        SFX_RING => (0x80, &[note(96), 4, note(101), 12, 0xF2]),
+        SFX_JUMP => (0x80, &[note(72), 3, note(79), 3, note(84), 6, 0xF2]),
+        SFX_SPRING => (0x80, &[note(60), 3, note(72), 3, note(84), 8, 0xF2]),
+        SFX_HURT => (0xA0, &[note(72), 4, note(65), 4, note(60), 10, 0xF2]),
+        SFX_EXPLOSION => (0xE0, &[note(48), 20, 0xF2]),
+        SFX_MONITOR => (0x80, &[note(84), 4, note(88), 4, note(91), 10, 0xF2]),
+        SFX_CHECKPOINT => (0x80, &[note(79), 4, note(84), 12, 0xF2]),
         SFX_EXTRA_LIFE => (
             0x80,
-            &[note(72), 6, note(76), 6, note(79), 6, note(84), 18, 0xF9],
+            &[note(72), 6, note(76), 6, note(79), 6, note(84), 18, 0xF2],
         ),
-        SFX_PAUSE => (0x80, &[note(84), 6, 0xF9]),
-        SFX_SEGA => (0x80, &[note(67), 12, note(72), 12, note(76), 12, note(79), 30, 0xF9]),
-        SFX_BOSS_HIT => (0xE0, &[note(55), 8, 0xF9]),
-        SFX_SPLASH => (0xE0, &[note(60), 12, 0xF9]),
-        SFX_BUBBLE => (0x80, &[note(88), 6, 0xF9]),
-        SFX_BUTTON => (0x80, &[note(76), 5, 0xF9]),
-        SFX_TELEPORT => (0xA0, &[note(60), 3, note(72), 3, note(84), 3, note(96), 8, 0xF9]),
-        SFX_GIANT_RING => (0x80, &[note(84), 4, note(91), 4, note(96), 16, 0xF9]),
+        SFX_PAUSE => (0x80, &[note(84), 6, 0xF2]),
+        SFX_SEGA => (0x80, &[note(67), 12, note(72), 12, note(76), 12, note(79), 30, 0xF2]),
+        SFX_BOSS_HIT => (0xE0, &[note(55), 8, 0xF2]),
+        SFX_SPLASH => (0xE0, &[note(60), 12, 0xF2]),
+        SFX_BUBBLE => (0x80, &[note(88), 6, 0xF2]),
+        SFX_BUTTON => (0x80, &[note(76), 5, 0xF2]),
+        SFX_TELEPORT => (0xA0, &[note(60), 3, note(72), 3, note(84), 3, note(96), 8, 0xF2]),
+        SFX_GIANT_RING => (0x80, &[note(84), 4, note(91), 4, note(96), 16, 0xF2]),
         SFX_ACT_CLEAR => (
             0x80,
-            &[note(72), 8, note(76), 8, note(79), 8, note(84), 24, 0xF9],
+            &[note(72), 8, note(76), 8, note(79), 8, note(84), 24, 0xF2],
         ),
-        SFX_EMERALD => (0x80, &[note(84), 6, note(88), 6, note(91), 6, note(96), 24, 0xF9]),
-        _ => (0x80, &[note(72), 6, 0xF9]),
+        SFX_EMERALD => (0x80, &[note(84), 6, note(88), 6, note(91), 6, note(96), 24, 0xF2]),
+        _ => (0x80, &[note(72), 6, 0xF2]),
     };
     let header_len = 4 + 6;
     let mut data: Vec<u8> = Vec::new();

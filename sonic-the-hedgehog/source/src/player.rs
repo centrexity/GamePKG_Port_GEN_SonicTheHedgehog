@@ -73,8 +73,11 @@ pub const JUMP_CUT_WATER: i32 = 0x200;
 /// 0x1000 cap was wrong; 0x2000 is a provisional
 /// bound above every captured value.
 pub const MAX_GSP: i32 = 0x2000;
-/// UNVERIFIED: terminal fall speed cap, 16 px/frame.
-pub const MAX_FALL: i32 = 0x1000;
+/// No terminal fall cap exists in ROM (v169 lane C
+/// exhaustive yvel scan: air gravity $D5B2 adds $38/f
+/// with no $1000 cmp anywhere; yvel is a word, so the
+/// only guard is the i16 range). The old MAX_FALL
+/// $1000 clamp was invented and is removed.
 /// Minimum |gsp| to enter a roll with Down held: 0.5 px/frame.
 pub const ROLL_MIN_SPEED: i32 = 0x80;
 /// A roll ends (uncurls) below this |gsp|, keeping the remaining speed.
@@ -91,7 +94,9 @@ pub const HURT_XVEL: i32 = 0x200;
 pub const HURT_YVEL: i32 = 0x400;
 /// Blinking invulnerability after hurt landing: 120 frames.
 pub const HURT_INVULN_FRAMES: u16 = 120;
-/// UNVERIFIED: death pop-up speed, 7 px/frame up.
+/// Death pop-up speed, 7 px/frame up: KillSonic
+/// $1B098 sets yvel $F900 = -$700 (proven-match,
+/// v169 lane C).
 pub const DEATH_YVEL: i32 = 0x700;
 /// Invincibility / speed-shoes duration: 20 seconds at 60 Hz.
 pub const POWERUP_FRAMES: u16 = 1200;
@@ -329,6 +334,10 @@ pub struct Player {
     pub pending_scatter: u16,
     /// Event field: set on the frame the player lands; caller may clear.
     pub just_landed: bool,
+    /// $0B grab pole lock (ROM $F7C8/$F7C9 = 1): control
+    /// and physics suspended while grabbed; timers still
+    /// run. Set/cleared by ObjEvent::PoleGrab/PoleRelease.
+    pub pole_grabbed: bool,
     look_delay: u16,
 }
 
@@ -378,6 +387,7 @@ impl Player {
             roll_jump: false,
             pending_scatter: 0,
             just_landed: false,
+            pole_grabbed: false,
             look_delay: 0,
         }
     }
@@ -568,6 +578,7 @@ impl Player {
             return;
         }
         self.dead = true;
+        self.pole_grabbed = false;
         self.airborne = true;
         self.jumping = false;
         self.rolling = false;
@@ -655,8 +666,22 @@ impl Player {
         if self.hurt_timer > 0 && !self.hurt_state {
             self.hurt_timer -= 1;
         }
+        if self.pole_grabbed && !self.dead {
+            // $0B pole (ROM $F7C8=1): Sonic movement
+            // dispatch skipped; the pole object moves
+            // Sonic y +-1px/f and releases on A/B/C or
+            // timer expiry. Drown timer still counts
+            // (LZ poles are underwater).
+            if self.underwater && self.drown_timer > 0 {
+                self.drown_timer -= 1;
+                if self.drown_timer == 0 {
+                    self.die();
+                }
+            }
+            return;
+        }
         if self.dead {
-            self.yvel = clamp(self.yvel + GRAVITY, -MAX_FALL, MAX_FALL);
+            self.yvel = clamp(self.yvel + GRAVITY, -0x8000, 0x7FFF);
             self.y += self.yvel;
             return;
         }
@@ -1166,7 +1191,7 @@ impl Player {
         // pf373: dy=-1664/256 while stored vy=-1608).
         self.x += self.xvel;
         self.y += self.yvel;
-        self.yvel = clamp(self.yvel + self.gravity(), -MAX_FALL, MAX_FALL);
+        self.yvel = clamp(self.yvel + self.gravity(), -0x8000, 0x7FFF);
 
         // Angle rotates back toward flat at 2.8125 degrees/frame
         // (2 angle units of 256 per frame, documented approximation).
@@ -2079,6 +2104,31 @@ mod tests {
     }
 
     #[test]
+    fn no_terminal_fall_cap_v169() {
+        // ROM has no $1000 fall cap (lane C): from rest
+        // yvel passes $1000 after ~73f of $38 gravity.
+        let g = Flat { floor_y: 100000 };
+        let mut s = Player::new(100, 100);
+        s.airborne = true;
+        let pad = PadInput::new();
+        for _ in 0..100 {
+            s.update(&pad, &pad, &g);
+        }
+        assert_eq!(s.yvel, 100 * 0x38);
+        assert!(s.yvel > 0x1000);
+        // Death pop-up is exactly -$700 (KillSonic).
+        s.die();
+        assert_eq!(s.yvel, -0x700);
+        // Pole lock suspends physics, timers run.
+        let mut p = Player::new(100, 100);
+        p.pole_grabbed = true;
+        p.airborne = true;
+        p.yvel = 0x400;
+        p.update(&pad, &pad, &g);
+        assert_eq!((p.x_px(), p.y_px(), p.yvel), (100, 100, 0x400));
+    }
+
+    #[test]
     fn look_offset_ramps() {
         let g = Flat { floor_y: 200 };
         let mut s = Player::new(100, 181);
@@ -2157,6 +2207,7 @@ impl Clone for Player {
             roll_jump: self.roll_jump.clone(),
             pending_scatter: self.pending_scatter.clone(),
             just_landed: self.just_landed.clone(),
+            pole_grabbed: self.pole_grabbed.clone(),
             look_delay: self.look_delay.clone(),
         }
     }

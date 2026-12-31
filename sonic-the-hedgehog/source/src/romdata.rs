@@ -1569,7 +1569,7 @@ pub const OBJECT_ATTRIBUTION: &[(u8, usize, u16, usize)] = &[
     (0x08, 0x145cc, 0x4259, 0x145c4), // code200 frames=3 anims=1
     (0x09, 0x211e2, 0x0780, 0x00000), // code200 frames=88 anims=None
     (0x0a, 0x129cc, 0x8348, 0x140b8), // code200 frames=23 anims=15
-    (0x0b, 0x11322, 0x43de, 0x113e2), // code200 frames=2 anims=2
+    (0x0b, 0x11322, 0x43de, 0x00000), // grab pole: no AnimateSprite; $113E2 is $0C anim (v169)
     (0x0c, 0x113f2, 0x4328, 0x113e2), // code200 frames=3 anims=2
     (0x0d, 0x0ed38, 0x0680, 0x0ed1c), // code200 frames=5 anims=4
     (0x0e, 0x0a888, 0x2300, 0x0a704), // code200 ram frames=8 anims=1
@@ -1636,7 +1636,7 @@ pub const OBJECT_ATTRIBUTION: &[(u8, usize, u16, usize)] = &[
     (0x4b, 0x09fd2, 0x2400, 0x00000), // code200 frames=4 anims=None
     (0x4c, 0x0f24a, 0xe3a8, 0x0f214), // code200 frames=20 anims=6
     (0x4d, 0x0f24a, 0x63a8, 0x0f214), // ROM $EEC0 geyser column init
-    (0x4e, 0x0f210, 0x04f0, 0x0f242), // code200 frames=1 anims=1
+    (0x4e, 0x0f52e, 0x63a8, 0x0f242), // ROM $F076 lava wall map/gfx (was $4F's $F210/$04F0); anim $F242 frames 0-3 dur9, child frame4
     (0x4f, 0x0f92e, 0x247b, 0x0f91c), // code200 frames=6 anims=2
     (0x50, 0x0f92e, 0x247b, 0x0f91c), // code200 frames=6 anims=2
     (0x51, 0x0fdd4, 0x42b8, 0x00000), // code200 frames=2 anims=None

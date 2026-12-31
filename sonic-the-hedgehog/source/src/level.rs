@@ -1376,9 +1376,23 @@ impl BgScroll {
 
     pub fn update(&mut self, cam_x: i32, cam_y: i32) {
         let dx = cam_x - self.prev_x;
-        let dy = cam_y - self.prev_y;
+        let mut dy = cam_y - self.prev_y;
         self.prev_x = cam_x;
         self.prev_y = cam_y;
+        // Camera V-wrap (ROM $66CC/$6700, v169 lane C):
+        // cam_y wraps by $800 in either direction and
+        // the bg_y high word is masked &$3FF (fraction
+        // preserved). Without this the accumulator sees
+        // dy ~ -+2048 and bg_y jumps ~512-1024px.
+        let wrapped = if dy < -1024 {
+            dy += 2048;
+            true
+        } else if dy > 1024 {
+            dy -= 2048;
+            true
+        } else {
+            false
+        };
         self.x16 += match self.style {
             2 => 3 * dx << 14,
             3 | 6 => dx << 14,
@@ -1391,6 +1405,20 @@ impl BgScroll {
             6 => dy << 13,
             _ => 0,
         };
+        if wrapped {
+            self.y16 =
+                (((self.y16 >> 16) & 0x3FF) << 16) | (self.y16 & 0xFFFF);
+        }
+    }
+
+    /// Checkpoint/restart respawn (ROM $FE30 != 0): the
+    /// bg_x seed is skipped, the accumulator keeps its
+    /// pre-death value; bg_y dispatch still reseeds.
+    pub fn reseed_y_keep_x(&mut self, style: u8, cam_x: i32, cam_y: i32) {
+        self.style = style;
+        self.y16 = bg_scroll_y(style, cam_y) << 16;
+        self.prev_x = cam_x;
+        self.prev_y = cam_y;
     }
 
     pub fn x(&self) -> i32 {
@@ -1902,6 +1930,24 @@ mod tests {
         assert_eq!((bg.x(), bg.y()), (8452, 172));
         let bg = BgScroll::new(4, 2784, 0);
         assert_eq!((bg.x(), bg.y()), (2784, 0));
+        // V-wrap (v169): cam_y 2000 -> 100 is a +148
+        // step through the $800 wrap, not dy=-1900;
+        // bg_y high word masks &$3FF, fraction kept.
+        let mut bg = BgScroll::new(4, 0, 2000);
+        assert_eq!(bg.y(), 1000);
+        bg.update(0, 100);
+        assert_eq!(bg.y(), (1000 + 74) & 0x3FF);
+        // Upward wrap: cam_y 100 -> 2000 is dy=-148.
+        let mut bg = BgScroll::new(4, 0, 100);
+        bg.update(0, 2000);
+        assert_eq!(bg.y(), (50 - 74) & 0x3FF);
+        // Checkpoint respawn keeps bg_x, reseeds bg_y.
+        let mut bg = BgScroll::new(4, 2784, 0);
+        bg.update(3000, 100);
+        let x16 = bg.x16;
+        bg.reseed_y_keep_x(4, 500, 652);
+        assert_eq!(bg.x16, x16);
+        assert_eq!(bg.y(), 326);
         // Uniform deformation lines use accumulator bg_x.
         let mut t2 = [(0, 0); 224];
         deformation_table_bg(6, 8752, 1376, 8452, 172, 0, &mut t2);

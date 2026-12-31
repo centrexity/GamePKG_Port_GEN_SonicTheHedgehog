@@ -2108,10 +2108,23 @@ impl Autopilot {
         self.jump(dir_bit, 16)
     }
 
-    // Boss routines. Predicts boss x (hover/strafe/drift)
-    // and hazard-ball position (swing_angle += 2/frame,
-    // chain 56px) over the jump arc; jumps only when the
-    // arc meets the body with the ball clear.
+    // Boss routines (v169 batch 4b prediction model).
+    // Guest boss behaviour is ROM-proven (batch 2/3):
+    // counted hit needs curl/invincibility, bounce is
+    // vx,vy = (-v)>>1 on pre-hit velocities, body touch
+    // is gated off during invuln, hazard boxes are
+    // per-attachment React boxes. Prediction therefore:
+    // GHZ pendulum stepped exactly as zones.rs (angle
+    // word/vel/dir, chain->32, dist->96), MZ every $74
+    // flame extrapolated (stationary carpet included),
+    // SYZ/SLZ/FZ triangle swing with the evidenced box.
+    // A jump is only taken when the simulated arc meets
+    // the body (32 x 35 box) at vy >= -1.5px/f (apex or
+    // falling, so the halved bounce goes up/flat, never
+    // slammed down) AND the post-bounce arc (vx,vy
+    // negated+halved, steering away) clears every
+    // hazard box for 44 frames. Rising-fast contact is
+    // rejected: it bounces downward into the hazard.
     fn decide_boss(
         &mut self,
         sonic: &Sonic,
@@ -2137,27 +2150,193 @@ impl Autopilot {
             }
             return dir_bit;
         }
-        // Ring safety: with no rings, grab a scattered ring
-        // in the arena before engaging again.
-        if p.rings == 0 && !p.airborne {
-            for idx in 0..128 {
-                if let Some(o) = sonic.objects.get(idx) {
-                    if o.alive && (o.id == 0x37 || o.id == 0x25)
-                        && (o.x_px() - px).abs() < 150
-                        && (o.y_px() - py).abs() < 80
-                    {
-                        if o.x_px() < px - 8 {
-                            return B_L;
+        // Predicted boss position t frames ahead.
+        let boss_at = |t: i32| -> (f64, f64) {
+            let (mut x, mut y) = (bx as f64, by as f64);
+            match zone {
+                0 | 2 => {
+                    // Hover 1px/f, flip at arena +-64.
+                    let mut phase = boss.phase;
+                    for _ in 0..t {
+                        if phase == 0 {
+                            x -= 1.0;
+                            if x <= ((boss.arena_left >> 8) + 64) as f64 {
+                                phase = 1;
+                            }
+                        } else {
+                            x += 1.0;
+                            if x >= ((boss.arena_right >> 8) - 64) as f64 {
+                                phase = 0;
+                            }
                         }
-                        if o.x_px() > px + 8 {
-                            return B_R;
+                    }
+                    let timer = boss.timer as i32 + t;
+                    y = (boss.base_y >> 8) as f64 - 96.0
+                        + (((timer / 8) % 16) - 8) as f64 * 0.5;
+                }
+                1 => {
+                    // MZ: move phases xvel -+2 (frozen while
+                    // invuln>=24), wait phases xvel 0; y
+                    // settles to 556. Approximate with the
+                    // current velocity, clamped to bounds.
+                    let vx = if boss.invuln_timer >= 24 {
+                        0.0
+                    } else {
+                        boss.xvel as f64 / 256.0
+                    };
+                    x = (x + vx * t as f64).clamp(6192.0, 6416.0);
+                    y += (boss.yvel as f64 / 256.0) * t as f64
+                        - 0.0078 * (t * t) as f64;
+                    if boss.phase % 2 == 1 {
+                        y = y.clamp(520.0, 592.0);
+                    }
+                }
+                4 => {
+                    // SLZ drifts toward the player 160/256.
+                    let step = 160.0 / 256.0;
+                    if bx < px {
+                        x += step * t as f64;
+                    } else if bx > px {
+                        x -= step * t as f64;
+                    }
+                    let timer = boss.timer as i32 + t;
+                    y = (boss.base_y >> 8) as f64 - 128.0
+                        + (((timer / 10) % 12) - 6) as f64 * 0.5;
+                }
+                _ => {
+                    // FZ strafe 320/256 px/f, flip +-56.
+                    let mut phase = boss.phase;
+                    for _ in 0..t {
+                        if phase == 0 {
+                            x -= 1.25;
+                            if x <= ((boss.arena_left >> 8) + 56) as f64 {
+                                phase = 1;
+                            }
+                        } else {
+                            x += 1.25;
+                            if x >= ((boss.arena_right >> 8) - 56) as f64 {
+                                phase = 0;
+                            }
+                        }
+                    }
+                    y = (boss.base_y >> 8) as f64 - 104.0;
+                }
+            }
+            (x, y)
+        };
+        // Predicted hazard boxes t frames ahead:
+        // (x, y, halfw, halfh) px. Overlap (React,
+        // inclusive): |dx|<=halfw+8, |dy|<=halfh+h-3.
+        let hazards_at = |t: i32| -> Vec<(f64, f64, f64, f64)> {
+            let mut out: Vec<(f64, f64, f64, f64)> = Vec::new();
+            let (fbx, fby) = boss_at(t);
+            match zone {
+                0 => {
+                    // GHZ pendulum stepped exactly.
+                    let (mut ang, mut vel, mut dir) =
+                        (boss.pend_angle, boss.pend_vel, boss.pend_dir);
+                    let (mut chain, mut dist) = (boss.chain_len, boss.ball_dist);
+                    for _ in 0..t {
+                        if chain < 32 {
+                            chain += 1;
+                        }
+                        if dist < 96 {
+                            dist += 1;
+                        }
+                        if chain >= 32 {
+                            vel += 8 * dir;
+                            if vel >= 0x200 {
+                                vel = 0x200;
+                                dir = -1;
+                            } else if vel <= -0x200 {
+                                vel = -0x200;
+                                dir = 1;
+                            }
+                            ang += vel;
+                        }
+                    }
+                    let a = ((ang >> 8) & 0xFF) as u8;
+                    let hx = fbx
+                        + dist as f64
+                            * sonic1::player::cos256(a) as f64
+                            / 256.0;
+                    let hy = fby + chain as f64
+                        + dist as f64
+                            * sonic1::player::sin256(a) as f64
+                            / 256.0;
+                    out.push((hx, hy, 20.0, 20.0));
+                }
+                1 => {
+                    // Every $74 flame: stationary carpet
+                    // stays, spreaders run at xvel, falling
+                    // flames accelerate, hover turns
+                    // hazardous when its timer underflows.
+                    for f in &boss.flames {
+                        let hazardous = match f.state {
+                            sonic1::zones::FLAME_HOVER => {
+                                f.timer as i32 - t < 0
+                            }
+                            sonic1::zones::FLAME_EXPIRE => false,
+                            _ => true,
+                        };
+                        if !hazardous {
+                            continue;
+                        }
+                        let fx = (f.x >> 8) as f64
+                            + f.xvel as f64 / 256.0 * t as f64;
+                        let fy = if f.state == sonic1::zones::FLAME_HOVER {
+                            let fall = (t - f.timer as i32).max(0) as f64;
+                            (f.y >> 8) as f64 + 0.047 * fall * fall
+                        } else if f.state
+                            == sonic1::zones::FLAME_STATIONARY
+                        {
+                            (f.y >> 8) as f64
+                        } else {
+                            (f.y >> 8) as f64
+                                + f.yvel as f64 / 256.0 * t as f64
+                                + 0.047 * (t * t) as f64
+                        };
+                        if fy < 760.0 {
+                            out.push((fx, fy, 8.0, 8.0));
                         }
                     }
                 }
+                _ => {
+                    // SYZ spike 4x16 / SLZ+FZ 8x8 on the
+                    // generic triangle swing (guest state).
+                    let a = (boss.swing_angle as i32 + 2 * t) & 0xFF;
+                    let s = if a < 64 {
+                        a * 4
+                    } else if a < 192 {
+                        512 - a * 4
+                    } else {
+                        a * 4 - 1024
+                    };
+                    let hx = fbx + s as f64 * 56.0 / 512.0;
+                    let hy = fby + 56.0 - s.abs() as f64 * 24.0 / 256.0;
+                    let (hw, hh) = if zone == 2 {
+                        (4.0, 16.0)
+                    } else {
+                        (8.0, 8.0)
+                    };
+                    out.push((hx, hy, hw, hh));
+                }
             }
-        }
+            out
+        };
+        let hazard_hit = |sx: f64, sy: f64, t: i32, margin: f64| -> bool {
+            let h = 14.0; // curled obHeight
+            for (hx, hy, hw, hh) in hazards_at(t) {
+                if (sx - hx).abs() <= hw + 8.0 + margin
+                    && (sy - hy).abs() <= hh + h - 3.0 + margin
+                {
+                    return true;
+                }
+            }
+            false
+        };
         let (hx, hy) = boss.hazard_pos();
-        let (hx, hy) = (hx >> 8, hy >> 8);
+        let (hx, _hy) = (hx >> 8, hy >> 8);
         // Fight zone: median arena column whose surface is
         // near base_y (ground level; avoids platforms over
         // the arena, e.g. Final Zone).
@@ -2196,13 +2375,24 @@ impl Autopilot {
             return 0;
         }
         if p.airborne {
-            // Just landed a hit: retreat from boss/ball
-            // until grounded (falling back onto the ball
-            // is the common death).
-            if boss.invuln_timer > 10 {
+            // Uncurled launch (spring/seesaw/hurt): body
+            // touch hurts, so clear the body as well as
+            // the hazard.
+            let uncurled = p.height > 14 && p.invincible_timer == 0;
+            if uncurled && (bx - px).abs() < 64 && (by - py).abs() < 72 {
                 return if px < bx { B_L } else { B_R };
             }
-            if (hx - px).abs() < 44 && (hy - py).abs() < 52 {
+            // Just landed a hit (invuln running): the
+            // halved bounce is weak; steer away from the
+            // boss/hazard until grounded so the fall does
+            // not land on the attachment or flame carpet.
+            if boss.invuln_timer > 4 {
+                if hazard_hit(px as f64, py as f64, 6, 16.0) {
+                    return if px < hx { B_L } else { B_R };
+                }
+                return if px < bx { B_L } else { B_R };
+            }
+            if hazard_hit(px as f64, py as f64, 6, 12.0) {
                 return if px < hx { B_L } else { B_R };
             }
             if px < bx - 8 {
@@ -2213,78 +2403,99 @@ impl Autopilot {
             }
             return 0;
         }
+        // Ring safety: with no rings, grab a scattered ring
+        // in the arena before engaging again (but never
+        // stand in a hazard box to do it).
+        if p.rings == 0 && !hazard_hit(px as f64, py as f64, 4, 8.0) {
+            for idx in 0..128 {
+                if let Some(o) = sonic.objects.get(idx) {
+                    if o.alive && (o.id == 0x37 || o.id == 0x25)
+                        && (o.x_px() - px).abs() < 150
+                        && (o.y_px() - py).abs() < 80
+                    {
+                        if o.x_px() < px - 8 {
+                            return B_L;
+                        }
+                        if o.x_px() > px + 8 {
+                            return B_R;
+                        }
+                    }
+                }
+            }
+        }
         // Above the boss (platform over the arena): drop
-        // back to ground level away from the ball; hits
+        // back to ground level away from the hazard; hits
         // come from below.
         if py < by - 48 {
             let safe = fight_x;
-            if (hx - px).abs() < 44 && (hy - py).abs() < 64 {
+            if hazard_hit(px as f64, py as f64, 6, 12.0) {
                 return if px < hx { B_L } else { B_R };
             }
             return if px > safe { B_L } else { B_R };
         }
-        // Grounded: evaluate a jump now. Simulate the arc
-        // (vy -6.5, g 0.219, vx = current gsp clamped) and
-        // boss/ball motion; require body contact with the
-        // ball at least 26px away at contact, and no ball
-        // contact earlier in the arc.
-        let boss_vx: i32 = match zone {
-            0 | 2 => if boss.phase == 0 { -1 } else { 1 },
-            // MZ $73: move phases xvel -+2, wait 0.
-            1 => match boss.phase {
-                0 => -2,
-                2 => 2,
-                _ => 0,
-            },
-            4 => if bx < px { 1 } else { -1 },
-            _ => if boss.phase == 0 { -1 } else { 1 },
-        };
+        // Grounded: evaluate a jump now, steering toward
+        // the boss in the air. Require body contact at
+        // apex/falling (bounce clears upward) and a
+        // hazard-free post-bounce arc.
         let mut good = false;
-        {
+        if boss.invuln_timer == 0 && py > by {
             let mut sx = px as f64;
             let mut sy = py as f64;
             let mut vy = -6.5f64;
-            let vx = (p.gsp as f64 / 256.0).clamp(-4.5, 4.5);
+            let mut vx = (p.gsp as f64 / 256.0).clamp(-4.5, 4.5);
             let mut t = 0;
-            while t < 56 {
+            while t < 64 {
+                // Air steer toward predicted boss x.
+                let (fbx, fby) = boss_at(t);
+                if sx < fbx - 4.0 {
+                    vx = (vx + 0.09375).min(6.0);
+                } else if sx > fbx + 4.0 {
+                    vx = (vx - 0.09375).max(-6.0);
+                }
                 sx += vx;
                 sy += vy;
                 vy += 0.21875;
-                let fbx = bx + boss_vx * t;
-                // Hazard prediction: swing angle +2/frame.
-                let a = (boss.swing_angle as i32 + 2 * t) & 0xFF;
-                let s = if a < 64 {
-                    a * 4
-                } else if a < 192 {
-                    512 - a * 4
-                } else {
-                    a * 4 - 1024
-                };
-                // MZ hazard is the $74 flame (fixed x,
-                // falling; hx=-10000 while hovering),
-                // not a swinging ball (v142).
-                let (fhx, fhy) = if zone == 1 {
-                    (hx, hy + 3 * t)
-                } else {
-                    (fbx + s * 56 / 512, by + 56 - s.abs() * 24 / 256)
-                };
-                let ball_d2 = (sx - fhx as f64).powi(2) + (sy - fhy as f64).powi(2);
-                if ball_d2 < 24.0 * 24.0 {
-                    break; // would touch the ball first
+                t += 1;
+                if hazard_hit(sx, sy, t, 2.0) {
+                    break; // hazard first: hurt, no hit
                 }
-                let body_d = (sx - fbx as f64).abs() < 26.0
-                    && (sy - by as f64).abs() < 26.0;
-                if body_d && ball_d2 > 30.0 * 30.0 {
-                    good = true;
+                let body = (sx - fbx).abs() <= 32.0
+                    && (sy - fby).abs() <= 35.0;
+                if body {
+                    if vy < -1.5 {
+                        break; // rising hit: bounce slams down
+                    }
+                    // Post-bounce: vx,vy negated+halved,
+                    // steer away, gravity; must clear all
+                    // hazard boxes until back at ground.
+                    let (mut qx, mut qy) = (sx, sy);
+                    let (mut qvx, mut qvy) = (-vx / 2.0, -vy / 2.0);
+                    let away = if sx < fbx { -1.0 } else { 1.0 };
+                    let mut clear = true;
+                    let mut u = 0;
+                    while u < 48 {
+                        qvx = (qvx + away * 0.09375).clamp(-6.0, 6.0);
+                        qx += qvx;
+                        qy += qvy;
+                        qvy += 0.21875;
+                        u += 1;
+                        if hazard_hit(qx, qy, t + u, 2.0) {
+                            clear = false;
+                            break;
+                        }
+                        if qvy > 0.0 && qy >= py as f64 {
+                            break;
+                        }
+                    }
+                    good = clear;
                     break;
                 }
                 if vy > 0.0 && sy > py as f64 {
                     break;
                 }
-                t += 1;
             }
         }
-        if good && boss.invuln_timer == 0 && py > by {
+        if good {
             let bits = if bx > px + 16 {
                 B_R
             } else if bx < px - 16 {
@@ -2294,12 +2505,29 @@ impl Autopilot {
             };
             return self.jump(bits, 16);
         }
-        // Positioning: shadow the boss at a safe offset,
-        // fleeing the ball when it swings low near us.
-        if (hx - px).abs() < 44 && hy > py - 52 {
-            return if px < hx { B_L } else { B_R };
+        // Positioning: shadow the boss at a safe offset on
+        // the side away from the hazard, fleeing any
+        // hazard box (incl. MZ flame carpet) underfoot.
+        if hazard_hit(px as f64, py as f64, 8, 14.0) {
+            // Flee toward the arena side with more room.
+            let left_room = px - (boss.arena_left >> 8);
+            let right_room = (boss.arena_right >> 8) - px;
+            return if hx <= px {
+                if right_room > 48 { B_R } else { B_L }
+            } else if left_room > 48 {
+                B_L
+            } else {
+                B_R
+            };
         }
-        let target = (bx - boss_vx * 56).clamp(fight_x - 192, fight_x + 192);
+        let boss_vx: i32 = match zone {
+            1 => (boss.xvel >> 8).clamp(-2, 2),
+            4 => if bx < px { 1 } else { -1 },
+            _ => if boss.phase == 0 { -1 } else { 1 },
+        };
+        let side = if hx < bx { 1 } else { -1 };
+        let target = (bx + side * 72 - boss_vx * 24)
+            .clamp(fight_x - 224, fight_x + 224);
         if px < target - 10 {
             return B_R;
         }
@@ -2890,16 +3118,20 @@ fn plan_score(
             score += 50000.0;
         }
     }
+    // Boss hits landed: initial count is 16 in Final
+    // Zone (ROM $21=$10), 8 elsewhere (v169 batch 4b;
+    // the old flat 8 gave FZ's first 8 hits no credit).
+    let boss_initial: i32 = if s.flow.zone == 6 { 16 } else { 8 };
     if let Some(boss) = &s.boss {
         if goal_kind == 1 || boss.state <= 1 {
-            score += (8 - boss.hits_left as i32).max(0) as f64 * 6000.0;
+            score += (boss_initial - boss.hits_left as i32).max(0) as f64 * 6000.0;
             if boss.state >= 2 {
                 score += 30000.0;
             }
         }
     }
     if node.boss_min_hits < 99 {
-        score += (8 - node.boss_min_hits).max(0) as f64 * 6000.0;
+        score += (boss_initial - node.boss_min_hits).max(0) as f64 * 6000.0;
         if node.boss_min_hits == 0 {
             score += 30000.0;
         }
@@ -9752,7 +9984,7 @@ pub fn run_planner5(args: &Args, mut sonic: Sonic) {
             // replan-c: boss hits dominate capsule nav
             // (LZ3 boss hovers east of the capsule; the
             // old past-goal penalty kept lineages west).
-            pr -= (8 - boss_min).max(0) as f64 * 7000.0;
+            pr -= ((if sonic.flow.zone == 6 { 16 } else { 8 }) - boss_min).max(0) as f64 * 7000.0;
             if boss_min == 0 {
                 pr -= 12000.0;
             }

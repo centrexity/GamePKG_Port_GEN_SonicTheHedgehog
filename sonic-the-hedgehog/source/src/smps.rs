@@ -3,28 +3,48 @@
 // behaviour. This is a sequencer for the documented byte format, not a
 // translation of the original driver assembly and not CPU emulation.
 //
-// Documented format relied on (verified via web references, 2026-12-21;
-// Sonic Retro / Sega Retro SMPS pages and SMPS research summaries):
+// Format behaviour below is ROM-proven against the REV00 driver
+// (v169 lane-C evidence: driver entry $71B4C, coordination-flag
+// jump table $72A64 for E0-F9, song load $71FD2, tempo stall
+// $71B94/$7260C, speedup table $71A94, PSG envelope $72926):
 //   * Music header: voice-table pointer (signed big-endian word, relative
 //     to song start), FM+DAC channel count, PSG channel count, tempo
 //     divider (dividing timing), main tempo. Then FM channel entries
 //     (4 bytes: data pointer word relative to song start, transpose,
 //     volume), then PSG entries (6 bytes: pointer, transpose, volume,
-//     voice/envelope, detune/unused). With 6 FM+DAC channels the first
-//     entry is the DAC track and the rest are FM1-5; 7 means DAC + FM1-6.
+//     byte+4 read-and-discarded, byte+5 PSG envelope index; detune
+//     starts at 0). With 6 FM+DAC channels the first entry is the DAC
+//     track and the rest are FM1-5; 7 means DAC + FM1-6.
+//   * Tempo: music tracks tick every frame. A tempo counter (init =
+//     tempo at load / on EA / on speedup swap) decrements per frame;
+//     on reaching 0 it reloads and that frame's duration decrement is
+//     cancelled for every music track (1 stall frame per `tempo`).
+//     Effective frames per duration unit = divider*tempo/(tempo-1).
+//     SFX tracks are never stalled. Speed shoes swap tempo with the
+//     per-song table $71A94 (ids $81-$88: 7,114,115,38,21,8,255,5);
+//     larger tempo = faster (fewer stalls). Tempo 1 stalls every
+//     frame, as in ROM; synthetic songs use 255 for ~no stall.
 //   * Channel stream: 0x01-0x7F duration, 0x80 rest, 0x81-0xDF notes
 //     (0x81 = C0, chromatic, 12 per octave), 0xE0-0xF9 coordination flags.
 //     A note/rest may be followed by a duration byte; otherwise the saved
 //     duration is reused. A lone duration byte holds the current state.
-//   * Coordination flags implemented: E0 pan/AMS/FMS, E1 detune, E2 comm
-//     byte, E3 return, E4 pan-animation (skipped), E5 tempo divider,
-//     E6 volume change, E7 hold/tie next note, E8 note fill, E9 transpose,
-//     EA set tempo, EB tempo divider, EC volume change, ED modulation off,
-//     EE stop track, EF set FM voice / PSG envelope, F0 modulation setup
-//     (wait, speed, delta, steps), F1 modulation on, F2 stop track,
-//     F3 PSG noise mode, F4 fade out, F5 PSG envelope, F6 jump, F7 loop
-//     (index, count, offset), F8 call, F9 return. Jump/call/loop offsets
-//     are signed words relative to the byte after the flag + parameters.
+//   * Coordination flags (all ROM-proven): E0 pan (param OR'd with old
+//     pan&$37), E1 detune, E2 comm byte -> driver RAM (stored, no
+//     game-code reader), E3 return, E4 restore saved driver state +
+//     fade-in (extra-life resume, 0 params), E5 this track's divider,
+//     E6 volume += param with carrier-TL reload, E7 hold/tie next note,
+//     E8 note fill, E9 transpose += param, EA tempo counter+reload =
+//     param, EB divider = param for all music tracks, EC volume +=
+//     param with NO TL reload, ED clear push-block SFX lock ($F02C),
+//     EE stop track, EF set FM voice / PSG envelope, F0 modulation
+//     setup (wait, speed, delta, steps; first leg steps>>1, reload
+//     full steps with delta negated), F1 modulation on (unreachable
+//     in all 19 songs + 49 SFX, implemented as ROM), F2 stop track,
+//     F3 PSG noise (param written raw), F4 modulation OFF (fade-out
+//     is queued command $E0, see fade_out_music), F5 PSG envelope,
+//     F6 jump, F7 loop (index, count, offset), F8 call, F9 write YM
+//     $88/$8C = $0F and continue. Jump/loop/call target =
+//     pos_after_offset - 1 + offset. FA-FF unreachable; stop track.
 //   * FM voices are 25 bytes: feedback/algorithm, then four operator-slot
 //     bytes each for DT/MUL, TL, RS/AR, AM/D1R, D2R, SL/RR, in hardware
 //     register-slot order (op1, op3, op2, op4). Channel volume is added
@@ -38,15 +58,18 @@
 //     All 49 ROM SFX have entry byte 0 = 0x80.
 //
 // Honest caveats:
-//   * // UNVERIFIED: exact semantics of E2/E4/EC/ED/EE/F1/F4 in the Sonic 1
-//     driver specifically; they are implemented as documented for the
-//     SMPS family / as no-ops where noted. Unknown flags (incl. FA-FF,
-//     which Sonic 1 does not use) stop the track rather than panicking.
-//   * // UNVERIFIED: main-tempo model. Implemented as "one sequencer tick
-//     every `tempo` frames, durations multiplied by the tempo divider",
-//     which matches Sonic 1's small tempo values (smaller = faster).
-//   * // UNVERIFIED: order of the last two PSG header bytes (voice vs
-//     detune) and the SFX header pad byte.
+//   * E4 restore re-loads voices/frequencies for the resumed song but
+//     does not re-key notes (ROM reloads voices/PSG volumes only);
+//     a channel the jingle keyed off stays off until its next note.
+//     With no snapshot (extra-life with nothing playing) E4 stops
+//     the music instead of restoring stale driver RAM as ROM would.
+//   * Fade-out (queued $E0: 40 steps, volume+1 every 4 frames, then
+//     stop) is exposed as fade_out_music(); no guest call site queues
+//     it yet -- game code still stops music immediately. Mapping the
+//     ROM queue sites (start-game, level load) is deferred.
+//   * ED's push-block SFX lock is modelled (set when SFX $A7 is
+//     queued via play_sfx_with_id, cleared by ED), but no guest code
+//     queues $A7 yet, so the lock is currently never set in play.
 //   * PSG volume envelopes and SFX FM voices lived in the original driver,
 //     not in song data. Supply them via set_psg_envelope /
 //     set_sfx_voice_bank; without them PSG notes use flat volume and SFX
@@ -103,6 +126,7 @@ struct Track {
     voice_index: u8,
     detune: i32,
     mod_wait: u32,
+    mod_wait_setup: u32, // F0 wait, restored on each note (ROM $71D70)
     mod_speed: u32,
     mod_delta: i32,
     mod_steps: u32,
@@ -114,8 +138,9 @@ struct Track {
     loop_counters: [u8; 8],
     stack: Vec<usize>,
     current_note: i32, // note byte, -1 = rest/none
-    env_index: u8,
+    env_index: u8, // 0 = no envelope; else table[env_index - 1]
     env_pos: usize,
+    env_offset: i32, // current envelope attenuation offset (signed)
     noise_mode: bool,
 }
 
@@ -126,11 +151,78 @@ impl Track {
             hw: 0, pos: 0, transpose: 0, volume: 0, divider: 1,
             duration_left: 0, saved_duration: 1, note_fill: 0, fill_left: -1,
             hold_next: false, playing: false, pan: 0xC0, voice_index: 0,
-            detune: 0, mod_wait: 0, mod_speed: 1, mod_delta: 0, mod_steps: 0,
+            detune: 0, mod_wait: 0, mod_wait_setup: 0, mod_speed: 1,
+            mod_delta: 0, mod_steps: 0,
             mod_counter: 0, mod_val: 0, mod_dir: 1, mod_steps_left: 0,
             mod_active: false, loop_counters: [0; 8], stack: Vec::new(),
-            current_note: -1, env_index: 0, env_pos: 0, noise_mode: false,
+            current_note: -1, env_index: 0, env_pos: 0, env_offset: 0,
+            noise_mode: false,
         }
+    }
+}
+
+fn clone_track(t: &Track) -> Track {
+    Track {
+        data: t.data.clone(),
+        voice_offset: t.voice_offset,
+        is_sfx: t.is_sfx,
+        kind: t.kind,
+        hw: t.hw,
+        pos: t.pos,
+        transpose: t.transpose,
+        volume: t.volume,
+        divider: t.divider,
+        duration_left: t.duration_left,
+        saved_duration: t.saved_duration,
+        note_fill: t.note_fill,
+        fill_left: t.fill_left,
+        hold_next: t.hold_next,
+        playing: t.playing,
+        pan: t.pan,
+        voice_index: t.voice_index,
+        detune: t.detune,
+        mod_wait: t.mod_wait,
+        mod_wait_setup: t.mod_wait_setup,
+        mod_speed: t.mod_speed,
+        mod_delta: t.mod_delta,
+        mod_steps: t.mod_steps,
+        mod_counter: t.mod_counter,
+        mod_val: t.mod_val,
+        mod_dir: t.mod_dir,
+        mod_steps_left: t.mod_steps_left,
+        mod_active: t.mod_active,
+        loop_counters: t.loop_counters,
+        stack: t.stack.clone(),
+        current_note: t.current_note,
+        env_index: t.env_index,
+        env_pos: t.env_pos,
+        env_offset: t.env_offset,
+        noise_mode: t.noise_mode,
+    }
+}
+
+/// Driver state saved when the extra-life jingle ($88) starts and
+/// restored by its E4 flag (ROM $72008 save / $72B14 restore).
+struct SavedMusic {
+    tracks: Vec<Track>,
+    voice_table: Vec<u8>,
+    song_id: u8,
+    tempo: u8,
+    tempo_counter: u8,
+    normal_tempo: u8,
+    speedup: bool,
+}
+
+#[cfg(feature = "dev-tools")]
+fn clone_saved(s: &SavedMusic) -> SavedMusic {
+    SavedMusic {
+        tracks: s.tracks.iter().map(clone_track).collect(),
+        voice_table: s.voice_table.clone(),
+        song_id: s.song_id,
+        tempo: s.tempo,
+        tempo_counter: s.tempo_counter,
+        normal_tempo: s.normal_tempo,
+        speedup: s.speedup,
     }
 }
 
@@ -140,13 +232,16 @@ pub struct Smps {
     music_playing: bool,
     sfx_playing: bool,
     sfx_priority: u8,
-    tempo: u8,
-    tempo_counter: u8,
-    /// ROM $E2/$E3 speed-shoes music speedup (v137):
-    /// set on shoes monitor, cleared on timer expiry.
-    /// Magnitude provisional (tempo interval -1, min 1)
-    /// pending Z80 driver decode; direction exact.
+    tempo: u8,         // stall reload value (ROM $F002)
+    tempo_counter: u8, // frames until next stall (ROM $F001)
+    normal_tempo: u8,  // song tempo at load (ROM $F028)
+    song_id: u8,       // ROM music id $81-$93, 0 = synthetic/unknown
+    /// ROM $E2/$E3 speed-shoes speedup: tempo swaps between
+    /// normal_tempo and the $71A94 table value for song_id.
     speedup: bool,
+    saved: Option<SavedMusic>, // extra-life snapshot for E4
+    restore_pending: bool,     // E4 hit; restore after this track tick
+    push_sfx_lock: bool,       // ROM $F02C, cleared by ED
     pending_silence_music: bool,
     pending_silence_sfx: bool,
     last_overridden: Vec<(u8, u8)>, // (kind, hw) overridden last frame
@@ -159,6 +254,7 @@ pub struct Smps {
     dac_rate: u32,
     dac_active: bool,
     fading: bool,
+    fade_in: bool, // true: E4 fade-in (40 steps, -1/3f); false: $E0 fade-out (40, +1/4f)
     fade_level: i32,
     fade_counter: u32,
     comm: u8,
@@ -189,9 +285,14 @@ impl Smps {
             music_playing: false,
             sfx_playing: false,
             sfx_priority: 0,
-            tempo: 1,
-            tempo_counter: 0,
+            tempo: 255,
+            tempo_counter: 255,
+            normal_tempo: 255,
+            song_id: 0,
             speedup: false,
+            saved: None,
+            restore_pending: false,
+            push_sfx_lock: false,
             pending_silence_music: false,
             pending_silence_sfx: false,
             last_overridden: Vec::new(),
@@ -204,6 +305,7 @@ impl Smps {
             dac_rate: 11025,
             dac_active: false,
             fading: false,
+            fade_in: false,
             fade_level: 0,
             fade_counter: 0,
             comm: 0,
@@ -238,9 +340,11 @@ impl Smps {
         self.sfx_voice_bank = data;
     }
 
-    /// Supply a PSG volume envelope: attenuation offsets added per tick,
-    /// 0x80 = hold/end, 0x81 = loop to start. (Driver-resident data in
-    /// the original; format here is this port's own convention.)
+    /// Supply a PSG volume envelope under its stream id: id 0 means
+    /// no envelope and is never looked up; ROM envelope i (table
+    /// $719A8) is registered under id i+1. Bytes are signed
+    /// attenuation offsets, one per frame; 0x80 = hold (position
+    /// stays, no volume write).
     pub fn set_psg_envelope(&mut self, id: u8, data: Vec<u8>) {
         for entry in self.psg_envelopes.iter_mut() {
             if entry.0 == id {
@@ -252,6 +356,14 @@ impl Smps {
     }
 
     pub fn play_music(&mut self, data: &[u8]) -> Result<(), &'static str> {
+        self.play_music_with_id(data, 0)
+    }
+
+    /// Play a song with its ROM music id ($81-$93; 0 = unknown).
+    /// Starting the extra-life jingle ($88) snapshots the playing
+    /// song first (only if no snapshot is held, ROM $72008) so its
+    /// E4 flag can resume it with a fade-in.
+    pub fn play_music_with_id(&mut self, data: &[u8], song_id: u8) -> Result<(), &'static str> {
         if data.len() < 6 {
             return Err("music header truncated");
         }
@@ -306,14 +418,25 @@ impl Smps {
             t.divider = divider;
             t.transpose = data[entry + 2] as i8 as i32;
             t.volume = data[entry + 3] as i32;
-            t.env_index = data[entry + 4];
-            t.voice_index = data[entry + 4];
-            // entry+5: detune/unused (UNVERIFIED order); stored as detune.
-            t.detune = data[entry + 5] as i8 as i32;
+            // entry+4 is read and discarded by the ROM loader
+            // ($72148); entry+5 is the envelope index. Detune = 0.
+            t.env_index = data[entry + 5];
+            t.voice_index = data[entry + 5];
             t.playing = true;
             tracks.push(t);
         }
 
+        if song_id == 0x88 && self.music_playing && self.saved.is_none() {
+            self.saved = Some(SavedMusic {
+                tracks: self.music_tracks.iter().map(clone_track).collect(),
+                voice_table: self.music_voice_table.clone(),
+                song_id: self.song_id,
+                tempo: self.tempo,
+                tempo_counter: self.tempo_counter,
+                normal_tempo: self.normal_tempo,
+                speedup: self.speedup,
+            });
+        }
         if self.music_playing {
             self.pending_silence_music = true;
         }
@@ -324,14 +447,52 @@ impl Smps {
         };
         self.music_tracks = tracks;
         self.music_playing = true;
+        self.song_id = song_id;
+        self.normal_tempo = tempo;
         self.tempo = tempo;
-        self.tempo_counter = 0;
+        self.tempo_counter = tempo;
+        if self.speedup {
+            if let Some(fast) = Self::speedup_tempo(song_id) {
+                self.tempo = fast;
+                self.tempo_counter = fast;
+            }
+        }
         self.fading = false;
+        self.fade_in = false;
         self.fade_level = 0;
+        self.fade_counter = 0;
         Ok(())
     }
 
+    /// Speed-shoes tempo for a song id (ROM table $71A94, ids
+    /// $81-$88). Beyond $88 ROM reads music-index bytes; shoes are
+    /// unreachable there, so no speedup is applied.
+    fn speedup_tempo(song_id: u8) -> Option<u8> {
+        const TABLE: [u8; 8] = [7, 114, 115, 38, 21, 8, 255, 5];
+        if (0x81..=0x88).contains(&song_id) {
+            Some(TABLE[(song_id - 0x81) as usize])
+        } else {
+            None
+        }
+    }
+
+    pub fn song_id(&self) -> u8 {
+        self.song_id
+    }
+
     pub fn play_sfx(&mut self, data: &[u8], priority: u8) -> Result<(), &'static str> {
+        self.play_sfx_with_id(data, priority, 0)
+    }
+
+    /// Play an SFX with its ROM id ($A0-$D0; 0 = unknown). Queueing
+    /// the push-block SFX $A7 sets the lock (ROM $F02C via $721F4)
+    /// that its stream's ED flag clears at the end.
+    pub fn play_sfx_with_id(
+        &mut self,
+        data: &[u8],
+        priority: u8,
+        sfx_id: u8,
+    ) -> Result<(), &'static str> {
         if data.len() < 4 {
             return Err("sfx header truncated");
         }
@@ -382,13 +543,36 @@ impl Smps {
         self.sfx_tracks = tracks;
         self.sfx_playing = true;
         self.sfx_priority = priority;
+        if sfx_id == 0xA7 {
+            self.push_sfx_lock = true;
+        }
         Ok(())
+    }
+
+    pub fn push_sfx_lock(&self) -> bool {
+        self.push_sfx_lock
     }
 
     pub fn stop_music(&mut self) {
         self.music_playing = false;
         self.pending_silence_music = true;
         self.fading = false;
+        self.fade_in = false;
+        self.fade_level = 0;
+        self.song_id = 0;
+        self.saved = None;
+    }
+
+    /// Queued fade-out command $E0 (ROM $724E6): 40 steps of
+    /// volume+1 every 4 frames, then stop-all music. Not a stream
+    /// flag -- F4 is modulation off. No guest call site queues
+    /// this yet (see header caveats).
+    pub fn fade_out_music(&mut self) {
+        if self.music_playing {
+            self.fading = true;
+            self.fade_in = false;
+            self.fade_counter = 0;
+        }
     }
 
     pub fn stop_all(&mut self) {
@@ -397,18 +581,29 @@ impl Smps {
         self.pending_silence_sfx = true;
     }
 
-    /// Set main tempo: one sequencer tick every `tempo` frames, so a
-    /// smaller value is faster. Speed-shoes handling in the game passes a
-    /// reduced tempo here and restores the song tempo afterwards. 0 is
-    /// treated as 1. A song's EA flag can also change tempo mid-stream.
+    /// Set the stall tempo directly (counter and reload, as EA):
+    /// one stall frame per `tempo` frames, so larger is faster.
+    /// 0 is treated as 1 (stall every frame, as ROM would).
     pub fn set_tempo(&mut self, tempo: u8) {
         self.tempo = tempo.max(1);
-        self.tempo_counter = 0;
+        self.tempo_counter = self.tempo;
     }
 
-    /// ROM $E2 (true) / $E3 (false) speedup command.
+    /// ROM $E2 (true) / $E3 (false) speed-shoes command: swap the
+    /// stall tempo between the song's normal tempo and its $71A94
+    /// speedup tempo, resetting the counter with it ($72624).
+    /// Songs outside $81-$88 have no table entry; tempo is left.
     pub fn set_speedup(&mut self, on: bool) {
         self.speedup = on;
+        if on {
+            if let Some(fast) = Self::speedup_tempo(self.song_id) {
+                self.tempo = fast;
+                self.tempo_counter = fast;
+            }
+        } else {
+            self.tempo = self.normal_tempo;
+            self.tempo_counter = self.normal_tempo;
+        }
     }
 
     pub fn speedup(&self) -> bool {
@@ -476,49 +671,72 @@ impl Smps {
             }
         }
 
-        // Fade-out progression (F4 flag).
+        // Fade progression: fade-out ($E0) 40 steps +1/4f then
+        // stop; fade-in (E4 restore) 40 steps -1/3f to full volume.
         if self.fading && self.music_playing {
             self.fade_counter += 1;
-            if self.fade_counter >= 4 {
+            let step_frames = if self.fade_in { 3 } else { 4 };
+            if self.fade_counter >= step_frames {
                 self.fade_counter = 0;
-                self.fade_level += 1;
-                if self.fade_level >= 64 {
-                    self.stop_music();
-                    return;
+                if self.fade_in {
+                    self.fade_level -= 1;
+                    if self.fade_level <= 0 {
+                        self.fade_level = 0;
+                        self.fading = false;
+                        self.fade_in = false;
+                    }
+                    self.apply_fade(ym, psg);
+                } else {
+                    self.fade_level += 1;
+                    if self.fade_level >= 40 {
+                        self.stop_music();
+                        return;
+                    }
+                    self.apply_fade(ym, psg);
                 }
-                self.apply_fade(ym, psg);
             }
         }
 
         let overridden = self.overridden_set();
 
-        // Music ticks every `tempo` frames; SFX ticks every frame.
-        self.tempo_counter = self.tempo_counter.saturating_add(1);
-        let interval = if self.speedup {
-            self.tempo.saturating_sub(1).max(1)
-        } else {
-            self.tempo
-        };
-        let music_tick = self.tempo_counter >= interval;
-        if music_tick {
-            self.tempo_counter = 0;
-            if self.music_playing {
-                for i in 0..self.music_tracks.len() {
-                    let mut t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
-                    let suppressed = overridden.contains(&(t.kind, t.hw));
-                    self.tick_track(&mut t, ym, psg, suppressed);
-                    self.music_tracks[i] = t;
+        // Tempo stall (ROM $71B94): counter decrements per frame;
+        // on expiry it reloads and every music track's duration
+        // decrement is cancelled that frame. Other per-frame
+        // timers (note fill, modulation, envelope) still run.
+        // SFX tracks tick every frame, never stalled.
+        let mut stall = false;
+        if self.music_playing {
+            self.tempo_counter = self.tempo_counter.saturating_sub(1);
+            if self.tempo_counter == 0 {
+                self.tempo_counter = self.tempo.max(1);
+                stall = true;
+            }
+            for i in 0..self.music_tracks.len() {
+                let mut t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+                let suppressed = overridden.contains(&(t.kind, t.hw));
+                self.tick_track(&mut t, ym, psg, suppressed, stall);
+                if self.restore_pending {
+                    // E4 unwound the track update (ROM $72B14):
+                    // the jingle track is discarded, the saved
+                    // song resumes, remaining tracks tick next frame.
+                    self.restore_pending = false;
+                    self.restore_saved(ym, psg);
+                    break;
                 }
-                if self.music_tracks.iter().all(|t| !t.playing) && !self.music_tracks.is_empty() {
-                    self.music_playing = false;
-                }
+                self.music_tracks[i] = t;
+            }
+            if self.music_playing
+                && !self.music_tracks.is_empty()
+                && self.music_tracks.iter().all(|t| !t.playing)
+            {
+                self.music_playing = false;
             }
         }
 
         if self.sfx_playing {
             for i in 0..self.sfx_tracks.len() {
                 let mut t = std::mem::replace(&mut self.sfx_tracks[i], Track::dummy());
-                self.tick_track(&mut t, ym, psg, false);
+                self.tick_track(&mut t, ym, psg, false, false);
                 self.sfx_tracks[i] = t;
             }
             if self.sfx_tracks.iter().all(|t| !t.playing) {
@@ -561,6 +779,55 @@ impl Smps {
                 match t.kind {
                     KIND_FM => self.load_voice(&t, ym),
                     KIND_PSG => self.write_psg_volume(&t, psg),
+                    _ => {}
+                }
+            }
+            self.music_tracks[i] = t;
+        }
+    }
+
+    /// E4: restore the snapshot taken when $88 started and fade
+    /// in (40 steps, volume-1 every 3 frames; ROM $72B14/$7267C).
+    /// No snapshot: stop the music rather than restore stale RAM.
+    fn restore_saved(&mut self, ym: &mut Ym2612, psg: &mut Psg) {
+        let saved = match self.saved.take() {
+            Some(s) => s,
+            None => {
+                self.stop_music();
+                return;
+            }
+        };
+        self.music_tracks = saved.tracks;
+        self.music_voice_table = saved.voice_table;
+        self.song_id = saved.song_id;
+        self.tempo = saved.tempo;
+        self.tempo_counter = saved.tempo_counter;
+        self.normal_tempo = saved.normal_tempo;
+        self.speedup = saved.speedup;
+        self.music_playing = true;
+        self.fading = true;
+        self.fade_in = true;
+        self.fade_level = 40;
+        self.fade_counter = 0;
+        // Reload voices/volumes at the faded level and rewrite
+        // current-note frequencies; no re-key (ROM reloads only).
+        let overridden = self.overridden_set();
+        for i in 0..self.music_tracks.len() {
+            let t = std::mem::replace(&mut self.music_tracks[i], Track::dummy());
+            if t.playing && !overridden.contains(&(t.kind, t.hw)) {
+                match t.kind {
+                    KIND_FM => {
+                        self.load_voice(&t, ym);
+                        if t.current_note >= 0x81 {
+                            self.write_fm_freq(&t, ym, t.current_note as u8);
+                        }
+                    }
+                    KIND_PSG => {
+                        if t.current_note >= 0x81 {
+                            self.write_psg_freq(&t, psg, t.current_note as u8);
+                        }
+                        self.write_psg_volume(&t, psg);
+                    }
                     _ => {}
                 }
             }
@@ -664,30 +931,24 @@ impl Smps {
         psg.write(((period >> 4) & 0x3F) as u8);
     }
 
-    fn psg_env_offset(&self, t: &Track) -> i32 {
+    /// Envelope bytes for a track, or None: index 0 = no envelope
+    /// (ROM $72926), else table[env_index - 1], registered under
+    /// id env_index.
+    fn psg_envelope(&self, t: &Track) -> Option<&[u8]> {
+        if t.env_index == 0 {
+            return None;
+        }
         for (id, env) in self.psg_envelopes.iter() {
             if *id == t.env_index && !env.is_empty() {
-                // Terminator 0x80 holds the previous offset
-                // (does not jump back to base); 0x81 loops.
-                let mut i = t.env_pos.min(env.len() - 1);
-                loop {
-                    let v = env[i];
-                    if v < 0x80 {
-                        return v as i32;
-                    }
-                    if i == 0 {
-                        return 0;
-                    }
-                    i -= 1;
-                }
+                return Some(env);
             }
         }
-        0
+        None
     }
 
     fn write_psg_volume(&self, t: &Track, psg: &mut Psg) {
         let fade = if t.is_sfx { 0 } else { self.fade_level / 4 };
-        let att = (t.volume + self.psg_env_offset(t) + fade).clamp(0, 15) as u8;
+        let att = (t.volume + t.env_offset + fade).clamp(0, 15) as u8;
         if t.noise_mode {
             psg.write(0xF0 | att);
         } else {
@@ -712,6 +973,10 @@ impl Smps {
             KIND_PSG => {
                 if !hold {
                     t.env_pos = 0;
+                    t.env_offset = match self.psg_envelope(t) {
+                        Some(env) if env[0] != 0x80 => env[0] as i8 as i32,
+                        _ => 0,
+                    };
                 }
                 self.write_psg_freq(t, psg, note);
                 self.write_psg_volume(t, psg);
@@ -790,7 +1055,14 @@ impl Smps {
         }
     }
 
-    fn tick_track(&mut self, t: &mut Track, ym: &mut Ym2612, psg: &mut Psg, suppressed: bool) {
+    fn tick_track(
+        &mut self,
+        t: &mut Track,
+        ym: &mut Ym2612,
+        psg: &mut Psg,
+        suppressed: bool,
+        stall: bool,
+    ) {
         if !t.playing {
             return;
         }
@@ -815,8 +1087,10 @@ impl Smps {
                             t.mod_steps_left -= 1;
                         }
                         if t.mod_steps_left == 0 {
+                            // ROM $71DF2: negate delta, reload the
+                            // full step count (first leg was >>1).
                             t.mod_dir = -t.mod_dir;
-                            t.mod_steps_left = t.mod_steps * 2;
+                            t.mod_steps_left = t.mod_steps;
                         }
                     }
                     if !suppressed {
@@ -830,25 +1104,28 @@ impl Smps {
                 }
             }
         }
-        // PSG envelope advance.
+        // PSG envelope advance (runs on stall frames too).
+        // $80 = hold: position stays, no volume write. Other
+        // bytes >= $81 are signed offsets.
         if t.kind == KIND_PSG && t.current_note >= 0x81 && !suppressed {
-            let mut advance = false;
-            for (id, env) in self.psg_envelopes.iter() {
-                if *id == t.env_index && t.env_pos < env.len() {
-                    match env[t.env_pos] {
-                        0x80 => {}
-                        0x81 => { t.env_pos = 0; }
-                        _ => { advance = true; }
-                    }
+            let next = match self.psg_envelope(t) {
+                Some(env) if t.env_pos + 1 < env.len() => Some(env[t.env_pos + 1]),
+                _ => None,
+            };
+            if let Some(v) = next {
+                if v != 0x80 {
+                    t.env_pos += 1;
+                    t.env_offset = v as i8 as i32;
+                    self.write_psg_volume(t, psg);
                 }
-            }
-            if advance {
-                t.env_pos += 1;
-                self.write_psg_volume(t, psg);
             }
         }
 
+        // Duration decrement, cancelled on tempo-stall frames.
         if t.duration_left > 0 {
+            if stall {
+                return;
+            }
             t.duration_left -= 1;
             if t.duration_left > 0 {
                 return;
@@ -900,11 +1177,14 @@ impl Smps {
                         return;
                     }
                     t.current_note = byte as i32;
-                    // Reset modulation phase for the new note (setup kept).
+                    // Reset modulation for the new note (ROM
+                    // $71D70: wait/speed/delta restored; first
+                    // excursion leg is steps>>1).
                     t.mod_val = 0;
                     t.mod_counter = 0;
                     t.mod_dir = 1;
-                    t.mod_steps_left = t.mod_steps;
+                    t.mod_wait = t.mod_wait_setup;
+                    t.mod_steps_left = t.mod_steps >> 1;
                     if t.kind == KIND_DAC {
                         if !suppressed {
                             self.start_dac(byte, ym);
@@ -942,13 +1222,14 @@ impl Smps {
         };
         match flag {
             0xE0 => {
-                // Pan / AMS / FMS.
+                // Pan: param OR'd with old pan&$37 (AMS/FMS kept);
+                // PSG tracks: no-op in ROM.
                 match param(t) {
                     Some(v) => {
-                        t.pan = v;
+                        t.pan = v | (t.pan & 0x37);
                         if t.kind == KIND_FM && !suppressed {
                             let port = if t.hw < 3 { 0 } else { 1 };
-                            ym.write(port, 0xB4 + (t.hw % 3), v);
+                            ym.write(port, 0xB4 + (t.hw % 3), t.pan);
                         }
                     }
                     None => { self.stop_track(t, ym, psg, suppressed); return false; }
@@ -959,41 +1240,41 @@ impl Smps {
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
             0xE2 => match param(t) {
-                // Communication byte (game-visible in the original).
+                // Communication byte -> driver RAM $F007 (loop
+                // marker, always $01 in data; no game reader).
                 Some(v) => self.comm = v,
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
-            0xE3 | 0xF9 => {
-                // Return from call. (E3 in Sonic 1; F9 in later drivers --
-                // both accepted. UNVERIFIED which Sonic 1 uses.)
+            0xE3 => {
+                // Return from F8 call.
                 match t.stack.pop() {
                     Some(pos) => t.pos = pos,
                     None => { self.stop_track(t, ym, psg, suppressed); return false; }
                 }
             }
             0xE4 => {
-                // Pan animation in some SMPS variants: 1 param if zero,
-                // else 5. Skipped here. UNVERIFIED for Sonic 1.
-                match param(t) {
-                    Some(0) => {}
-                    Some(_) => {
-                        for _ in 0..4 {
-                            if param(t).is_none() {
-                                self.stop_track(t, ym, psg, suppressed);
-                                return false;
-                            }
-                        }
-                    }
-                    None => { self.stop_track(t, ym, psg, suppressed); return false; }
-                }
+                // Restore saved driver state + fade-in (extra-life
+                // resume), 0 params; unwinds the track update.
+                // Handled by update_frame after this tick.
+                self.restore_pending = true;
+                return false;
             }
-            0xE5 | 0xEB => match param(t) {
+            0xE5 => match param(t) {
                 Some(v) => t.divider = (v as u32).max(1),
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
-            0xE6 | 0xEC => match param(t) {
-                // Volume change: signed delta added to attenuation.
-                // UNVERIFIED: sign convention in Sonic 1.
+            0xEB => match param(t) {
+                // Divider = param for ALL music tracks (ROM $72BD0).
+                Some(v) => {
+                    t.divider = (v as u32).max(1);
+                    for m in self.music_tracks.iter_mut() {
+                        m.divider = (v as u32).max(1);
+                    }
+                }
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xE6 => match param(t) {
+                // Volume += signed param, carrier TLs reloaded now.
                 Some(v) => {
                     t.volume = (t.volume + (v as i8 as i32)).clamp(-32, 127);
                     if !suppressed {
@@ -1003,6 +1284,14 @@ impl Smps {
                             _ => {}
                         }
                     }
+                }
+                None => { self.stop_track(t, ym, psg, suppressed); return false; }
+            },
+            0xEC => match param(t) {
+                // Volume += signed param, NO TL reload: applies at
+                // the next voice load / note (ROM $72BE6).
+                Some(v) => {
+                    t.volume = (t.volume + (v as i8 as i32)).clamp(-32, 127);
                 }
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
@@ -1018,17 +1307,22 @@ impl Smps {
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
             0xEA => match param(t) {
+                // Tempo counter AND reload = param (ROM $72BC6).
                 Some(v) => {
                     if !t.is_sfx {
                         self.tempo = v.max(1);
+                        self.tempo_counter = self.tempo;
                     }
                 }
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
             0xED => {
-                t.mod_active = false; // modulation off (UNVERIFIED)
+                // Clear push-block SFX lock $F02C (ROM $72BEE).
+                self.push_sfx_lock = false;
             }
             0xEE | 0xF2 => {
+                // Stop track (EE also restores the overridden
+                // channel in ROM; guest restore runs per frame).
                 self.stop_track(t, ym, psg, suppressed);
                 return false;
             }
@@ -1052,26 +1346,31 @@ impl Smps {
                     }
                 }
                 t.mod_wait = p[0] as u32;
+                t.mod_wait_setup = p[0] as u32;
                 t.mod_speed = (p[1] as u32).max(1);
                 t.mod_delta = p[2] as i8 as i32;
                 t.mod_steps = p[3] as u32;
-                t.mod_steps_left = t.mod_steps;
+                // First excursion leg is steps>>1 (ROM $72D30).
+                t.mod_steps_left = t.mod_steps >> 1;
                 t.mod_val = 0;
                 t.mod_counter = 0;
                 t.mod_dir = 1;
                 t.mod_active = true;
             }
             0xF1 => {
-                t.mod_active = true; // modulation on (UNVERIFIED)
+                // Modulation on. Unreachable in all ROM streams;
+                // implemented as ROM $72D52 anyway.
+                t.mod_active = true;
             }
             0xF3 => match param(t) {
-                // PSG noise mode: low 3 bits = white/rate select.
+                // PSG noise: param stored and written raw
+                // ($E7-form in data; ROM $72E06).
                 Some(v) => {
                     if t.kind == KIND_PSG {
                         t.noise_mode = true;
                         t.hw = 2;
                         if !suppressed {
-                            psg.write(0xE0 | (v & 0x07));
+                            psg.write(v);
                             self.write_psg_volume(t, psg);
                         }
                     }
@@ -1079,27 +1378,39 @@ impl Smps {
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
             0xF4 => {
-                // Fade out (UNVERIFIED flag assignment for Sonic 1).
-                if !t.is_sfx {
-                    self.fading = true;
-                    self.fade_counter = 0;
+                // Modulation off (ROM $72E20). Fade-out is the
+                // queued $E0 command, not a stream flag.
+                t.mod_active = false;
+            }
+            0xF9 => {
+                // Write YM $88/$8C = $0F (SL/RR, FM1 slots 2/4)
+                // and continue (ROM $72E64; 1 occ, SYZ FM1).
+                if !suppressed {
+                    ym.write(0, 0x88, 0x0F);
+                    ym.write(0, 0x8C, 0x0F);
                 }
             }
             0xF5 => match param(t) {
+                // PSG envelope index = param (0 = none).
                 Some(v) => {
                     t.env_index = v;
                     t.env_pos = 0;
+                    t.env_offset = match self.psg_envelope(t) {
+                        Some(env) if env[0] != 0x80 => env[0] as i8 as i32,
+                        _ => 0,
+                    };
                 }
                 None => { self.stop_track(t, ym, psg, suppressed); return false; }
             },
             0xF6 | 0xF8 => {
-                // Jump / call: signed word relative to after the flag.
+                // Jump / call: target = pos_after_offset - 1 + offset
+                // (ROM $72E2C/$72E52).
                 let off = match read_be_i16(&t.data, t.pos) {
                     Some(v) => v,
                     None => { self.stop_track(t, ym, psg, suppressed); return false; }
                 };
                 t.pos += 2;
-                let target = match resolve(t.data.len(), t.pos, off) {
+                let target = match resolve(t.data.len(), t.pos - 1, off) {
                     Some(v) => v,
                     None => { self.stop_track(t, ym, psg, suppressed); return false; }
                 };
@@ -1132,7 +1443,8 @@ impl Smps {
                 }
                 t.loop_counters[idx] -= 1;
                 if t.loop_counters[idx] > 0 {
-                    match resolve(t.data.len(), t.pos, off) {
+                    // Loop target = pos_after_offset - 1 + offset.
+                    match resolve(t.data.len(), t.pos - 1, off) {
                         Some(target) => t.pos = target,
                         None => { self.stop_track(t, ym, psg, suppressed); return false; }
                     }
@@ -1153,7 +1465,7 @@ mod tests {
     use super::*;
 
     // Hand-built synthetic song in the documented Sonic 1 SMPS format:
-    //   header: voice ptr, FM count 1, PSG count 1, divider 1, tempo 1
+    //   header: voice ptr, FM count 1, PSG count 1, divider 1, tempo 255
     //   FM entry (4 bytes), PSG entry (6 bytes)
     //   FM stream: EF 00 (voice 0), A4 note 30 ticks, A5 note 30, F6 loop
     //   PSG stream: A4 30, A5 30, F6 loop
@@ -1166,7 +1478,8 @@ mod tests {
         let mut fm: Vec<u8> = vec![0xEF, 0x00, 0xBA, 30, 0xC6, 30, 0xF6, 0, 0];
         let fm_start = header_len;
         let after_f6 = fm_start + fm.len();
-        let off = (fm_start as i32 - after_f6 as i32) as i16;
+        // Jump target = after_offset - 1 + offset.
+        let off = (fm_start as i32 - after_f6 as i32 + 1) as i16;
         fm[7] = (off >> 8) as u8;
         fm[8] = (off & 0xFF) as u8;
         let _ = fm_data;
@@ -1174,7 +1487,7 @@ mod tests {
         let psg_start = fm_start + fm.len();
         let mut psg_stream: Vec<u8> = vec![0xBA, 30, 0xC6, 30, 0xF6, 0, 0];
         let after = psg_start + psg_stream.len();
-        let off2 = (psg_start as i32 - after as i32) as i16;
+        let off2 = (psg_start as i32 - after as i32 + 1) as i16;
         psg_stream[5] = (off2 >> 8) as u8;
         psg_stream[6] = (off2 & 0xFF) as u8;
 
@@ -1184,12 +1497,12 @@ mod tests {
         song.push(1); // FM+DAC count
         song.push(1); // PSG count
         song.push(1); // tempo divider
-        song.push(1); // main tempo (tick every frame)
+        song.push(255); // main tempo (stall 1 frame in 255)
         // FM entry: ptr, transpose 0, volume 0
         song.extend_from_slice(&(fm_start as u16).to_be_bytes());
         song.push(0);
         song.push(0);
-        // PSG entry: ptr, transpose 0, volume 2, envelope 0, detune 0
+        // PSG entry: ptr, transpose 0, volume 2, discarded 0, envelope 0
         song.extend_from_slice(&(psg_start as u16).to_be_bytes());
         song.push(0);
         song.push(2);
@@ -1324,8 +1637,8 @@ mod tests {
         song.extend_from_slice(&(stop_start as u16).to_be_bytes()); // voice ptr (unused)
         song.push(6);
         song.push(0);
-        song.push(1);
-        song.push(1);
+        song.push(1); // divider
+        song.push(255); // tempo (stall 1 in 255)
         song.extend_from_slice(&(dac_start as u16).to_be_bytes());
         song.push(0);
         song.push(0);
@@ -1404,6 +1717,181 @@ mod tests {
         let out2 = run_frames(&mut smps, &mut ym, &mut psg, 10);
         assert!(peak(&out2) > 1000);
     }
+
+    // Minimal one-FM-track song: divider 1, given tempo, stream
+    // placed right after the header, voice table after stream.
+    fn fm_song(tempo: u8, stream: &[u8]) -> Vec<u8> {
+        let stream_start = 6 + 4;
+        let voice_start = stream_start + stream.len();
+        let mut song: Vec<u8> = Vec::new();
+        song.extend_from_slice(&(voice_start as u16).to_be_bytes());
+        song.push(1); // FM count
+        song.push(0); // PSG count
+        song.push(1); // divider
+        song.push(tempo);
+        song.extend_from_slice(&(stream_start as u16).to_be_bytes());
+        song.push(0);
+        song.push(0);
+        song.extend_from_slice(stream);
+        song.extend_from_slice(&DEFAULT_VOICE);
+        song
+    }
+
+    #[test]
+    fn tempo_stall_cancels_one_duration_frame_per_tempo() {
+        // Tempo 3, divider 1: note of duration 2 lasts 3 frames
+        // (frame 3 is the stall), so note 2 starts on frame 4.
+        // Old tick-every-tempo model would start it on frame 7.
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        let song = fm_song(3, &[0xBA, 2, 0xC6, 10, 0xF2]);
+        smps.play_music(&song).unwrap();
+        for _ in 0..3 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps.music_tracks[0].current_note, 0xBA);
+        smps.update_frame(&mut ym, &mut psg);
+        assert_eq!(smps.music_tracks[0].current_note, 0xC6);
+    }
+
+    #[test]
+    fn speedup_swaps_to_table_tempo_and_back() {
+        let mut smps = Smps::new();
+        let song = fm_song(3, &[0xBA, 60, 0xF2]); // GHZ-like tempo 3
+        smps.play_music_with_id(&song, 0x81).unwrap();
+        smps.set_speedup(true);
+        assert_eq!(smps.tempo, 7); // $71A94[$81]
+        assert_eq!(smps.tempo_counter, 7);
+        smps.set_speedup(false);
+        assert_eq!(smps.tempo, 3);
+        assert_eq!(smps.tempo_counter, 3);
+    }
+
+    #[test]
+    fn jump_target_is_after_offset_minus_one_plus_offset() {
+        // Stream: note 1, F6 back to stream start. Offset encodes
+        // target = after_offset - 1 + offset; the old model landed
+        // one byte early (on the header volume byte 0 = duration).
+        let stream_start = 6 + 4;
+        let mut stream: Vec<u8> = vec![0xBA, 1, 0xF6, 0, 0];
+        let after = stream_start + stream.len();
+        let off = (stream_start as i32 - after as i32 + 1) as i16;
+        stream[3] = (off >> 8) as u8;
+        stream[4] = (off & 0xFF) as u8;
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&fm_song(255, &stream)).unwrap();
+        for _ in 0..6 {
+            smps.update_frame(&mut ym, &mut psg);
+            assert_eq!(smps.music_tracks[0].current_note, 0xBA);
+            assert!(smps.music_tracks[0].playing);
+        }
+    }
+
+    #[test]
+    fn f4_is_modulation_off_not_fade_out() {
+        // F0 setup, note, F4, note: modulation turns off, the
+        // music keeps playing at full volume (no fade started).
+        let stream = [
+            0xF0, 0, 1, 1, 4, // wait 0 speed 1 delta 1 steps 4
+            0xBA, 2, 0xF4, 0xC6, 30, 0xF2,
+        ];
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.play_music(&fm_song(255, &stream)).unwrap();
+        smps.update_frame(&mut ym, &mut psg);
+        assert!(smps.music_tracks[0].mod_active);
+        assert_eq!(smps.music_tracks[0].mod_steps_left, 2); // steps>>1
+        for _ in 0..3 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps.music_tracks[0].current_note, 0xC6);
+        assert!(!smps.music_tracks[0].mod_active);
+        assert!(!smps.fading);
+        assert_eq!(smps.fade_level, 0);
+        assert!(smps.music_playing());
+    }
+
+    #[test]
+    fn psg_header_envelope_is_byte5_and_id0_is_none() {
+        // PSG entry: ptr, transpose, volume, byte+4 discarded (9),
+        // byte+5 envelope index 1. Envelope id 1 = [0, 6, $80 hold];
+        // a bogus id-0 envelope must never be looked up.
+        let stream_start = 6 + 6;
+        let stream: [u8; 3] = [0xBA, 60, 0xF2];
+        let voice_start = stream_start + stream.len();
+        let build = |env_index: u8| -> Vec<u8> {
+            let mut song: Vec<u8> = Vec::new();
+            song.extend_from_slice(&(voice_start as u16).to_be_bytes());
+            song.push(0); // FM count
+            song.push(1); // PSG count
+            song.push(1); // divider
+            song.push(255); // tempo
+            song.extend_from_slice(&(stream_start as u16).to_be_bytes());
+            song.push(0); // transpose
+            song.push(2); // volume
+            song.push(9); // byte+4: discarded
+            song.push(env_index); // byte+5: envelope index
+            song.extend_from_slice(&stream);
+            song.extend_from_slice(&DEFAULT_VOICE);
+            song
+        };
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        smps.set_psg_envelope(0, vec![9, 9, 9]);
+        smps.set_psg_envelope(1, vec![0, 6, 0x80]);
+        smps.play_music(&build(1)).unwrap();
+        assert_eq!(smps.music_tracks[0].env_index, 1);
+        assert_eq!(smps.music_tracks[0].detune, 0);
+        for _ in 0..6 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        // Advanced 0 -> 6, then $80 holds at 6.
+        assert_eq!(smps.music_tracks[0].env_offset, 6);
+        assert_eq!(smps.music_tracks[0].env_pos, 1);
+
+        let mut smps2 = Smps::new();
+        smps2.set_psg_envelope(0, vec![9, 9, 9]);
+        smps2.play_music(&build(0)).unwrap();
+        for _ in 0..6 {
+            smps2.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps2.music_tracks[0].env_offset, 0);
+    }
+
+    #[test]
+    fn e4_restores_saved_song_with_fade_in() {
+        let mut smps = Smps::new();
+        let mut ym = Ym2612::new();
+        let mut psg = Psg::new();
+        let level = fm_song(3, &[0xBA, 127, 0xF2]);
+        smps.play_music_with_id(&level, 0x81).unwrap();
+        for _ in 0..5 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        // Extra-life jingle: short note then E4 (0 params; the
+        // bytes after it must not be consumed as parameters).
+        let jingle = fm_song(5, &[0xC6, 2, 0xE4, 0xBA, 60, 0xF2]);
+        smps.play_music_with_id(&jingle, 0x88).unwrap();
+        assert_eq!(smps.song_id(), 0x88);
+        for _ in 0..4 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert_eq!(smps.song_id(), 0x81); // level song resumed
+        assert!(smps.music_playing());
+        assert!(smps.fading && smps.fade_in);
+        assert!(smps.fade_level > 0 && smps.fade_level <= 40);
+        // Fade-in completes: 40 steps x 3 frames.
+        for _ in 0..130 {
+            smps.update_frame(&mut ym, &mut psg);
+        }
+        assert!(!smps.fading);
+        assert_eq!(smps.fade_level, 0);
+    }
 }
 
 // --- dev-tools Clone impls (Task B planner) ---
@@ -1414,41 +1902,7 @@ mod tests {
 #[cfg(feature = "dev-tools")]
 impl Clone for Track {
     fn clone(&self) -> Track {
-        Track {
-            data: self.data.clone(),
-            voice_offset: self.voice_offset.clone(),
-            is_sfx: self.is_sfx.clone(),
-            kind: self.kind.clone(),
-            hw: self.hw.clone(),
-            pos: self.pos.clone(),
-            transpose: self.transpose.clone(),
-            volume: self.volume.clone(),
-            divider: self.divider.clone(),
-            duration_left: self.duration_left.clone(),
-            saved_duration: self.saved_duration.clone(),
-            note_fill: self.note_fill.clone(),
-            fill_left: self.fill_left.clone(),
-            hold_next: self.hold_next.clone(),
-            playing: self.playing.clone(),
-            pan: self.pan.clone(),
-            voice_index: self.voice_index.clone(),
-            detune: self.detune.clone(),
-            mod_wait: self.mod_wait.clone(),
-            mod_speed: self.mod_speed.clone(),
-            mod_delta: self.mod_delta.clone(),
-            mod_steps: self.mod_steps.clone(),
-            mod_counter: self.mod_counter.clone(),
-            mod_val: self.mod_val.clone(),
-            mod_dir: self.mod_dir.clone(),
-            mod_steps_left: self.mod_steps_left.clone(),
-            mod_active: self.mod_active.clone(),
-            loop_counters: self.loop_counters.clone(),
-            stack: self.stack.clone(),
-            current_note: self.current_note.clone(),
-            env_index: self.env_index.clone(),
-            env_pos: self.env_pos.clone(),
-            noise_mode: self.noise_mode.clone(),
-        }
+        clone_track(self)
     }
 }
 #[cfg(feature = "dev-tools")]
@@ -1462,7 +1916,12 @@ impl Clone for Smps {
             sfx_priority: self.sfx_priority.clone(),
             tempo: self.tempo.clone(),
             tempo_counter: self.tempo_counter.clone(),
+            normal_tempo: self.normal_tempo.clone(),
+            song_id: self.song_id.clone(),
             speedup: self.speedup.clone(),
+            saved: self.saved.as_ref().map(clone_saved),
+            restore_pending: self.restore_pending.clone(),
+            push_sfx_lock: self.push_sfx_lock.clone(),
             pending_silence_music: self.pending_silence_music.clone(),
             pending_silence_sfx: self.pending_silence_sfx.clone(),
             last_overridden: self.last_overridden.clone(),
@@ -1475,6 +1934,7 @@ impl Clone for Smps {
             dac_rate: self.dac_rate.clone(),
             dac_active: self.dac_active.clone(),
             fading: self.fading.clone(),
+            fade_in: self.fade_in.clone(),
             fade_level: self.fade_level.clone(),
             fade_counter: self.fade_counter.clone(),
             comm: self.comm.clone(),

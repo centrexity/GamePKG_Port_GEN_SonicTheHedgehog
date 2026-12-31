@@ -113,65 +113,82 @@ pub const DEMO_ROTATION: [(u8, u8); 7] = [
 
 // ---- Cheat code entry (title screen) ------------------------
 //
-// Level select: Up, Down, Left, Right (ring sound), then
-// hold A and press Start. Debug mode: Up, C, Down, C, Left,
-// C, Right, C (ring sound), then A+Start in level select.
-// Documented codes; exact acceptance windows UNVERIFIED.
+// ROM title loop $31B6-$3230 (v169 lane C): one unified
+// mechanism. Each frame pressed&$0F is compared to the
+// table $33AA = Up Down Left Right terminator at progress
+// $FFE4. Match advances; completion fires on the first
+// frame with no direction pressed after Right (terminator
+// match), ring SFX $B5. No acceptance time window; a wrong
+// direction press resets progress to 0 and is NOT
+// re-evaluated as a fresh Up; direction combos fail exact
+// equality; non-direction presses do not disturb progress.
+// C presses are counted separately all title long ($FFE6);
+// at completion tier = (C_count>>1)&3 selects the unlock:
+// 0 level select ($FFE0, A held + Start enters), 1
+// slow-motion/frame-advance in pause ($FFE1), 2 debug
+// ($FFE2, active when A held at level/SS start), 3
+// credits/sound-test specials ($FFE3). The documented
+// U C D C L C R C is tier 2 by C count alone (interleaving
+// not required) and does not unlock level select. The
+// US/EU region next-flag write is not modelled.
 
 pub struct CodeEntry {
-    pub progress: u8, // index into expected sequence
-    pub debug_progress: u8,
+    pub progress: u8, // 0..4 into UDLR, 4 = awaiting release frame
+    pub c_count: u8,
     pub level_select_unlocked: bool,
+    pub slowmo_unlocked: bool,
     pub debug_unlocked: bool,
+    pub credits_unlocked: bool,
 }
 
-const LEVEL_SELECT_CODE: [u8; 4] = [BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT];
-const DEBUG_CODE: [u8; 8] = [
-    BTN_UP, BTN_C, BTN_DOWN, BTN_C, BTN_LEFT, BTN_C, BTN_RIGHT, BTN_C,
-];
+const DIRECTION_CODE: [u8; 4] = [BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT];
 
 impl CodeEntry {
     pub fn new() -> CodeEntry {
         CodeEntry {
             progress: 0,
-            debug_progress: 0,
+            c_count: 0,
             level_select_unlocked: false,
+            slowmo_unlocked: false,
             debug_unlocked: false,
+            credits_unlocked: false,
         }
     }
 
-    // Feed newly-pressed buttons (edge bits) on the title
-    // screen. Returns 1 when level-select code completes
-    // (play ring sound), 2 when debug code completes.
+    // Feed newly-pressed buttons (edge bits) for one title
+    // frame; call every frame, including no-press frames
+    // (completion needs the first no-direction frame).
+    // Returns 1 when the code completes (play ring sound).
     pub fn feed(&mut self, pressed: u8) -> u8 {
-        let mut result: u8 = 0;
-        if pressed != 0 {
-            if pressed == LEVEL_SELECT_CODE[self.progress as usize] {
-                self.progress = self.progress + 1;
-                if self.progress as usize >= LEVEL_SELECT_CODE.len() {
-                    self.level_select_unlocked = true;
-                    self.progress = 0;
-                    result = 1;
+        if pressed & BTN_C != 0 {
+            self.c_count = self.c_count.wrapping_add(1);
+        }
+        let dir = pressed & 0x0F;
+        if self.progress >= 4 {
+            if dir == 0 {
+                let tier = (self.c_count >> 1) & 3;
+                match tier {
+                    0 => self.level_select_unlocked = true,
+                    1 => self.slowmo_unlocked = true,
+                    2 => self.debug_unlocked = true,
+                    _ => self.credits_unlocked = true,
                 }
-            } else if pressed == LEVEL_SELECT_CODE[0] {
-                self.progress = 1;
+                self.progress = 0;
+                return 1;
+            }
+            // Direction press instead of the terminator:
+            // reset, not re-evaluated as a fresh Up.
+            self.progress = 0;
+            return 0;
+        }
+        if dir != 0 {
+            if dir == DIRECTION_CODE[self.progress as usize] {
+                self.progress = self.progress + 1;
             } else {
                 self.progress = 0;
             }
-            if pressed == DEBUG_CODE[self.debug_progress as usize] {
-                self.debug_progress = self.debug_progress + 1;
-                if self.debug_progress as usize >= DEBUG_CODE.len() {
-                    self.debug_unlocked = true;
-                    self.debug_progress = 0;
-                    result = 2;
-                }
-            } else if pressed == DEBUG_CODE[0] {
-                self.debug_progress = 1;
-            } else {
-                self.debug_progress = 0;
-            }
         }
-        result
+        0
     }
 }
 
@@ -406,9 +423,12 @@ impl Flow {
                     if self.code.level_select_unlocked && held & BTN_A != 0 {
                         self.mode = MODE_LEVEL_SELECT;
                         self.timer = 0;
-                        self.debug_mode = self.code.debug_unlocked;
                         return EVENT_LEVEL_SELECT;
                     }
+                    // Debug active only when A held at
+                    // level start (ROM $3982), tier 2.
+                    self.debug_mode =
+                        self.code.debug_unlocked && held & BTN_A != 0;
                     self.start_new_game();
                     return EVENT_START_GAME;
                 }
@@ -456,6 +476,8 @@ impl Flow {
                     }
                 }
                 if pressed & BTN_START != 0 && self.level_select_cursor < 19 {
+                    self.debug_mode =
+                        self.code.debug_unlocked && held & BTN_A != 0;
                     if let Some((z, a)) =
                         crate::zones::level_from_index(self.level_select_cursor)
                     {
@@ -468,6 +490,8 @@ impl Flow {
                     }
                 }
                 if pressed & BTN_START != 0 && self.level_select_cursor == 19 {
+                    self.debug_mode =
+                        self.code.debug_unlocked && held & BTN_A != 0;
                     self.mode = MODE_SPECIAL;
                     self.timer = 0;
                     return EVENT_START_GAME;
@@ -591,36 +615,80 @@ mod tests {
         assert!(d.finished);
     }
 
-    #[test]
-    fn level_select_code() {
-        let mut code = CodeEntry::new();
+    fn feed_code(code: &mut CodeEntry, c_presses: u8) -> u8 {
+        // C presses count anywhere on the title screen;
+        // then UDLR, completing on the no-direction frame.
+        let mut i = 0;
+        while i < c_presses {
+            assert_eq!(code.feed(BTN_C), 0);
+            i += 1;
+        }
         assert_eq!(code.feed(BTN_UP), 0);
         assert_eq!(code.feed(BTN_DOWN), 0);
         assert_eq!(code.feed(BTN_LEFT), 0);
-        assert_eq!(code.feed(BTN_RIGHT), 1);
+        // Right alone does not complete: the terminator
+        // matches on the first no-direction frame.
+        assert_eq!(code.feed(BTN_RIGHT), 0);
+        code.feed(0)
+    }
+
+    #[test]
+    fn cheat_tiers_by_c_count_v169() {
+        // Tier 0 (0-1 C): level select only.
+        let mut code = CodeEntry::new();
+        assert_eq!(feed_code(&mut code, 0), 1);
         assert!(code.level_select_unlocked);
-    }
-
-    #[test]
-    fn debug_code() {
+        assert!(!code.slowmo_unlocked && !code.debug_unlocked);
+        // Tier 1 (2-3 C): slow-motion.
         let mut code = CodeEntry::new();
-        let seq = [BTN_UP, BTN_C, BTN_DOWN, BTN_C, BTN_LEFT, BTN_C, BTN_RIGHT, BTN_C];
-        let mut last = 0;
-        let mut i = 0;
-        while i < seq.len() {
-            last = code.feed(seq[i]);
-            i = i + 1;
+        assert_eq!(feed_code(&mut code, 3), 1);
+        assert!(code.slowmo_unlocked && !code.level_select_unlocked);
+        // Tier 2 (4-5 C): debug; the documented
+        // U C D C L C R C interleaving also lands here
+        // and does not unlock level select.
+        let mut code = CodeEntry::new();
+        for b in [BTN_UP, BTN_C, BTN_DOWN, BTN_C, BTN_LEFT, BTN_C, BTN_RIGHT] {
+            assert_eq!(code.feed(b), 0);
         }
-        assert_eq!(last, 2);
-        assert!(code.debug_unlocked);
+        // Final C frame has no direction pressed, so
+        // the terminator matches and it completes there
+        // (and that C counts toward the tier).
+        assert_eq!(code.feed(BTN_C), 1);
+        assert!(code.debug_unlocked && !code.level_select_unlocked);
+        // Tier 3 (6-7 C): credits.
+        let mut code = CodeEntry::new();
+        assert_eq!(feed_code(&mut code, 6), 1);
+        assert!(code.credits_unlocked && !code.debug_unlocked);
     }
 
     #[test]
-    fn wrong_code_resets() {
+    fn cheat_wrong_press_resets_without_reeval_v169() {
         let mut code = CodeEntry::new();
         code.feed(BTN_UP);
+        // Wrong direction (Up again) resets and is not
+        // re-evaluated as a fresh Up: Down next fails too.
         code.feed(BTN_UP);
+        assert_eq!(code.progress, 0);
         code.feed(BTN_DOWN);
+        assert_eq!(code.progress, 0);
+        // Direction combo fails exact equality.
+        code.feed(BTN_UP | BTN_LEFT);
+        assert_eq!(code.progress, 0);
+        // Non-direction presses do not disturb progress,
+        // and there is no time window: idle frames pass.
+        code.feed(BTN_UP);
+        code.feed(BTN_A);
+        for _ in 0..1000 {
+            code.feed(0);
+        }
+        assert_eq!(code.progress, 1);
+        code.feed(BTN_DOWN);
+        code.feed(BTN_LEFT);
+        code.feed(BTN_RIGHT);
+        // A direction press instead of the release frame
+        // cancels completion.
+        code.feed(BTN_UP);
+        assert_eq!(code.progress, 0);
         assert!(!code.level_select_unlocked);
     }
 
@@ -721,9 +789,11 @@ impl Clone for CodeEntry {
     fn clone(&self) -> CodeEntry {
         CodeEntry {
             progress: self.progress.clone(),
-            debug_progress: self.debug_progress.clone(),
+            c_count: self.c_count.clone(),
             level_select_unlocked: self.level_select_unlocked.clone(),
+            slowmo_unlocked: self.slowmo_unlocked.clone(),
             debug_unlocked: self.debug_unlocked.clone(),
+            credits_unlocked: self.credits_unlocked.clone(),
         }
     }
 }

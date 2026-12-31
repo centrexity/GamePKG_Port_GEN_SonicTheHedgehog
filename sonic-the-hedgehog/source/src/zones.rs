@@ -5,10 +5,9 @@
 // Zone order and act counts are the game's public structure:
 // six zones of three acts, then Final Zone (one act). Scrap
 // Brain Act 3 famously reuses the Labyrinth tileset/engine
-// with a Scrap Brain palette. Bosses take 8 hits (Final Zone
-// Eggman included // UNVERIFIED: some references say the
-// final machine's hit count differs; confirm against the
-// disassembly when reference access is granted).
+// with a Scrap Brain palette. Bosses take 8 hits ($21=8 in
+// every Eggman init) except Final Zone, whose init sets
+// $21=$10 = 16 hits (ROM $1985C, v169 lane A).
 //
 // The per-zone gimmick lists below name the documented
 // objects/events each zone uses; their behaviors live in
@@ -184,15 +183,75 @@ pub fn zone_gimmicks(zone: u8) -> &'static [&'static str] {
 // One generic Eggman machine with per-zone attack patterns.
 // Positions are fixed point (256 = 1 px). The caller renders
 // the machine + attachment (ball/chain) from these fields and
-// applies touch rules: player rolling/jumping into the
-// machine body calls hit(); touching the attachment hazard
-// hurts the player (caller checks hazard_pos + radius).
+// applies touch rules (ROM ReactToItem $1ADE6, v169 lane A):
+// a counted hit needs invincibility or the curl animation
+// ($1C=2) and bounces vx,vy = (-v)>>1 on both axes; the
+// attachment hazard (hazard()) hurts regardless of rolling.
 
 pub const BOSS_ENTER: u8 = 0;
 pub const BOSS_FIGHT: u8 = 1;
 pub const BOSS_DEFEATED: u8 = 2; // explosions, then retreat
 pub const BOSS_RETREAT: u8 = 3;
 pub const BOSS_DONE: u8 = 4;
+
+/// MZ boss flame $74 (ROM $186A4, v169 lane B s3.2).
+/// States are the ROM sub-state $25 values plus the
+/// subtype-0 stationary/expire routines:
+/// 0 hover/fall, 2 split, 4 spread, 6 fall/respawn,
+/// 8 stationary (routine 4, $29 counts down from 103),
+/// 10 expire anim (collision cleared, y-=4, frame 2).
+pub const FLAME_HOVER: u8 = 0;
+pub const FLAME_SPLIT: u8 = 2;
+pub const FLAME_SPREAD: u8 = 4;
+pub const FLAME_FALL: u8 = 6;
+pub const FLAME_STATIONARY: u8 = 8;
+pub const FLAME_EXPIRE: u8 = 10;
+
+pub struct Flame {
+    pub x: i32,
+    pub y: i32,
+    pub xvel: i32,
+    pub yvel: i32,
+    pub state: u8,
+    /// $29: hover 30, spreader respawn count 3,
+    /// stationary life 103.
+    pub timer: i16,
+    /// $30: previous x px (16px-boundary spawn test).
+    pub prev_x: i32,
+    /// $32/$38: last stationary-spawn point; the
+    /// spreader respawns here after falling off.
+    pub spawn_x: i32,
+    pub spawn_y: i32,
+    pub age: u16,
+}
+
+impl Flame {
+    pub fn new(x: i32, y: i32) -> Flame {
+        Flame {
+            x,
+            y,
+            xvel: 0,
+            yvel: 0,
+            state: FLAME_HOVER,
+            timer: 30,
+            prev_x: x >> 8,
+            spawn_x: x >> 8,
+            spawn_y: y >> 8,
+            age: 0,
+        }
+    }
+
+    /// Collision $8B (React half 8x8) is set when the
+    /// hover timer underflows and cleared only for the
+    /// expire anim; hover has no collision.
+    pub fn hazardous(&self) -> bool {
+        match self.state {
+            FLAME_HOVER => self.timer < 0,
+            FLAME_EXPIRE => false,
+            _ => true,
+        }
+    }
+}
 
 pub struct Boss {
     pub zone: u8,
@@ -223,6 +282,43 @@ pub struct Boss {
     pub flame_y: i32,
     pub flame_yvel: i32,
     pub flame_timer: i16,
+    /// All live $74 flames (split/spread/stationary);
+    /// flame_x/y/yvel/timer above mirror flames[0] for
+    /// the dev harness. flame_spawned is set on the
+    /// boss-spawn frame so the caller queues sfx $AE.
+    pub flames: Vec<Flame>,
+    pub flame_spawned: bool,
+    // GHZ wrecking ball $48 (ROM $17AFC/$7B7A, v169
+    // lane A): pendulum angle word $26 init $4080,
+    // angular velocity $3E init -$200, +-8/frame
+    // between -$200 and +$200 (direction flag $3D,
+    // here pend_dir), period 256f. Chain length $32
+    // grows 0->32 at 1/f (pivot = boss_y + chain);
+    // ball distance $3C grows 1/f toward 96 (chain
+    // children targets 0/16/32/48/64, ball 96).
+    pub pend_angle: i32,
+    pub pend_vel: i32,
+    pub pend_dir: i32,
+    pub chain_len: i32,
+    pub ball_dist: i32,
+}
+
+// ReactToItem boss bounce (ROM $1AF40): on a counted
+// hit, neg.w then asr.w on both velocities. There is
+// no flat -$400; that only results from falling at
+// vy=+$800. Rising into the boss bounces downward.
+pub fn boss_bounce(vx: i32, vy: i32) -> (i32, i32) {
+    ((-vx) >> 1, (-vy) >> 1)
+}
+
+// Counted-hit condition (ROM $1AF30): invincible, or
+// curled (anim $1C=2, the roll/jump-curl). An uncurled
+// jump (spring/seesaw/hurt launch) hurts instead.
+// Whether a spindash animation would count is unproven
+// from the decode; Sonic 1 / this guest has no spindash
+// state, so nothing maps to it.
+pub fn boss_hit_counts(invincible: bool, curled: bool) -> bool {
+    invincible || curled
 }
 
 impl Boss {
@@ -242,7 +338,8 @@ impl Boss {
             y: sy,
             xvel: 0,
             yvel: 0,
-            hits_left: 8,
+            // $21 hits: 8 generic, FZ $82 init $10=16.
+            hits_left: if zone == ZONE_FZ { 16 } else { 8 },
             invuln_timer: 0,
             timer: 0,
             phase: 0,
@@ -256,6 +353,13 @@ impl Boss {
             flame_y: 0,
             flame_yvel: 0,
             flame_timer: -2,
+            flames: Vec::new(),
+            flame_spawned: false,
+            pend_angle: 0x4080,
+            pend_vel: -0x200,
+            pend_dir: 1,
+            chain_len: 0,
+            ball_dist: 0,
         }
     }
 
@@ -290,8 +394,14 @@ impl Boss {
         if self.hits_left > 0 {
             self.hits_left = self.hits_left - 1;
         }
-        // MZ $73 hit flash $3E=40 (ROM $18364);
-        // other zones keep generic 32 (unverified).
+        // Hit flash $3E: MZ $73 sets 40 (ROM $18364),
+        // other bosses 32 (GHZ $1781E, LZ $17F60, SLZ
+        // $18A18, SYZ $1922A). ROM sets and decrements
+        // the same frame; update() decrementing before
+        // the touch check compensates exactly, so the
+        // next counted hit is 32/40 frames later in
+        // both. During invuln ROM clears collision
+        // $20=0: no body touch at all (caller gates).
         self.invuln_timer = if self.zone == ZONE_MZ {
             40
         } else {
@@ -304,34 +414,276 @@ impl Boss {
         true
     }
 
-    pub fn hazard_pos(&self) -> (i32, i32) {
-        if self.zone == ZONE_MZ {
-            // $74 flame: collision only while falling
-            // (hover subtype1 has $20=0, ROM $186C0);
-            // inactive/hover hazard is off-arena.
-            if self.flame_timer == -1 {
-                return (self.flame_x, self.flame_y);
+    // Attachment hazard (ROM type-$80 React objects,
+    // v169 lane A): (x, y, halfw, halfh) in fixed
+    // point / px, or None when the zone has no
+    // attachment hazard. Overlap is the React formula,
+    // inclusive: |dx| <= halfw+8, |dy| <= halfh+h-3
+    // (h = player obHeight, 14 curled / 19 standing).
+    // Half-extents are React_Sizes $1AE2E entries:
+    // GHZ ball $48 col $81 -> 20x20; SYZ spike col
+    // $84 -> 4x16; SLZ spike $7B / MZ flame $74 col
+    // $8B -> 8x8.
+    pub fn hazard(&self) -> Option<(i32, i32, i32, i32)> {
+        match self.zone {
+            ZONE_MZ => {
+                // $74 flames: first hazardous flame
+                // (caller checks every flame; hover
+                // subtype1 has $20=0, ROM $186C0).
+                let mut i = 0;
+                while i < self.flames.len() {
+                    if self.flames[i].hazardous() {
+                        return Some((
+                            self.flames[i].x,
+                            self.flames[i].y,
+                            8,
+                            8,
+                        ));
+                    }
+                    i += 1;
+                }
+                None
             }
-            return (-10000 * 256, -10000 * 256);
+            ZONE_LZ | ZONE_SBZ => {
+                // LZ/SBZ3 children are sprite-only (ROM
+                // $18170/$181BE, no $20 ever set): there
+                // is no attachment hazard. The old
+                // swinging ball here was invented.
+                None
+            }
+            ZONE_GHZ => {
+                // $48 pendulum (ROM $17C3C): pivot
+                // (boss_x, boss_y+chain), ball at
+                // dist along angle via CalcSine (the
+                // guest sin256 table is that table).
+                let a = ((self.pend_angle >> 8) & 0xFF) as u8;
+                let hx = self.x
+                    + self.ball_dist * crate::player::cos256(a);
+                let hy = self.y + self.chain_len * 256
+                    + self.ball_dist * crate::player::sin256(a);
+                Some((hx, hy, 20, 20))
+            }
+            _ => {
+                // SYZ spike / SLZ seesaw spike / FZ: the
+                // evidenced boxes are applied, but the
+                // position is still the generic triangle
+                // swing. SYZ spike extend/retract values
+                // are decoded (x=boss_x, y=boss_y+
+                // ($3C>>2), +7/f to 148, -5/f retract)
+                // yet their phase mapping vs the guest
+                // hover is not proven; the SLZ $7B
+                // seesaw subsystem and the FZ hazard
+                // are likewise deferred (v169 lane A).
+                let a = self.swing_angle as i32;
+                let s = if a < 64 {
+                    a * 4
+                } else if a < 192 {
+                    512 - a * 4
+                } else {
+                    a * 4 - 1024
+                }; // -256..256 approx sin
+                let chain: i32 = 56 * 256;
+                let hx = self.x + (s * chain) / 256 / 2;
+                let hy = self.y + chain - (s.abs() * 24);
+                let (hw, hh) = if self.zone == ZONE_SYZ {
+                    (4, 16)
+                } else {
+                    (8, 8)
+                };
+                Some((hx, hy, hw, hh))
+            }
         }
-        // Ball hangs below on a chain, swinging with angle.
-        // sin table approximated by triangle wave for the
-        // generic machine; zone code may override rendering.
-        let a = self.swing_angle as i32;
-        let s = if a < 64 {
-            a * 4
-        } else if a < 192 {
-            512 - a * 4
+    }
+
+    fn sync_flame_mirror(&mut self) {
+        if self.flames.is_empty() {
+            self.flame_timer = -2;
+            self.flame_yvel = 0;
         } else {
-            a * 4 - 1024
-        }; // -256..256 approx sin
-        let chain: i32 = 56 * 256;
-        let hx = self.x + (s * chain) / 256 / 2;
-        let hy = self.y + chain - (s.abs() * 24);
-        (hx, hy)
+            let f = &self.flames[0];
+            self.flame_x = f.x;
+            self.flame_y = f.y;
+            self.flame_yvel = f.yvel;
+            self.flame_timer = if f.state == FLAME_HOVER {
+                f.timer
+            } else {
+                -1
+            };
+        }
+    }
+
+    /// $74 state machine (ROM $1874A sub-states).
+    /// Floor contact is the caller probe sign only;
+    /// the probe point (x, y+8) is the guest choice,
+    /// ROM probe-point semantics undecoded (lane B).
+    fn update_flames(&mut self, floor: &[i32]) {
+        let mut spawned: Vec<Flame> = Vec::new();
+        let mut i = 0;
+        while i < self.flames.len() {
+            let dist = if i < floor.len() {
+                floor[i]
+            } else {
+                i32::MAX / 2
+            };
+            let mut delete = false;
+            {
+                let f = &mut self.flames[i];
+                f.age = f.age.wrapping_add(1);
+                match f.state {
+                    FLAME_HOVER => {
+                        // $18752: $29-- each frame; on
+                        // underflow (31st) collision $8B,
+                        // gravity $18/f; floor contact
+                        // (dist<0, pre-move) -> split next
+                        // frame.
+                        f.timer -= 1;
+                        if f.timer < 0 {
+                            f.yvel += 0x18;
+                            if dist < 0 {
+                                f.state = FLAME_SPLIT;
+                            }
+                        }
+                        f.x += f.xvel;
+                        f.y += f.yvel;
+                    }
+                    FLAME_SPLIT => {
+                        // $18782: y-=2, xvel +$A0 east,
+                        // $30=x, $38=y, $29=3; clone
+                        // west at -$A0; both spread.
+                        f.y -= 2 * 256;
+                        f.xvel = 0xA0;
+                        f.yvel = 0;
+                        f.prev_x = f.x >> 8;
+                        f.spawn_x = f.x >> 8;
+                        f.spawn_y = f.y >> 8;
+                        f.timer = 3;
+                        f.state = FLAME_SPREAD;
+                        let mut clone = Flame::new(f.x, f.y);
+                        clone.state = FLAME_SPREAD;
+                        clone.xvel = -0xA0;
+                        clone.timer = 3;
+                        clone.prev_x = f.prev_x;
+                        clone.spawn_x = f.spawn_x;
+                        clone.spawn_y = f.spawn_y;
+                        spawned.push(clone);
+                        f.x += f.xvel;
+                        f.y += f.yvel;
+                    }
+                    FLAME_SPREAD => {
+                        // $187F0: ran off floor -> fall;
+                        // x>$1940=6464 -> expire routine;
+                        // crossed a 16px boundary ->
+                        // stationary subtype-0 flame
+                        // ($29=103) at current x,y and
+                        // $32=x; always $30=x.
+                        if dist >= 0 {
+                            f.state = FLAME_FALL;
+                        } else if (f.x >> 8) > 6464 {
+                            f.state = FLAME_STATIONARY;
+                            f.xvel = 0;
+                            f.yvel = 0;
+                        } else {
+                            let x = f.x >> 8;
+                            if x != f.prev_x
+                                && (x & 0x10) != (f.prev_x & 0x10)
+                            {
+                                let mut st =
+                                    Flame::new(f.x, f.y);
+                                st.state = FLAME_STATIONARY;
+                                st.timer = 103;
+                                spawned.push(st);
+                                // $32=x only; $38 respawn
+                                // y stays the split y.
+                                f.spawn_x = x;
+                            }
+                            f.prev_x = x;
+                        }
+                        f.x += f.xvel;
+                        f.y += f.yvel;
+                    }
+                    FLAME_FALL => {
+                        // $18832: yvel+=$24; floor contact
+                        // $29--; 0 deletes, else respawn
+                        // at last spawn point ($32,$38)
+                        // and spread again. $29=3 at split
+                        // gives two respawns then delete
+                        // on the third contact.
+                        f.yvel += 0x24;
+                        if dist < 0 {
+                            f.timer -= 1;
+                            if f.timer == 0 {
+                                delete = true;
+                            } else {
+                                f.yvel = 0;
+                                f.x = f.spawn_x << 8;
+                                f.y = f.spawn_y << 8;
+                                f.prev_x = f.spawn_x;
+                                f.state = FLAME_SPREAD;
+                            }
+                        }
+                        if !delete {
+                            f.x += f.xvel;
+                            f.y += f.yvel;
+                        }
+                    }
+                    FLAME_STATIONARY => {
+                        // Routine 4 $18886: $29-- from
+                        // 103; at 0 expire anim, y-=4,
+                        // collision cleared.
+                        f.timer -= 1;
+                        if f.timer == 0 {
+                            f.state = FLAME_EXPIRE;
+                            f.age = 0;
+                            f.y -= 4 * 256;
+                        }
+                    }
+                    _ => {
+                        // Expire anim 1 (dur5 frame2,
+                        // then $FC delete; timing approx).
+                        if f.age > 5 {
+                            delete = true;
+                        }
+                    }
+                }
+                if f.y > 744 * 256 {
+                    delete = true;
+                }
+            }
+            if delete {
+                self.flames.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < spawned.len() {
+            if self.flames.len() < 64 {
+                self.flames.push(spawned.remove(j));
+            } else {
+                j += 1;
+            }
+        }
+        self.sync_flame_mirror();
+    }
+
+    // Hazard centre only (dev harness / trace); zones
+    // with no attachment hazard report off-arena.
+    pub fn hazard_pos(&self) -> (i32, i32) {
+        match self.hazard() {
+            Some((hx, hy, _, _)) => (hx, hy),
+            None => (-10000 * 256, -10000 * 256),
+        }
     }
 
     pub fn update(&mut self, player_x: i32) {
+        self.update_with_floor(player_x, &[]);
+    }
+
+    /// `floor` holds a FindFloor distance per live
+    /// flame (aligned with `flames`, probed by the
+    /// caller at flame x, y+8; negative = embedded /
+    /// contact). Empty/short = no floor contact.
+    pub fn update_with_floor(&mut self, player_x: i32, floor: &[i32]) {
         // Bosses activate at the arena (dynamic level
         // event), not at level start: before the player
         // approaches, the machine stays parked off-screen
@@ -387,25 +739,44 @@ impl Boss {
                 }
             }
             BOSS_FIGHT => {
-                // MZ flame $74 step (ROM $1871A): hover
-                // timer-- (30..-1), then fall with
-                // yvel+=$18/f before the move; delete
-                // y>$2E8=744. Runs in move phases too
-                // (flame outlives the 80f wait).
-                if self.zone == ZONE_MZ && self.flame_timer > -2 {
-                    if self.flame_timer >= 0 {
-                        self.flame_timer -= 1;
-                    }
-                    if self.flame_timer < 0 {
-                        self.flame_yvel += 0x18;
-                        self.flame_y += self.flame_yvel;
-                        if self.flame_y > 744 * 256 {
-                            self.flame_timer = -2;
-                        }
-                    }
+                // MZ flames $74 step (ROM $1871A main:
+                // sub-state, SpeedToPos, delete y>744).
+                // Runs in move phases too (flames
+                // outlive the 80f wait).
+                if self.zone == ZONE_MZ {
+                    self.update_flames(floor);
                 }
                 self.timer = self.timer.wrapping_add(1);
                 self.swing_angle = self.swing_angle.wrapping_add(2);
+                // GHZ $48 pendulum step (ROM $7B7A):
+                // chain 0->32 and ball dist ->96 at
+                // 1/f; once the chain is extended the
+                // angular velocity steps +-8/f between
+                // -$200 and +$200 and the angle word
+                // advances by it (period 256f, ball
+                // sweeps the half-circle below the
+                // pivot). ROM spawns $48 as the boss
+                // reaches its arena x; the guest starts
+                // the extension at FIGHT.
+                if self.zone == ZONE_GHZ {
+                    if self.chain_len < 32 {
+                        self.chain_len += 1;
+                    }
+                    if self.ball_dist < 96 {
+                        self.ball_dist += 1;
+                    }
+                    if self.chain_len >= 32 {
+                        self.pend_vel += 8 * self.pend_dir;
+                        if self.pend_vel >= 0x200 {
+                            self.pend_vel = 0x200;
+                            self.pend_dir = -1;
+                        } else if self.pend_vel <= -0x200 {
+                            self.pend_vel = -0x200;
+                            self.pend_dir = 1;
+                        }
+                        self.pend_angle += self.pend_vel;
+                    }
+                }
                 match self.zone {
                     ZONE_GHZ | ZONE_SYZ => {
                         // Hover side to side across the arena.
@@ -507,12 +878,14 @@ impl Boss {
                                     self.wait_timer = 80;
                                     // Flame $74 spawn (ROM
                                     // $184C6): boss x,
-                                    // y+24, subtype1.
-                                    self.flame_x = self.x;
-                                    self.flame_y =
-                                        self.y + 24 * 256;
-                                    self.flame_yvel = 0;
-                                    self.flame_timer = 30;
+                                    // y+24, subtype1,
+                                    // sfx $AE (caller).
+                                    self.flames.push(Flame::new(
+                                        self.x,
+                                        self.y + 24 * 256,
+                                    ));
+                                    self.flame_spawned = true;
+                                    self.sync_flame_mirror();
                                 }
                             }
                             if self.yvel == 0 && self.wait_timer > 0 {
@@ -813,6 +1186,195 @@ mod tests {
     }
 
     #[test]
+    fn boss_bounce_and_hit_condition_v169() {
+        // ROM $1AF40: vx,vy = (-v)>>1 both axes.
+        assert_eq!(boss_bounce(0, 0x800), (0, -0x400));
+        assert_eq!(boss_bounce(0x400, 0x400), (-0x200, -0x200));
+        assert_eq!(boss_bounce(-0x680, -0x400), (0x340, 0x200));
+        assert_eq!(boss_bounce(0, 0), (0, 0));
+        // ROM $1AF30: invincible or curled only; an
+        // uncurled jump does not count.
+        assert!(boss_hit_counts(true, false));
+        assert!(boss_hit_counts(false, true));
+        assert!(boss_hit_counts(true, true));
+        assert!(!boss_hit_counts(false, false));
+    }
+
+    #[test]
+    fn boss_hazard_boxes_and_fz_hits_v169() {
+        // FZ $21=$10=16; generic bosses 8.
+        assert_eq!(Boss::new(ZONE_FZ, 0, 640, 512).hits_left, 16);
+        assert_eq!(Boss::new(ZONE_GHZ, 0, 640, 512).hits_left, 8);
+        // LZ/SBZ3: no attachment hazard (sprite-only
+        // children, ROM $18170/$181BE).
+        assert_eq!(Boss::new(ZONE_LZ, 0, 640, 512).hazard(), None);
+        assert_eq!(Boss::new(ZONE_SBZ, 0, 640, 512).hazard(), None);
+        // Per-attachment React half-extents: GHZ ball
+        // 20x20 (|dx|<=28, |dy|<=17+h), SYZ spike
+        // 4x16 (12, 13+h), SLZ spike / MZ flame 8x8
+        // (16, 5+h).
+        let ghz = Boss::new(ZONE_GHZ, 0, 640, 512);
+        let (_, _, hw, hh) = ghz.hazard().unwrap();
+        assert_eq!((hw, hh), (20, 20));
+        let syz = Boss::new(ZONE_SYZ, 0, 640, 512);
+        let (_, _, hw, hh) = syz.hazard().unwrap();
+        assert_eq!((hw, hh), (4, 16));
+        let slz = Boss::new(ZONE_SLZ, 0, 640, 512);
+        let (_, _, hw, hh) = slz.hazard().unwrap();
+        assert_eq!((hw, hh), (8, 8));
+        let mut mz = Boss::new(ZONE_MZ, 6144, 6720, 668);
+        assert_eq!(mz.hazard(), None); // flame inactive
+        let mut fl = Flame::new(6300 * 256, 600 * 256);
+        fl.timer = -1; // falling: collision $8B set
+        mz.flames.push(fl);
+        let (_, _, hw, hh) = mz.hazard().unwrap();
+        assert_eq!((hw, hh), (8, 8));
+    }
+
+    #[test]
+    fn boss_ghz_pendulum_v169() {
+        // ROM $48: angle $4080, vel -$200 +-8/f,
+        // chain 0->32, ball dist ->96, pivot
+        // boss_y+chain, period 256f.
+        let mut boss = Boss::new(ZONE_GHZ, 0, 640, 512);
+        assert_eq!(boss.pend_angle, 0x4080);
+        assert_eq!(boss.pend_vel, -0x200);
+        let mut guard = 0;
+        while boss.state == BOSS_ENTER && guard < 600 {
+            boss.update(320 * 256);
+            guard = guard + 1;
+        }
+        assert_eq!(boss.state, BOSS_FIGHT);
+        // Chain/ball extend at 1/f in the fight.
+        for _ in 0..32 {
+            boss.update(320 * 256);
+        }
+        assert_eq!(boss.chain_len, 32);
+        assert_eq!(boss.ball_dist, 32);
+        for _ in 0..64 {
+            boss.update(320 * 256);
+        }
+        assert_eq!(boss.ball_dist, 96);
+        // Ball stays on the r96 arc below the pivot
+        // (angle byte past 128 at the extremes gives
+        // a slightly negative sin, as in ROM):
+        // |x-boss_x| <= 96 over a full 256f period.
+        let mut min_byte = 255;
+        let mut max_byte = 0;
+        for _ in 0..256 {
+            boss.update(320 * 256);
+            let (hx, hy, _, _) = boss.hazard().unwrap();
+            assert!(hy >= boss.y + 24 * 256);
+            assert!(hy <= boss.y + 128 * 256);
+            assert!((hx - boss.x).abs() <= 96 * 256);
+            let byte = (boss.pend_angle >> 8) & 0xFF;
+            if byte < min_byte {
+                min_byte = byte;
+            }
+            if byte > max_byte {
+                max_byte = byte;
+            }
+        }
+        // Angle byte sweeps ~1.5..129.5 (ROM sim).
+        assert!(min_byte <= 4 && max_byte >= 125);
+    }
+
+    #[test]
+    fn boss_mz_flame_split_spread_respawn_v169() {
+        // ROM $74 (lane B s3.2): floor contact splits
+        // +- $A0, stationary $29=103 flames spawn at
+        // 16px boundaries, east spreader expires past
+        // x6464, west spreader falls/respawns at its
+        // last spawn x (split y), $29=3 deletes on the
+        // third floor contact.
+        let mut boss = Boss::new(ZONE_MZ, 6144, 6720, 668);
+        boss.state = BOSS_FIGHT;
+        boss.phase = 1;
+        boss.y = 556 * 256;
+        boss.yvel = 0;
+        boss.wait_timer = 10000;
+        let mut fl = Flame::new(6416 * 256, 676 * 256);
+        fl.timer = -1;
+        fl.yvel = 0x100;
+        boss.flames.push(fl);
+        // Contact (dist<0) -> split next frame.
+        boss.update_with_floor(6300 * 256, &[-1]);
+        assert_eq!(boss.flames[0].state, FLAME_SPLIT);
+        boss.update_with_floor(6300 * 256, &[-1, -1]);
+        assert_eq!(boss.flames.len(), 2);
+        assert_eq!(boss.flames[0].xvel, 0xA0);
+        assert_eq!(boss.flames[1].xvel, -0xA0);
+        // Split y-=2 from the contact-frame y (676 +
+        // 280/256 fall step).
+        assert_eq!(boss.flames[0].y, 674 * 256 + 280);
+        assert_eq!(boss.flames[0].timer, 3);
+        // Spread on a floor: stationary flames appear
+        // at 16px boundaries with timer 103.
+        let mut saw_stationary = false;
+        for _ in 0..200 {
+            let probes = vec![-1; boss.flames.len()];
+            boss.update_with_floor(6300 * 256, &probes);
+            for f in boss.flames.iter() {
+                if f.state == FLAME_STATIONARY && f.timer > 90 {
+                    saw_stationary = true;
+                    assert!(f.hazardous());
+                }
+            }
+            if saw_stationary {
+                break;
+            }
+        }
+        assert!(saw_stationary);
+        // East spreader past 6464 expires stationary.
+        let mut boss2 = Boss::new(ZONE_MZ, 6144, 6720, 668);
+        boss2.state = BOSS_FIGHT;
+        boss2.phase = 1;
+        boss2.y = 556 * 256;
+        boss2.wait_timer = 10000;
+        let mut east = Flame::new(6465 * 256, 674 * 256);
+        east.state = FLAME_SPREAD;
+        east.xvel = 0xA0;
+        east.timer = 3;
+        boss2.flames.push(east);
+        boss2.update_with_floor(6300 * 256, &[-1]);
+        assert_eq!(boss2.flames[0].state, FLAME_STATIONARY);
+        // West spreader: fall, respawn at spawn_x,
+        // timer 3 -> 2 -> 1 -> delete on 3rd contact.
+        let mut west = Flame::new(6200 * 256, 674 * 256);
+        west.state = FLAME_SPREAD;
+        west.xvel = -0xA0;
+        west.timer = 3;
+        west.spawn_x = 6256;
+        west.spawn_y = 674;
+        boss2.flames.clear();
+        boss2.flames.push(west);
+        for expect_timer in [2, 1] {
+            boss2.update_with_floor(6300 * 256, &[10]); // ran off
+            assert_eq!(boss2.flames[0].state, FLAME_FALL);
+            boss2.update_with_floor(6300 * 256, &[-1]); // contact
+            assert_eq!(boss2.flames[0].state, FLAME_SPREAD);
+            assert_eq!(boss2.flames[0].timer, expect_timer);
+            // Respawned at spawn_x (then one spread step).
+            assert_eq!(boss2.flames[0].x, 6256 * 256 - 0xA0);
+            assert_eq!(boss2.flames[0].y, 674 * 256);
+        }
+        boss2.update_with_floor(6300 * 256, &[10]);
+        boss2.update_with_floor(6300 * 256, &[-1]);
+        assert!(boss2.flames.is_empty());
+        // Stationary life 103 then expire (no hazard).
+        let mut st = Flame::new(6300 * 256, 674 * 256);
+        st.state = FLAME_STATIONARY;
+        st.timer = 103;
+        boss2.flames.push(st);
+        for _ in 0..103 {
+            boss2.update_with_floor(6300 * 256, &[-1]);
+        }
+        assert_eq!(boss2.flames[0].state, FLAME_EXPIRE);
+        assert!(!boss2.flames[0].hazardous());
+        assert_eq!(boss2.flames[0].y, 670 * 256);
+    }
+
+    #[test]
     fn level_events_fire_once_in_order() {
         let mut events = [LevelEvent::new(100), LevelEvent::new(500)];
         events[1].new_right = 900;
@@ -865,6 +1427,33 @@ impl Clone for Boss {
             flame_y: self.flame_y.clone(),
             flame_yvel: self.flame_yvel.clone(),
             flame_timer: self.flame_timer.clone(),
+            flames: {
+                let mut v: Vec<Flame> = Vec::new();
+                let mut i = 0;
+                while i < self.flames.len() {
+                    let f = &self.flames[i];
+                    v.push(Flame {
+                        x: f.x,
+                        y: f.y,
+                        xvel: f.xvel,
+                        yvel: f.yvel,
+                        state: f.state,
+                        timer: f.timer,
+                        prev_x: f.prev_x,
+                        spawn_x: f.spawn_x,
+                        spawn_y: f.spawn_y,
+                        age: f.age,
+                    });
+                    i += 1;
+                }
+                v
+            },
+            flame_spawned: self.flame_spawned.clone(),
+            pend_angle: self.pend_angle.clone(),
+            pend_vel: self.pend_vel.clone(),
+            pend_dir: self.pend_dir.clone(),
+            chain_len: self.chain_len.clone(),
+            ball_dist: self.ball_dist.clone(),
         }
     }
 }

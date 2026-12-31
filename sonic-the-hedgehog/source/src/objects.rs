@@ -30,6 +30,12 @@
 //   (pixel Y of the surface for the player's feet) and adds dx/dy carry.
 
 pub const ID_SONIC: u8 = 0x01;
+/// 0x0B: LZ grab pole (ROM $11206, v169 lane B):
+/// placements LZ3 (3872,1632) (4384,1632) (4576,1664)
+/// (5152,1632) (5392,1664), all subtype $04. Map
+/// $11322 frames 0 plain pole / 1 broken (timer
+/// expiry), priority 4, React col $E1 half 4x32.
+pub const ID_GRAB_POLE: u8 = 0x0B;
 pub const ID_SIGNPOST: u8 = 0x0D;
 pub const ID_BRIDGE: u8 = 0x11;
 pub const ID_LAVA_BALL_MAKER: u8 = 0x13;
@@ -82,8 +88,10 @@ pub const ID_MZ_CHAIN: u8 = 0x35;
 /// d1=$2B d2=$18 d3=$19 ($F112), react hurt.
 pub const ID_LAVA_WALL: u8 = 0x4E;
 pub const ID_SPIKES: u8 = 0x36;
-/// Scattered (lost) ring. UNVERIFIED: id assignment from memory of the
-/// documented object list; behaviour (max 32, 255-frame life) is documented.
+/// Scattered (lost) ring $37 (ROM-proven v169 lane B:
+/// React hurt path $1B00A writes id $37; routine 0
+/// $9CCE is the scatter spawner, count=min(rings,32),
+/// map $9F92, gfx $27B2, col $47).
 pub const ID_RING_LOSS: u8 = 0x37;
 pub const ID_SHIELD: u8 = 0x38;
 pub const ID_INVINCIBILITY_STARS: u8 = 0x39;
@@ -650,6 +658,21 @@ fn init_defaults(obj: &mut Object) {
             obj.height = 5;
             obj.y += 3 << 8;
         }
+        ID_GRAB_POLE => {
+            // ROM init $1121A: width byte 8, priority
+            // 4, collision $E1 (React half-extents
+            // 4x32, not solid), timer $30 =
+            // subtype*60 grabbed frames (0 = infinite).
+            // extra[0] = timer, extra[1] = React touch
+            // flag $21, extra[4] = grabbed flag $32.
+            obj.width = 4;
+            obj.height = 32;
+            obj.priority = 4;
+            obj.frame = 0;
+            obj.extra[0] = obj.subtype as i16 * 60;
+            obj.extra[1] = 0;
+            obj.extra[4] = 0;
+        }
         ID_PUSH_BLOCK => {
             // ROM $BEEA table $BEE6 (v64): index
             // (subtype*2)&$E: subtype0 -> $19=16 frame0,
@@ -666,11 +689,29 @@ fn init_defaults(obj: &mut Object) {
             obj.frame = 1;
         }
         ID_LAVA_WALL => {
-            // $19=$50 react/solid width byte, frame 1;
-            // standing span d1=$2B via standing_span.
+            // ROM $F076: map $F52E, gfx $63A8 (romdata
+            // attribution), width byte $19=$50,
+            // priority 1, collision $20=$94 (React
+            // half 64x32). Parent anim $F242 frames
+            // 0-3 duration 9; child frame 4 (update).
+            // Standing top y-24 (SolidObject d2=$18).
             obj.width = 80;
             obj.height = 24;
-            obj.frame = 1;
+            obj.frame = 0;
+            obj.priority = 1;
+        }
+        ID_HIDDEN_BONUS => {
+            // ROM $1715E: map $17248, gfx $84B6
+            // (attribution), priority 0, width 16.
+            // Hidden until triggered: map_off MAX is
+            // the renderer's no-draw mark, cleared on
+            // trigger when frame=subtype is shown.
+            obj.width = 16;
+            obj.height = 16;
+            obj.priority = 0;
+            obj.frame = obj.subtype;
+            obj.map_off = usize::MAX;
+            obj.extra[0] = 0;
         }
         ID_SPRING => {
             // ROM $DB08 (v144 decode): vertical width
@@ -1721,6 +1762,8 @@ pub enum ObjEvent {
     Hurt { source_x: i32, spikes: bool },
     SpringBounce { vx: i32, vy: i32, push_x: i32, push_y: i32, bumper: bool },
     EnemyDestroyed { points: u32, x: i32, y: i32 },
+    /// Score only, no explosion (hidden bonus $7D).
+    ScoreBonus(u32),
     Checkpoint { x: i32, y: i32 },
     SignpostPassed,
     GiantRingEntered,
@@ -1793,6 +1836,17 @@ pub enum ObjEvent {
     /// Clamp Sonic ground speed into [min, max]
     /// ($67 orbiting disc, ROM $155E2).
     GroundSpeedClamp { min: i32, max: i32 },
+    /// $0B grab pole grab (ROM $112EC): snap Sonic x
+    /// word to x (obj_x+20, fraction kept), zero
+    /// xvel/yvel/gsp, facing right, anim $11, set the
+    /// control lock ($F7C8/$F7C9 = 1).
+    PoleGrab { x: i32 },
+    /// $0B pole held movement: Sonic y word = y
+    /// (fraction kept), +-1px/f clamped by the pole.
+    PoleSetY { y: i32 },
+    /// $0B pole release (A/B/C press or timer expiry):
+    /// clear the lock, no velocity imparted.
+    PoleRelease,
 }
 
 /// Player/camera snapshot the object update needs. Positions in pixels.
@@ -1929,6 +1983,17 @@ pub struct ObjCtx {
     /// ROM Random seed $FFF636, manager-filled and
     /// written back after the object pass.
     pub rng_state: u32,
+    /// Joypad held bits (flow BTN_* layout, ROM $F604)
+    /// and pressed-edge bits ($F603); $0B pole reads
+    /// held Up/Down and pressed A/B/C.
+    pub pad_held: u8,
+    pub pad_pressed: u8,
+    /// Sonic routine >= 4 (hurt/death/etc.): $0B grab
+    /// is refused and a held grab releases.
+    pub player_routine_ge4: bool,
+    /// $31 MZ block y px ($F7A4), manager-filled;
+    /// i32::MIN/2 if none. $33 MZ1 float pins to it.
+    pub mz_block_y: i32,
 }
 
 impl ObjCtx {
@@ -1983,6 +2048,10 @@ impl ObjCtx {
             mb_transfer_slot: -1,
             mb_transfer_top: 0,
             rng_state: 0,
+            pad_held: 0,
+            pad_pressed: 0,
+            player_routine_ge4: false,
+            mz_block_y: i32::MIN / 2,
         }
     }
 
@@ -2037,6 +2106,10 @@ impl ObjCtx {
             mb_transfer_slot: self.mb_transfer_slot,
             mb_transfer_top: self.mb_transfer_top,
             rng_state: self.rng_state,
+            pad_held: self.pad_held,
+            pad_pressed: self.pad_pressed,
+            player_routine_ge4: self.player_routine_ge4,
+            mz_block_y: self.mz_block_y,
         }
     }
 }
@@ -2087,6 +2160,29 @@ fn player_half_height(ctx: &ObjCtx) -> i32 {
     } else {
         19
     }
+}
+
+/// Hidden bonus $7D points by subtype (ROM $1715E,
+/// AddScore table $17212 in score units of 10:
+/// subtype 1 -> 1000 units, 2 -> 100, 3 -> 1).
+pub fn hidden_bonus_points(subtype: u8) -> u32 {
+    match subtype {
+        1 => 10000,
+        2 => 1000,
+        3 => 10,
+        _ => 0,
+    }
+}
+
+/// Lava wall $4E React hazard (ROM col $94, React
+/// size index $14 = half 64x32): |dx| <= 64+8=72,
+/// |dy| <= 32+obHeight-3 (48 standing, 43 curled),
+/// inclusive. Independent of SolidObject standing:
+/// standing on the wall top is inside this box.
+fn lava_wall_hazard(obj: &Object, ctx: &ObjCtx) -> bool {
+    (obj.x_px() - ctx.player_x).abs() <= 72
+        && (obj.y_px() - ctx.player_y).abs()
+            <= 29 + ctx.player_height
 }
 
 fn overlaps(obj: &Object, ctx: &ObjCtx) -> bool {
@@ -2975,6 +3071,11 @@ pub fn update_objects(mgr: &mut ObjectManager, ctx_in: &ObjCtx, events: &mut Vec
                 if o.alive && o.id == ID_LAVA_WALL && o.extra[6] == 0 {
                     ctx_owned.lava_wall_x = o.x_px();
                 }
+                if o.alive && o.id == ID_MZ_BLOCK {
+                    // $F7A4: $31 writes its y each frame
+                    // (ROM $B79C); $33 MZ1 float reads it.
+                    ctx_owned.mz_block_y = o.y_px();
+                }
                 if o.alive
                     && o.id == ID_ORBINAUT
                     && o.extra[1] != 2
@@ -3827,19 +3928,114 @@ fn update_one(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, sp
             }
         }
         ID_HIDDEN_BONUS => {
-            if !ctx.player_dead && overlaps(obj, ctx) {
-                // UNVERIFIED: subtype points 1=100, 2=1000, 3=10000.
-                let points = match obj.subtype {
-                    2 => 1000,
-                    3 => 10000,
-                    _ => 100,
-                };
-                events.push(ObjEvent::EnemyDestroyed {
-                    points,
-                    x: obj.x_px(),
-                    y: obj.y_px(),
-                });
-                obj.alive = false;
+            // ROM $1715E (v169 lane B): hidden until
+            // Sonic enters the trigger box dx,dy in
+            // [-16,15] ($17170; gates $FE08/$F7CD not
+            // decoded, not modelled), then frame=
+            // subtype, timer $30=$77=119 display
+            // frames, sfx $C9, AddScore by subtype
+            // (1=10000, 2=1000, 3=10).
+            if obj.extra[0] == 0 {
+                let dx = ctx.player_x - obj.x_px();
+                let dy = ctx.player_y - obj.y_px();
+                if !ctx.player_dead
+                    && (-16..=15).contains(&dx)
+                    && (-16..=15).contains(&dy)
+                {
+                    obj.extra[0] = 1;
+                    obj.timer = 119;
+                    obj.frame = obj.subtype;
+                    obj.map_off = 0;
+                    events.push(ObjEvent::ScoreBonus(
+                        hidden_bonus_points(obj.subtype),
+                    ));
+                    events.push(ObjEvent::Sfx(0xC9));
+                }
+            } else {
+                obj.timer -= 1;
+                if obj.timer <= 0 {
+                    obj.alive = false;
+                }
+            }
+        }
+        ID_GRAB_POLE => {
+            // ROM $11206 (v169 lane B): routine 2 main,
+            // routine 4 display-only forever. Two-stage
+            // trigger: React col $E1 overlap (|dx|<=12,
+            // |dy|<=32+obHeight-3) sets touch $21, which
+            // persists until Sonic_x > obj_x+20; only
+            // then grab (snap x to obj_x+20, zero
+            // velocities, facing right, anim $11, lock
+            // $F7C8/$F7C9). While grabbed: timer
+            // subtype*60 counts down (0 = infinite),
+            // held Up/Down move Sonic y +-1px/f clamped
+            // [obj_y-24, obj_y+12], A/B/C pressed
+            // releases with no velocity. Timer expiry
+            // sets frame 1 (broken pole) then releases;
+            // button release keeps frame 0. Hurt/death
+            // (routine>=4) consumes a pending touch
+            // without grabbing; a held grab releases if
+            // Sonic is hurt (guest decision: ROM allows
+            // React hurt while grabbed, $F7C8=1 positive,
+            // but the lock must not strand him).
+            if obj.routine == 4 {
+                // Display only, frame as left; never
+                // re-grabbable in this spawn.
+            } else if obj.extra[4] != 0 {
+                // Grabbed.
+                if ctx.player_routine_ge4 {
+                    obj.extra[4] = 0;
+                    obj.routine = 4;
+                    events.push(ObjEvent::PoleRelease);
+                } else if obj.extra[0] != 0 && {
+                    obj.extra[0] -= 1;
+                    obj.extra[0] == 0
+                } {
+                    obj.frame = 1;
+                    obj.extra[4] = 0;
+                    obj.routine = 4;
+                    events.push(ObjEvent::PoleRelease);
+                } else {
+                    let mut y = ctx.player_y;
+                    if ctx.pad_held & crate::flow::BTN_UP != 0 {
+                        y = (y - 1).max(obj.y_px() - 24);
+                    }
+                    if ctx.pad_held & crate::flow::BTN_DOWN != 0 {
+                        y = (y + 1).min(obj.y_px() + 12);
+                    }
+                    if y != ctx.player_y {
+                        events.push(ObjEvent::PoleSetY { y });
+                    }
+                    if ctx.pad_pressed
+                        & (crate::flow::BTN_A
+                            | crate::flow::BTN_B
+                            | crate::flow::BTN_C)
+                        != 0
+                    {
+                        obj.extra[4] = 0;
+                        obj.routine = 4;
+                        events.push(ObjEvent::PoleRelease);
+                    }
+                }
+            } else {
+                if obj.extra[1] == 0
+                    && (obj.x_px() - ctx.player_x).abs() <= 12
+                    && (obj.y_px() - ctx.player_y).abs()
+                        <= 29 + ctx.player_height
+                {
+                    obj.extra[1] = 1;
+                }
+                if obj.extra[1] != 0
+                    && ctx.player_x > obj.x_px() + 20
+                {
+                    obj.extra[1] = 0;
+                    if !ctx.player_routine_ge4 {
+                        obj.extra[4] = 1;
+                        events.push(ObjEvent::PoleGrab {
+                            x: obj.x_px() + 20,
+                        });
+                    }
+                }
             }
         }
         _ => {
@@ -4172,14 +4368,21 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
         }
         ID_LAVA_WALL => {
             // ROM $F05E: extra[6]=1 child (routine 6,
-            // x = parent x-128 via ctx.lava_wall_x).
+            // x = parent x-128 via ctx.lava_wall_x,
+            // frame 4, deletes when the parent does).
             // Parent: extra[7]=init done, extra[0]=
-            // triggered $36, extra[1]=chasing.
+            // triggered $36, extra[1]=chasing; anim
+            // $F242 frames 0-3, duration 9.
             if obj.extra[6] == 1 {
-                if ctx.lava_wall_x != i32::MIN / 2 {
-                    obj.x = (ctx.lava_wall_x - 128) << 8;
+                if ctx.lava_wall_x == i32::MIN / 2 {
+                    // Parent gone (ROM child checks
+                    // parent routine==8, $F198).
+                    obj.alive = false;
+                    return;
                 }
-                if !ctx.player_dead && overlaps(obj, ctx) {
+                obj.x = (ctx.lava_wall_x - 128) << 8;
+                obj.frame = 4;
+                if !ctx.player_dead && lava_wall_hazard(obj, ctx) {
                     events.push(ObjEvent::Hurt {
                         source_x: obj.x_px(),
                         spikes: false,
@@ -4187,6 +4390,11 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
                 }
                 return;
             }
+            obj.timer += 1;
+            if obj.timer >= 36 {
+                obj.timer -= 36;
+            }
+            obj.frame = (obj.timer / 9) as u8;
             if obj.extra[7] == 0 {
                 obj.extra[7] = 1;
                 obj.routine = 4;
@@ -4211,7 +4419,11 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
                 obj.xvel = 0x180;
                 obj.routine = 2;
             }
-            if obj.xvel != 0 {
+            // Chase move (ROM $F14C SpeedToPos only
+            // while Sonic routine < 4; ObjCtx carries
+            // dead but no hurt-routine flag, so the
+            // hurt-flight part is not modelled).
+            if obj.xvel != 0 && !ctx.player_dead {
                 obj.x += obj.xvel;
                 obj.dx = obj.xvel;
                 if obj.x_px() >= 1696 {
@@ -4220,10 +4432,15 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
                     obj.extra[0] = 0;
                 }
             }
+            // SolidObject standing and React hurt are
+            // independent in ROM: standing on the top
+            // (centre dy ~-43) is inside the hurt box
+            // (dy<=48), so it does not suppress hurt.
             if !ctx.player_dead && standing_on(obj, ctx) {
                 obj.standing = true;
                 emit_stand(obj, ctx, events);
-            } else if !ctx.player_dead && overlaps(obj, ctx) {
+            }
+            if !ctx.player_dead && lava_wall_hazard(obj, ctx) {
                 events.push(ObjEvent::Hurt {
                     source_x: obj.x_px(),
                     spikes: false,
@@ -7268,7 +7485,7 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
             // xvel = $30>>3, $32 sliding flag), 3
             // sliding/sinking ($C046: slide until wall,
             // then sink $2001/65536 = 0.125px/f for
-            // 160f = 32px, delete/reset), 4 geyser-
+            // 160f = 20px, delete/reset), 4 geyser-
             // launched airborne ($EDF2 yvel $FA80,
             // gravity, land on lava -> slide again).
             // Pushed over an edge (floor dist > 4,
@@ -7376,6 +7593,32 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
                     }
                 }
             }
+            // ROM $BF90-$BFC0 MZ1 float-on-$31 (v169
+            // lane B): in MZ1 (zone/act $0200) with
+            // block x in [$A20,$AA0] = [2592,2720],
+            // every routine-2 frame y = $F7A4-28
+            // ($31 y, manager-filled mz_block_y; word
+            // move, fraction kept) and subtype bit7 is
+            // set, disabling the push-off-edge launch.
+            // Guest status bit0 is that bit7 latch
+            // (subtype itself drives frame/gfx here).
+            // Placement (2680,976) = sunk $31 y1004-28;
+            // the solid-top probe alone rested the
+            // block 1px higher at $31_y-29.
+            if ctx.zone == 2
+                && ctx.act == 0
+                && obj.extra[0] == 0
+                && obj.x_px() >= 2592
+                && obj.x_px() <= 2720
+                && ctx.mz_block_y != i32::MIN / 2
+            {
+                let pinned =
+                    ((ctx.mz_block_y - 28) << 8) | (obj.y & 0xFF);
+                obj.dy = pinned - obj.y;
+                obj.y = pinned;
+                obj.yvel = 0;
+                obj.status |= 1;
+            }
             // ROM $C11A: sliding/sinking/launched block
             // at act-specific x spawns a subtype-0 $4C
             // lava geyser at x+-32, y+16, parent = this
@@ -7432,10 +7675,18 @@ fn update_rest(obj: &mut Object, ctx: &mut ObjCtx, events: &mut Vec<ObjEvent>, s
                     if wall > 1 {
                         obj.x += dir << 8;
                         obj.dx = dir << 8;
+                        // ROM $C2A8 queues sfx $A7 every
+                        // push frame (sets the smps
+                        // push-block lock via the
+                        // ObjEvent::Sfx with-id path).
+                        events.push(ObjEvent::Sfx(0xA7));
                         // ROM $C2B4: subtype bit7 clear and
                         // floor dist > 4 after the push:
                         // launch at 4px/f (routine 6).
+                        // Status bit0 = MZ1 float bit7
+                        // latch ($BF90), also suppresses.
                         if obj.subtype & 0x80 == 0
+                            && obj.status & 1 == 0
                             && floor_dist > 4
                         {
                             obj.xvel = dir * 0x400;
@@ -8572,6 +8823,7 @@ pub fn object_name(id: u8) -> &'static str {
         ID_BURROBOT => "Burrobot",
         ID_BUTTON => "Button",
         ID_PUSH_BLOCK => "PushBlock",
+        ID_GRAB_POLE => "GrabPole",
         ID_MZ_CHAIN => "MzChain",
         ID_LAVA_WALL => "LavaWall",
         ID_SPIKES => "Spikes",
@@ -11106,6 +11358,111 @@ mod tests {
     }
 
     #[test]
+    fn hidden_bonus_values_trigger_display_v169() {
+        // ROM $1715E: 1=10000, 2=1000, 3=10; trigger
+        // box [-16,15]^2; 119f display; sfx $C9;
+        // frame=subtype.
+        assert_eq!(hidden_bonus_points(1), 10000);
+        assert_eq!(hidden_bonus_points(2), 1000);
+        assert_eq!(hidden_bonus_points(3), 10);
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_HIDDEN_BONUS, 1000, 500, 2).unwrap();
+        // Hidden before trigger.
+        assert_eq!(mgr.get(idx).unwrap().map_off, usize::MAX);
+        let mut events: Vec<ObjEvent> = Vec::new();
+        // dx=16 is outside [-16,15]: no trigger.
+        let mut ctx = ctx_at(1016, 500);
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert!(events.is_empty());
+        // dx=15, dy=-16: triggers.
+        ctx = ctx_at(1015, 484);
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ObjEvent::ScoreBonus(1000))));
+        assert!(events.iter().any(|e| matches!(e, ObjEvent::Sfx(0xC9))));
+        let o = mgr.get(idx).unwrap();
+        assert_eq!(o.frame, 2);
+        assert_eq!(o.map_off, 0);
+        assert_eq!(o.timer, 119);
+        // Displays 119 frames, then deletes; no
+        // re-trigger score while displayed.
+        events.clear();
+        ctx = ctx_at(1000, 500);
+        for _ in 0..118 {
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        assert!(mgr.get(idx).unwrap().alive);
+        assert!(events.is_empty());
+        update_objects(&mut mgr, &ctx, &mut events);
+        // Deleted: manager frees the slot.
+        assert!(mgr.get(idx).is_none()
+            || !mgr.get(idx).unwrap().alive);
+    }
+
+    #[test]
+    fn lava_wall_hazard_standing_child_v169() {
+        // ROM $F05E: col $94 half 64x32 -> dx<=72,
+        // dy<=48 standing / 43 curled; standing does
+        // not suppress hurt; child frame 4 and
+        // deletes with parent; parent anim 0-3 dur9.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_LAVA_WALL, 592, 1472, 0).unwrap();
+        let mut events: Vec<ObjEvent> = Vec::new();
+        // Player standing on top: feet y-24, centre
+        // dy=-43 (standing h19): stand + hurt both.
+        let mut ctx = ctx_at(592, 1472 - 43);
+        ctx.player_height = 19;
+        ctx.player_yvel_now = 0;
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ObjEvent::PlatformStand { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ObjEvent::Hurt { .. })));
+        // Child exists at parent x-128, frame 4
+        // (set on its first update after spawning).
+        update_objects(&mut mgr, &ctx, &mut events);
+        let mut child = None;
+        for i in 0..MAX_OBJECTS {
+            if let Some(o) = mgr.get(i) {
+                if o.extra[6] == 1 {
+                    child = Some((i, o.x_px(), o.frame));
+                }
+            }
+        }
+        let (child_idx, child_x, child_frame) = child.unwrap();
+        assert_eq!(child_x, 464);
+        assert_eq!(child_frame, 4);
+        // Hazard edge: dx=72 hurts, dx=73 does not
+        // (parent; child is 128 west, out of range).
+        events.clear();
+        ctx = ctx_at(592 + 72, 1472);
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ObjEvent::Hurt { .. })));
+        events.clear();
+        ctx = ctx_at(592 + 73, 1472);
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ObjEvent::Hurt { .. })));
+        // Parent anim advances duration 9.
+        let f0 = mgr.get(idx).unwrap().frame;
+        for _ in 0..9 {
+            update_objects(&mut mgr, &ctx, &mut events);
+        }
+        assert_eq!(mgr.get(idx).unwrap().frame, (f0 + 1) % 4);
+        // Child deletes with parent.
+        mgr.delete(idx);
+        update_objects(&mut mgr, &ctx, &mut events);
+        assert!(mgr.get(child_idx).is_none()
+            || !mgr.get(child_idx).unwrap().alive);
+    }
+
+    #[test]
     fn mz_chain_walk_copy_and_sink_spawn() {
         // $35 subtype 0 walks +1px/f, copies every 8px.
         let mut mgr = ObjectManager::new();
@@ -11661,6 +12018,198 @@ mod tests {
     }
 
     #[test]
+    fn grab_pole_two_stage_grab_clamp_release_v169() {
+        // ROM $11206: touch |dx|<=12 sets $21, grab
+        // only when Sonic_x > obj_x+20, snap +20;
+        // Up/Down clamp [obj_y-24, obj_y+12]; A/B/C
+        // release keeps frame 0, routine 4 never
+        // re-grabs.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_GRAB_POLE, 3872, 1632, 4).unwrap();
+        let o = mgr.get(idx).unwrap();
+        assert_eq!((o.width, o.height, o.priority, o.frame), (4, 32, 4, 0));
+        assert_eq!(o.extra[0], 240);
+        let mut ctx = ctx_at(3872, 1632);
+        ctx.camera_x = 3800;
+        ctx.camera_y = 1600;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.get(idx).unwrap().extra[1], 1);
+        assert!(ev.is_empty());
+        // Touch without crossing: flag persists, no grab.
+        ctx.player_x = 3872 + 20;
+        for _ in 0..50 {
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        assert!(ev.is_empty());
+        assert_eq!(mgr.get(idx).unwrap().extra[1], 1);
+        // Crossing east grabs and snaps to +20.
+        ctx.player_x = 3872 + 21;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(ev.len(), 1);
+        match ev[0] {
+            ObjEvent::PoleGrab { x } => assert_eq!(x, 3892),
+            _ => panic!("expected PoleGrab"),
+        }
+        ev.clear();
+        ctx.player_x = 3892;
+        // Up clamp at obj_y-24.
+        ctx.pad_held = crate::flow::BTN_UP;
+        for _ in 0..40 {
+            update_objects(&mut mgr, &ctx, &mut ev);
+            for e in ev.iter() {
+                if let ObjEvent::PoleSetY { y } = e {
+                    ctx.player_y = *y;
+                }
+            }
+            ev.clear();
+        }
+        assert_eq!(ctx.player_y, 1632 - 24);
+        // Down clamp at obj_y+12 (both held nets 0
+        // except at clamps: up then down).
+        ctx.pad_held = crate::flow::BTN_DOWN;
+        for _ in 0..60 {
+            update_objects(&mut mgr, &ctx, &mut ev);
+            for e in ev.iter() {
+                if let ObjEvent::PoleSetY { y } = e {
+                    ctx.player_y = *y;
+                }
+            }
+            ev.clear();
+        }
+        assert_eq!(ctx.player_y, 1632 + 12);
+        // Button release: frame stays 0, routine 4.
+        ctx.pad_held = 0;
+        ctx.pad_pressed = crate::flow::BTN_B;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(ev.len(), 1);
+        match ev[0] {
+            ObjEvent::PoleRelease => {}
+            _ => panic!("expected PoleRelease"),
+        }
+        let o = mgr.get(idx).unwrap();
+        assert_eq!((o.routine, o.frame), (4, 0));
+        // Never re-grabbable.
+        ev.clear();
+        ctx.pad_pressed = 0;
+        ctx.player_x = 3872;
+        ctx.player_y = 1632;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        ctx.player_x = 3900;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn grab_pole_timer_expiry_and_routine_ge4_v169() {
+        // Subtype 4: 240 grabbed frames, expiry sets
+        // frame 1. Subtype 0 never expires. Routine>=4
+        // touch is consumed without grab.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_GRAB_POLE, 1000, 1000, 4).unwrap();
+        let mut ctx = ctx_at(1000, 1000);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        ctx.player_x = 1021;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.get(idx).unwrap().extra[4], 1);
+        ctx.player_x = 1020;
+        for _ in 0..239 {
+            ev.clear();
+            update_objects(&mut mgr, &ctx, &mut ev);
+            assert!(ev.is_empty());
+        }
+        ev.clear();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(ev.len(), 1);
+        let o = mgr.get(idx).unwrap();
+        assert_eq!((o.routine, o.frame), (4, 1));
+        // Subtype 0: infinite.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_GRAB_POLE, 1000, 1000, 0).unwrap();
+        let mut ctx = ctx_at(1000, 1000);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        ctx.player_x = 1021;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        ctx.player_x = 1020;
+        for _ in 0..1000 {
+            ev.clear();
+            update_objects(&mut mgr, &ctx, &mut ev);
+        }
+        assert_eq!(mgr.get(idx).unwrap().extra[4], 1);
+        assert_eq!(mgr.get(idx).unwrap().routine, 2);
+        // Routine>=4: touch consumed, no grab.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_GRAB_POLE, 1000, 1000, 4).unwrap();
+        let mut ctx = ctx_at(1000, 1000);
+        ctx.camera_x = 900;
+        ctx.camera_y = 900;
+        ev.clear();
+        update_objects(&mut mgr, &ctx, &mut ev);
+        ctx.player_x = 1021;
+        ctx.player_routine_ge4 = true;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert!(ev.is_empty());
+        assert_eq!(mgr.get(idx).unwrap().extra[1], 0);
+        assert_eq!(mgr.get(idx).unwrap().extra[4], 0);
+    }
+
+    #[test]
+    fn push_block_mz1_float_on_31_v169() {
+        // ROM $BF90: MZ1 x in [2592,2720] pins y to
+        // $31_y-28 and suppresses edge launch.
+        let mut mgr = ObjectManager::new();
+        let idx = mgr.spawn(ID_PUSH_BLOCK, 2680, 976, 0).unwrap();
+        let mut ctx = ctx_at(2000, 900);
+        ctx.zone = 2;
+        ctx.act = 0;
+        ctx.camera_x = 2600;
+        ctx.camera_y = 900;
+        ctx.mz_block_y = 1004;
+        let mut ev: Vec<ObjEvent> = Vec::new();
+        if let Some(o) = mgr.get_mut(idx) {
+            o.extra[4] = 512;
+            o.extra[5] = 512;
+            o.extra[6] = -1; // probe rest would be y975
+            o.y = 975 << 8;
+        }
+        update_objects(&mut mgr, &ctx, &mut ev);
+        let o = mgr.get(idx).unwrap();
+        assert_eq!(o.y_px(), 976);
+        assert_eq!(o.status & 1, 1);
+        // $31 rises: block follows at -28.
+        ctx.mz_block_y = 900;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        assert_eq!(mgr.get(idx).unwrap().y_px(), 872);
+        // Push east with floor dist > 4: no launch
+        // while the float latch is set.
+        if let Some(o) = mgr.get_mut(idx) {
+            o.extra[4] = 512;
+            o.extra[5] = 512;
+            o.extra[6] = 8;
+        }
+        ctx.player_x = mgr.get(idx).unwrap().x_px() - 26;
+        ctx.player_y = mgr.get(idx).unwrap().y_px();
+        ctx.player_xvel = 0x100;
+        ctx.player_airborne = false;
+        update_objects(&mut mgr, &ctx, &mut ev);
+        let o = mgr.get(idx).unwrap();
+        assert_eq!(o.extra[0], 0); // not launched
+        assert_eq!(o.x_px(), 2681); // pushed 1px
+        // Outside MZ1 range/act: no pin.
+        let mut mgr2 = ObjectManager::new();
+        let j = mgr2.spawn(ID_PUSH_BLOCK, 2680, 976, 0).unwrap();
+        ctx.act = 1;
+        ctx.player_x = 2000;
+        update_objects(&mut mgr2, &ctx, &mut ev);
+        assert_eq!(mgr2.get(j).unwrap().status & 1, 0);
+    }
+
+    #[test]
     fn object_names() {
         assert_eq!(object_name(ID_RING), "Ring");
         assert_eq!(object_name(ID_MONITOR), "Monitor");
@@ -12154,6 +12703,10 @@ impl Clone for ObjCtx {
             mb_transfer_slot: self.mb_transfer_slot,
             mb_transfer_top: self.mb_transfer_top,
             rng_state: self.rng_state,
+            pad_held: self.pad_held,
+            pad_pressed: self.pad_pressed,
+            player_routine_ge4: self.player_routine_ge4,
+            mz_block_y: self.mz_block_y,
         }
     }
 }
@@ -12189,6 +12742,7 @@ impl Clone for ObjEvent {
             ObjEvent::Hurt { source_x, spikes } => ObjEvent::Hurt { source_x: *source_x, spikes: *spikes },
             ObjEvent::SpringBounce { vx, vy, push_x, push_y, bumper } => ObjEvent::SpringBounce { vx: *vx, vy: *vy, push_x: *push_x, push_y: *push_y, bumper: *bumper },
             ObjEvent::EnemyDestroyed { points, x, y } => ObjEvent::EnemyDestroyed { points: *points, x: *x, y: *y },
+            ObjEvent::ScoreBonus(points) => ObjEvent::ScoreBonus(*points),
             ObjEvent::Checkpoint { x, y } => ObjEvent::Checkpoint { x: *x, y: *y },
             ObjEvent::SignpostPassed => ObjEvent::SignpostPassed,
             ObjEvent::GiantRingEntered => ObjEvent::GiantRingEntered,
@@ -12227,6 +12781,9 @@ impl Clone for ObjEvent {
             ObjEvent::SidePush { push_x } => ObjEvent::SidePush { push_x: *push_x },
             ObjEvent::BottomHit { push_y } => ObjEvent::BottomHit { push_y: *push_y },
             ObjEvent::GroundSpeedClamp { min, max } => ObjEvent::GroundSpeedClamp { min: *min, max: *max },
+            ObjEvent::PoleGrab { x } => ObjEvent::PoleGrab { x: *x },
+            ObjEvent::PoleSetY { y } => ObjEvent::PoleSetY { y: *y },
+            ObjEvent::PoleRelease => ObjEvent::PoleRelease,
         }
     }
 }
