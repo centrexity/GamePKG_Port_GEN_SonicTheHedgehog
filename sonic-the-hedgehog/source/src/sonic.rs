@@ -3353,6 +3353,7 @@ impl Sonic {
             }
             if boss.zone == zones::ZONE_FZ
                 && boss.fz.phase == 2
+                && boss.machine_active
             {
                 // $85 sub8 dynamic right boundary $2700.
                 self.boundary_targets[1] = 9984;
@@ -3369,7 +3370,14 @@ impl Sonic {
                         .play_sfx_with_id(&data, 0x70, 0xAE);
                 }
             }
-            if boss.state == zones::BOSS_FIGHT && self.music_mode != MUSIC_BOSS {
+            // ROM $8C sites are the five DynScr boss
+            // spawns only ($6ED0/$6F4A/$70D0/$7144/
+            // $71EC); FZ keeps $8D level music, no
+            // switch at $82/$85 spawn (v174 lane C).
+            if boss.state == zones::BOSS_FIGHT
+                && boss.zone != zones::ZONE_FZ
+                && self.music_mode != MUSIC_BOSS
+            {
                 self.play_music_mode(MUSIC_BOSS);
             }
             // Touch (ROM ReactToItem $1ADE6, v169 lane
@@ -4222,8 +4230,19 @@ impl Sonic {
                         }
                         5 => {
                             self.player.give_invincibility();
-                            // ROM $A428: no $87 during boss.
-                            if self.music_mode != MUSIC_BOSS {
+                            // ROM $A428: no $87 during boss
+                            // ($F7AA; FZ music stays $8D, so
+                            // MUSIC_BOSS is no proxy there).
+                            let fz_boss = match self.boss.as_ref() {
+                                Some(b) => {
+                                    b.zone == zones::ZONE_FZ
+                                        && b.activated
+                                }
+                                None => false,
+                            };
+                            if self.music_mode != MUSIC_BOSS
+                                && !fz_boss
+                            {
                                 self.play_music_mode(MUSIC_INVINCIBLE);
                             }
                         }
@@ -4367,7 +4386,14 @@ impl Sonic {
                 }
                 ObjEvent::InvincibilityGained => {
                     self.player.give_invincibility();
-                    if self.music_mode != MUSIC_BOSS {
+                    let fz_boss = match self.boss.as_ref() {
+                        Some(b) => {
+                            b.zone == zones::ZONE_FZ
+                                && b.activated
+                        }
+                        None => false,
+                    };
+                    if self.music_mode != MUSIC_BOSS && !fz_boss {
                         self.play_music_mode(MUSIC_INVINCIBLE);
                     }
                 }
@@ -5572,7 +5598,12 @@ impl Sonic {
             gfx::write_vram_word(&mut self.vdp, base + 2, (size as u16) << 8);
         }
         // Boss sprite (absent pre-spawn, v173 gating).
-        if let Some(boss) = self.boss.as_ref().filter(|b| b.activated) {
+        if let Some(boss) = self.boss.as_ref().filter(|b| {
+            b.activated
+                && (b.zone != zones::ZONE_FZ
+                    || b.fz.phase != 2
+                    || b.machine_active)
+        }) {
             if count < 80 {
                 let bx = (boss.x >> 8) - cam_x - 24;
                 let by = (boss.y >> 8) - cam_y - 24;
@@ -5767,7 +5798,12 @@ impl Sonic {
         // Boss: Eggman mappings attributed to id $3D (code600,
         // lower confidence); art via boss PLC not yet bound,
         // so this may show wrong tiles. Documented.
-        if let Some(boss) = self.boss.as_ref().filter(|b| b.activated) {
+        if let Some(boss) = self.boss.as_ref().filter(|b| {
+            b.activated
+                && (b.zone != zones::ZONE_FZ
+                    || b.fz.phase != 2
+                    || b.machine_active)
+        }) {
             let bx = (boss.x >> 8) - cam_x;
             let by = (boss.y >> 8) - cam_y;
             if bx > -96 && bx < 416 && by > -96 && by < 320 {

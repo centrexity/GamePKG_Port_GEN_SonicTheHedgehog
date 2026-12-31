@@ -435,11 +435,16 @@ pub struct Boss {
     // it at load and parks it unactivated (no
     // update/collision/render/solids) until then.
     // Latches once spawned (stage $F742 never
-    // un-spawns). FZ keeps the prior player-x
-    // activation: the guest FZ boss includes the
-    // $82 intro, while ROM camx>=8960 spawns only
-    // the $85 machine (split + FZ music residual).
+    // un-spawns). FZ `activated` is the $82 intro
+    // latch (SBZ2 DynScr $729A camx>=8032; guest
+    // FZ load cam8352, so frame 1).
     pub activated: bool,
+    // FZ $85 machine spawn latch (ROM DynScr
+    // $72F6: camx>=8960 spawns $85 only, $F7AA=1,
+    // no music; v174 lane C). $84/$86 exist only
+    // as $85-init children, so machine update/
+    // solids/render gate on this, not phase alone.
+    pub machine_active: bool,
     // SYZ $76 blocks spawn earlier (camx>=10944)
     // than the boss (camx>=11264); solids gate on
     // this for SYZ, on `activated` elsewhere.
@@ -581,6 +586,7 @@ impl Boss {
             arena_right: arena_right_px * 256,
             base_y: base_y_px * 256,
             activated: false,
+            machine_active: false,
             blocks_active: false,
             sub: 0,
             sub2: 0,
@@ -1896,6 +1902,12 @@ impl Boss {
             }
             return;
         }
+        // $85 does not exist before camx>=8960
+        // (v174): no orb/electric update. Piston
+        // end may precede spawn; phase 2 waits.
+        if !self.machine_active {
+            return;
+        }
         // Machine phase $85.
         if self.fz.crush_invuln > 0 {
             self.fz.crush_invuln -= 1;
@@ -2268,7 +2280,10 @@ impl Boss {
                 i += 1;
             }
         }
-        if self.zone == ZONE_FZ && self.activated {
+        if self.zone == ZONE_FZ
+            && self.activated
+            && (self.fz.phase != 2 || self.machine_active)
+        {
             if self.fz.phase == 1 && self.fz.piston_active {
                 // Platform x=8448-(8-frame)*16,
                 // d1=11+(8-frame)*16, top 1471.
@@ -2344,11 +2359,11 @@ impl Boss {
         // x>=7584); SLZ $7132 camx>=8192. Boss music
         // ($8C at the DynScr site) coincides: caller
         // keys it to BOSS_FIGHT entry, which is the
-        // spawn frame except MZ entry travel. FZ:
-        // ROM camx>=8960 spawns the $85 machine only
-        // (no $8C); guest boss includes the $82
-        // intro, so FZ keeps player-x activation
-        // until the intro/machine split is modelled.
+        // spawn frame except MZ entry travel. FZ
+        // (v174 lane C): $82 intro spawns camx>=8032
+        // ($729A, SBZ2; guest FZ load cam8352), $85
+        // machine camx>=8960 ($72F6), neither writes
+        // music -- FZ keeps $8D throughout.
         // MZ keeps its ROM entry travel in
         // BOSS_ENTER; other zones run sub-state
         // entry inside BOSS_FIGHT (ROM collision is
@@ -2366,6 +2381,7 @@ impl Boss {
                     cam_x >= 7344 && cam_y < 1536
                 }
                 ZONE_SLZ => cam_x >= 8192,
+                ZONE_FZ => cam_x >= 8032,
                 _ => player_x >= self.arena_left - 320 * 256,
             };
             if !spawned {
@@ -2375,6 +2391,18 @@ impl Boss {
             if self.zone != ZONE_SYZ {
                 self.blocks_active = true;
             }
+        }
+        // FZ $85 machine spawn latch (camx>=8960).
+        // Residual: ROM $85 sub0 stirs RNG +1/f
+        // from spawn until camx>=9296 ($19EA2),
+        // concurrent with $82/$83, and crush can
+        // start before piston end; guest phases
+        // are sequential, stir starts at phase 2
+        // sub0 (update_fz). Stir-from-spawn was
+        // tried v174: breaks complete-fz record
+        // (deaths 4), needs FZ replan, deferred.
+        if self.zone == ZONE_FZ && cam_x >= 8960 {
+            self.machine_active = true;
         }
         if self.invuln_timer > 0 {
             self.invuln_timer = self.invuln_timer - 1;
@@ -3440,6 +3468,7 @@ mod tests {
         let mut fz =
             Boss::new(ZONE_FZ, 8320, 9312, 1471);
         fz.activated = true; // post-spawn
+        fz.machine_active = true; // $85 spawned
         fz.fz.phase = 2;
         fz.fz.main_x = 9488 * 256;
         fz.fz.main_y = 1390 * 256;
@@ -3471,6 +3500,40 @@ mod tests {
                 .count();
             assert_eq!(pillars, 4, "pillars sub {sub}");
         }
+    }
+
+    #[test]
+    fn boss_fz_machine_latch_v174() {
+        // ROM DynScr: $82 intro camx>=8032 ($729A),
+        // $85 machine camx>=8960 ($72F6), no music
+        // either; $84/$86 are $85-init children.
+        let mut boss =
+            Boss::new(ZONE_FZ, 8320, 9312, 1471);
+        assert!(!boss.machine_active);
+        boss.update_with_floor(8512 * 256, 8031, 0, &[]);
+        assert!(!boss.activated);
+        boss.update_with_floor(8512 * 256, 8032, 0, &[]);
+        assert!(boss.activated);
+        assert!(!boss.machine_active);
+        boss.update_with_floor(9000 * 256, 8959, 0, &[]);
+        assert!(!boss.machine_active);
+        // Phase 2 reached before spawn: no machine
+        // solids, no sub0 stir/update.
+        boss.fz.phase = 2;
+        boss.fz.machine_sub = 0;
+        assert!(boss.solids().is_empty());
+        let rng0 = boss.rng;
+        boss.update_with_floor(9000 * 256, 8959, 0, &[]);
+        assert_eq!(boss.rng, rng0);
+        boss.update_with_floor(9000 * 256, 8960, 0, &[]);
+        assert!(boss.machine_active);
+        assert!(!boss.solids().is_empty());
+        // Latch persists on west retreat; Clone
+        // copies it.
+        boss.update_with_floor(8512 * 256, 8352, 0, &[]);
+        assert!(boss.machine_active);
+        #[cfg(feature = "dev-tools")]
+        assert!(boss.clone().machine_active);
     }
 
     #[test]
@@ -3544,6 +3607,7 @@ impl Clone for Boss {
             arena_right: self.arena_right.clone(),
             base_y: self.base_y.clone(),
             activated: self.activated,
+            machine_active: self.machine_active,
             blocks_active: self.blocks_active,
             sub: self.sub,
             sub2: self.sub2,
